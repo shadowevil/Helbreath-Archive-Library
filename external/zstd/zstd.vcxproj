@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vendored zstd 1.5.6 built as a static library. Third-party C code: relaxed warnings,
+     SDL checks off, x86-64 asm disabled (ZSTD_DISABLE_ASM -> portable C huffman decoder,
+     so no .S assembly step is needed under MSBuild). -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>18.0</VCProjectVersion>
+    <ProjectGuid>{A1B2C3D4-0002-4A5B-8C7D-200000000003}</ProjectGuid>
+    <RootNamespace>zstd</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <WholeProgramOptimization Condition="'$(Configuration)'=='Release'">true</WholeProgramOptimization>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="$(SolutionDir)projects\props\common.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <WarningLevel>Level1</WarningLevel>
+      <SDLCheck>false</SDLCheck>
+      <PreprocessorDefinitions>ZSTD_DISABLE_ASM;ZSTD_MULTITHREAD=0;_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);$(MSBuildProjectDirectory)\common;$(MSBuildProjectDirectory)\compress;$(MSBuildProjectDirectory)\decompress;$(MSBuildProjectDirectory)\dictBuilder;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="common\debug.c" />
+    <ClCompile Include="common\entropy_common.c" />
+    <ClCompile Include="common\error_private.c" />
+    <ClCompile Include="common\fse_decompress.c" />
+    <ClCompile Include="common\pool.c" />
+    <ClCompile Include="common\threading.c" />
+    <ClCompile Include="common\xxhash.c" />
+    <ClCompile Include="common\zstd_common.c" />
+    <ClCompile Include="compress\fse_compress.c" />
+    <ClCompile Include="compress\hist.c" />
+    <ClCompile Include="compress\huf_compress.c" />
+    <ClCompile Include="compress\zstd_compress.c" />
+    <ClCompile Include="compress\zstd_compress_literals.c" />
+    <ClCompile Include="compress\zstd_compress_sequences.c" />
+    <ClCompile Include="compress\zstd_compress_superblock.c" />
+    <ClCompile Include="compress\zstd_double_fast.c" />
+    <ClCompile Include="compress\zstd_fast.c" />
+    <ClCompile Include="compress\zstd_lazy.c" />
+    <ClCompile Include="compress\zstd_ldm.c" />
+    <ClCompile Include="compress\zstd_opt.c" />
+    <ClCompile Include="compress\zstdmt_compress.c" />
+    <ClCompile Include="decompress\huf_decompress.c" />
+    <ClCompile Include="decompress\zstd_ddict.c" />
+    <ClCompile Include="decompress\zstd_decompress.c" />
+    <ClCompile Include="decompress\zstd_decompress_block.c" />
+    <ClCompile Include="dictBuilder\cover.c" />
+    <ClCompile Include="dictBuilder\divsufsort.c" />
+    <ClCompile Include="dictBuilder\fastcover.c" />
+    <ClCompile Include="dictBuilder\zdict.c" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

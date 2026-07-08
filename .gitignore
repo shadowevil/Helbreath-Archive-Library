@@ -1,0 +1,13 @@
+# --- C++ / MSBuild ---
+# Build output (fully regenerable, never committed). common.props sends OutDir/IntDir here.
+build/
+# Visual Studio
+.vs/
+*.vcxproj.user
+*.user
+
+# --- .NET / C# ---
+# Per-project build output. The monorepo .gitignore did NOT cover these, so the
+# standalone repo must ignore them explicitly.
+bin/
+obj/

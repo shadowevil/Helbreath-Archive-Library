@@ -1,0 +1,943 @@
+#include "hba/archive.h"
+#include "hba/codec.h"
+
+#include "shared/util/claude_testing.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// hbacli - headless authoring / inspection tool for .hba archives. This is the terminal
+// front-end to the hb::hba library: create archives, add/extract/move/remove entries, train
+// the shared dictionary, encrypt, and dump structure with rich (human or --json) output. CLI
+// primary data output goes through std::cout, the one sanctioned exception to the
+// log-everything rule (coding standards).
+
+namespace fs = std::filesystem;
+using hb::hba::archive;
+using hb::hba::entry;
+using hb::hba::entry_type;
+using key_span = std::span<const std::uint8_t>;
+
+namespace
+{
+
+constexpr std::size_t default_dictionary_capacity = 112640; // 110 KiB, a common zstd default
+
+constexpr std::string_view usage = R"(hbacli - .hba archive tool
+
+Usage:
+  hbacli create   <archive.hba> [--encrypt] [--keyfile <k>]
+  hbacli genkey   <keyfile>                       Write a random 32-byte key
+  hbacli add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [--keyfile <k>]
+  hbacli list     <archive.hba> [--json] [--keyfile <k>]
+  hbacli tree     <archive.hba> [--keyfile <k>]
+  hbacli inspect  <archive.hba> <path> [--json] [--keyfile <k>]
+  hbacli extract  <archive.hba> <path> <outfile> [--keyfile <k>]
+  hbacli extract-all <archive.hba> <outdir> [--keyfile <k>]
+  hbacli remove   <archive.hba> <path> [--keyfile <k>]
+  hbacli move     <archive.hba> <old-prefix> <new-prefix> [--keyfile <k>]
+  hbacli train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
+  hbacli compact  <archive.hba> [--keyfile <k>]
+  hbacli stats    <archive.hba> [--json] [--keyfile <k>]
+  hbacli verify   <archive.hba> [--json] [--keyfile <k>]
+
+An encrypted archive requires the same --keyfile on every later command.
+)";
+
+[[nodiscard]] std::string_view type_name(entry_type type)
+{
+	switch (type)
+	{
+	case entry_type::data: return "data";
+	case entry_type::image: return "image";
+	case entry_type::spritesheet: return "spritesheet";
+	case entry_type::audio: return "audio";
+	default: return "unknown";
+	}
+}
+
+[[nodiscard]] entry_type parse_type(std::string_view text)
+{
+	if (text == "data") return entry_type::data;
+	if (text == "image") return entry_type::image;
+	if (text == "spritesheet") return entry_type::spritesheet;
+	if (text == "audio") return entry_type::audio;
+	throw std::runtime_error(std::format("unknown --type: {}", text));
+}
+
+[[nodiscard]] std::string flag_letters(std::uint16_t flags)
+{
+	std::string out;
+	out += (flags & hb::hba::entry_flag_zstd) ? 'z' : '-';
+	out += (flags & hb::hba::entry_flag_dict) ? 'd' : '-';
+	out += (flags & hb::hba::entry_flag_encrypted) ? 'e' : '-';
+	return out;
+}
+
+[[nodiscard]] std::string to_hex(std::span<const std::uint8_t> bytes)
+{
+	static constexpr char digits[] = "0123456789abcdef";
+	std::string out;
+	out.reserve(bytes.size() * 2);
+	for (const std::uint8_t byte : bytes)
+	{
+		out.push_back(digits[byte >> 4]);
+		out.push_back(digits[byte & 0x0F]);
+	}
+	return out;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> read_file(const fs::path& path)
+{
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	if (!in)
+	{
+		throw std::runtime_error(std::format("cannot open {}", path.string()));
+	}
+	const std::streamoff length = in.tellg();
+	std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+	in.seekg(0);
+	in.read(reinterpret_cast<char*>(bytes.data()), length);
+	if (in.fail())
+	{
+		throw std::runtime_error(std::format("read failed: {}", path.string()));
+	}
+	return bytes;
+}
+
+void write_file(const fs::path& path, std::span<const std::uint8_t> bytes)
+{
+	if (path.has_parent_path())
+	{
+		fs::create_directories(path.parent_path());
+	}
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	if (!out)
+	{
+		throw std::runtime_error(std::format("cannot write {}", path.string()));
+	}
+	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	if (out.fail())
+	{
+		throw std::runtime_error(std::format("write failed: {}", path.string()));
+	}
+}
+
+[[nodiscard]] bool has_flag(std::span<const std::string_view> args, std::string_view flag)
+{
+	return std::ranges::find(args, flag) != args.end();
+}
+
+[[nodiscard]] std::optional<std::string_view> option_value(std::span<const std::string_view> args,
+                                                           std::string_view name)
+{
+	for (std::size_t i = 0; i + 1 < args.size(); ++i)
+	{
+		if (args[i] == name)
+		{
+			return args[i + 1];
+		}
+	}
+	return std::nullopt;
+}
+
+// Loads a 32-byte key from --keyfile, or returns an empty vector when none is given.
+[[nodiscard]] std::vector<std::uint8_t> load_key(std::span<const std::string_view> args)
+{
+	const auto path = option_value(args, "--keyfile");
+	if (!path)
+	{
+		return {};
+	}
+	std::vector<std::uint8_t> key = read_file(fs::path(*path));
+	if (key.size() != hb::hba::aead_key_size)
+	{
+		throw std::runtime_error(std::format("keyfile must be exactly {} bytes, got {}",
+		                                     hb::hba::aead_key_size, key.size()));
+	}
+	return key;
+}
+
+nlohmann::ordered_json meta_json(const entry& item)
+{
+	nlohmann::ordered_json out;
+	switch (item.type())
+	{
+	case entry_type::image:
+	{
+		const auto& meta = std::get<hb::hba::image_meta>(item.meta);
+		out = {{"width", meta.width}, {"height", meta.height},
+		       {"logical_w", meta.logical_w}, {"logical_h", meta.logical_h}};
+		break;
+	}
+	case entry_type::spritesheet:
+	{
+		const auto& meta = std::get<hb::hba::spritesheet_meta>(item.meta);
+		out["sheet_w"] = meta.sheet_w;
+		out["sheet_h"] = meta.sheet_h;
+		out["logical_w"] = meta.logical_w;
+		out["logical_h"] = meta.logical_h;
+		out["frame_count"] = meta.frames.size();
+		out["frames"] = nlohmann::ordered_json::array();
+		for (const auto& f : meta.frames)
+		{
+			out["frames"].push_back({{"x", f.x}, {"y", f.y}, {"w", f.w}, {"h", f.h},
+			                         {"pivot_x", f.pivot_x}, {"pivot_y", f.pivot_y}});
+		}
+		break;
+	}
+	case entry_type::audio:
+	{
+		const auto& meta = std::get<hb::hba::audio_meta>(item.meta);
+		out = {{"sample_rate", meta.sample_rate}, {"channels", meta.channels},
+		       {"codec", static_cast<int>(meta.codec)}, {"frame_count", meta.frame_count}};
+		break;
+	}
+	case entry_type::data:
+	default:
+		break;
+	}
+	return out;
+}
+
+int cmd_genkey(const fs::path& keyfile)
+{
+	std::array<std::uint8_t, hb::hba::aead_key_size> key{};
+	hb::hba::random_bytes(key);
+	write_file(keyfile, key);
+	std::cout << std::format("wrote {}-byte key to {}\n", key.size(), keyfile.string());
+	return 0;
+}
+
+int cmd_create(const fs::path& archive_path, bool encrypt, key_span key)
+{
+	archive empty;
+	if (encrypt)
+	{
+		if (key.empty())
+		{
+			throw std::runtime_error("--encrypt requires --keyfile (see 'genkey')");
+		}
+		empty.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+	}
+	empty.save(archive_path, key);
+	std::cout << std::format("created {}{} (uuid {})\n", archive_path.string(),
+	                         encrypt ? " [encrypted]" : "", to_hex(empty.uuid()));
+	return 0;
+}
+
+int cmd_add(const fs::path& archive_path, const std::string& entry_path, const fs::path& file,
+            entry_type type, key_span key)
+{
+	archive arc = archive::open(archive_path, key);
+	entry item;
+	item.path = entry_path;
+	item.raw = read_file(file);
+	switch (type)
+	{
+	case entry_type::image: item.meta = hb::hba::image_meta{}; break;
+	case entry_type::spritesheet: item.meta = hb::hba::spritesheet_meta{}; break;
+	case entry_type::audio:
+		item.meta = hb::hba::audio_meta{};
+		item.compress = false; // ogg/wav payloads are already compressed
+		break;
+	case entry_type::data:
+	default: item.meta = std::monostate{}; break;
+	}
+	const std::size_t size = item.raw.size();
+	arc.put(std::move(item));
+	arc.save(archive_path, key);
+	std::cout << std::format("added {} ({}, {} bytes)\n", entry_path, type_name(type), size);
+	return 0;
+}
+
+int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	if (as_json)
+	{
+		nlohmann::ordered_json out = nlohmann::ordered_json::array();
+		for (const entry* item : arc.entries())
+		{
+			out.push_back({{"path", item->path},
+			               {"type", type_name(item->type())},
+			               {"raw", item->raw.size()},
+			               {"stored", item->stored_size},
+			               {"flags", flag_letters(item->on_disk_flags)},
+			               {"content_hash", to_hex(item->content_hash)}});
+		}
+		std::cout << out.dump(2) << '\n';
+		return 0;
+	}
+	std::cout << std::format("{} entries\n", arc.size());
+	std::cout << std::format("  {:<12} {:>10} {:>10} {:>6}  {}\n", "type", "raw", "stored", "flags", "path");
+	for (const entry* item : arc.entries())
+	{
+		std::cout << std::format("  {:<12} {:>10} {:>10} {:>6}  {}\n", type_name(item->type()),
+		                         item->raw.size(), item->stored_size, flag_letters(item->on_disk_flags),
+		                         item->path);
+	}
+	return 0;
+}
+
+int cmd_tree(const fs::path& archive_path, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	std::map<std::string, std::vector<std::string>> children;
+	for (const entry* item : arc.entries())
+	{
+		std::string prefix;
+		std::size_t start = 0;
+		while (true)
+		{
+			const std::size_t slash = item->path.find('/', start);
+			if (slash == std::string::npos)
+			{
+				children[prefix].push_back(item->path.substr(start));
+				break;
+			}
+			const std::string segment = item->path.substr(start, slash - start);
+			children[prefix].push_back(segment + "/");
+			prefix = prefix.empty() ? segment : prefix + "/" + segment;
+			start = slash + 1;
+		}
+	}
+	std::cout << std::format("{}\n", archive_path.filename().string());
+	std::function<void(const std::string&, int)> print = [&](const std::string& folder, int depth) {
+		std::vector<std::string> seen;
+		for (const std::string& name : children[folder])
+		{
+			if (std::ranges::find(seen, name) != seen.end())
+			{
+				continue;
+			}
+			seen.push_back(name);
+			std::cout << std::format("{}{}\n", std::string(static_cast<std::size_t>(depth) * 2, ' '), name);
+			if (name.ends_with('/'))
+			{
+				const std::string leaf = name.substr(0, name.size() - 1);
+				print(folder.empty() ? leaf : folder + "/" + leaf, depth + 1);
+			}
+		}
+	};
+	print(std::string{}, 1);
+	return 0;
+}
+
+int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, bool as_json, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	const entry* item = arc.find(entry_path);
+	if (item == nullptr)
+	{
+		std::cerr << std::format("not found: {}\n", entry_path);
+		return 1;
+	}
+	if (as_json)
+	{
+		nlohmann::ordered_json out = {{"path", item->path},
+		                              {"type", type_name(item->type())},
+		                              {"raw", item->raw.size()},
+		                              {"stored", item->stored_size},
+		                              {"flags", flag_letters(item->on_disk_flags)},
+		                              {"content_hash", to_hex(item->content_hash)},
+		                              {"meta", meta_json(*item)}};
+		std::cout << out.dump(2) << '\n';
+		return 0;
+	}
+	std::cout << std::format("path:         {}\n", item->path);
+	std::cout << std::format("type:         {}\n", type_name(item->type()));
+	std::cout << std::format("raw size:     {} bytes\n", item->raw.size());
+	std::cout << std::format("stored size:  {} bytes ({})\n", item->stored_size,
+	                         flag_letters(item->on_disk_flags));
+	std::cout << std::format("content_hash: {}\n", to_hex(item->content_hash));
+	if (item->type() == entry_type::spritesheet)
+	{
+		const auto& meta = std::get<hb::hba::spritesheet_meta>(item->meta);
+		std::cout << std::format("sheet:        {}x{}  ({} frames)\n", meta.sheet_w, meta.sheet_h,
+		                         meta.frames.size());
+		for (std::size_t i = 0; i < meta.frames.size(); ++i)
+		{
+			const auto& f = meta.frames[i];
+			std::cout << std::format("  [{:3}] x={} y={} w={} h={} pivot=({},{})\n", i, f.x, f.y,
+			                         f.w, f.h, f.pivot_x, f.pivot_y);
+		}
+	}
+	return 0;
+}
+
+int cmd_extract(const fs::path& archive_path, const std::string& entry_path, const fs::path& out, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	const entry* item = arc.find(entry_path);
+	if (item == nullptr)
+	{
+		std::cerr << std::format("not found: {}\n", entry_path);
+		return 1;
+	}
+	write_file(out, item->raw);
+	std::cout << std::format("extracted {} -> {} ({} bytes)\n", entry_path, out.string(), item->raw.size());
+	return 0;
+}
+
+int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	for (const entry* item : arc.entries())
+	{
+		write_file(out_dir / fs::path(item->path), item->raw);
+	}
+	std::cout << std::format("extracted {} entries -> {}\n", arc.size(), out_dir.string());
+	return 0;
+}
+
+int cmd_remove(const fs::path& archive_path, const std::string& entry_path, key_span key)
+{
+	archive arc = archive::open(archive_path, key);
+	if (!arc.remove(entry_path))
+	{
+		std::cerr << std::format("not found: {}\n", entry_path);
+		return 1;
+	}
+	arc.save(archive_path, key);
+	std::cout << std::format("removed {}\n", entry_path);
+	return 0;
+}
+
+int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const std::string& new_prefix,
+             key_span key)
+{
+	archive arc = archive::open(archive_path, key);
+	const std::size_t moved = arc.move(old_prefix, new_prefix);
+	arc.save(archive_path, key);
+	std::cout << std::format("moved {} entr{} : {} -> {}\n", moved, moved == 1 ? "y" : "ies",
+	                         old_prefix, new_prefix);
+	return 0;
+}
+
+int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span key)
+{
+	archive arc = archive::open(archive_path, key);
+	const std::size_t size = arc.train_dictionary(capacity);
+	arc.save(archive_path, key); // re-saves every entry compressed against the new dictionary
+	if (size == 0)
+	{
+		std::cout << "no dictionary trained (corpus too small); archive left without one\n";
+		return 0;
+	}
+	std::cout << std::format("trained a {}-byte dictionary and recompressed the archive\n", size);
+	return 0;
+}
+
+int cmd_compact(const fs::path& archive_path, key_span key)
+{
+	// save() always writes a clean, dead-space-free file, so compact == open + save.
+	archive arc = archive::open(archive_path, key);
+	arc.save(archive_path, key);
+	std::cout << std::format("compacted {} ({} entries)\n", archive_path.string(), arc.size());
+	return 0;
+}
+
+int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
+{
+	const archive arc = archive::open(archive_path, key);
+	std::uint64_t raw_total = 0;
+	std::uint64_t stored_total = 0;
+	std::size_t compressed = 0;
+	std::size_t encrypted = 0;
+	for (const entry* item : arc.entries())
+	{
+		raw_total += item->raw.size();
+		stored_total += item->stored_size;
+		if (item->on_disk_flags & hb::hba::entry_flag_zstd) ++compressed;
+		if (item->on_disk_flags & hb::hba::entry_flag_encrypted) ++encrypted;
+	}
+	const double ratio = (raw_total > 0) ? static_cast<double>(stored_total) / static_cast<double>(raw_total) : 1.0;
+	const bool is_encrypted = arc.encryption() != hb::hba::encryption_algo::none;
+	if (as_json)
+	{
+		nlohmann::ordered_json out = {{"entries", arc.size()},
+		                              {"raw_bytes", raw_total},
+		                              {"stored_bytes", stored_total},
+		                              {"ratio", ratio},
+		                              {"compressed_entries", compressed},
+		                              {"encrypted", is_encrypted},
+		                              {"encrypted_entries", encrypted},
+		                              {"dictionary_bytes", arc.dictionary().size()}};
+		std::cout << out.dump(2) << '\n';
+		return 0;
+	}
+	std::cout << std::format("entries:      {}\n", arc.size());
+	std::cout << std::format("raw bytes:    {}\n", raw_total);
+	std::cout << std::format("stored bytes: {}\n", stored_total);
+	std::cout << std::format("ratio:        {:.3f} ({} compressed)\n", ratio, compressed);
+	std::cout << std::format("dictionary:   {} bytes\n", arc.dictionary().size());
+	std::cout << std::format("encryption:   {}\n", is_encrypted ? "aes-256-gcm" : "none");
+	return 0;
+}
+
+int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
+{
+	// open() validated the footer trailer hash and (for encrypted archives) every AEAD tag;
+	// here we re-hash each decoded payload and confirm it matches the stored content_hash.
+	const archive arc = archive::open(archive_path, key);
+	std::vector<std::string> bad;
+	for (const entry* item : arc.entries())
+	{
+		if (hb::hba::hash_content(item->raw) != item->content_hash)
+		{
+			bad.push_back(item->path);
+		}
+	}
+	if (as_json)
+	{
+		nlohmann::ordered_json out = {{"entries", arc.size()}, {"ok", bad.empty()}, {"mismatched", bad}};
+		std::cout << out.dump(2) << '\n';
+		return bad.empty() ? 0 : 1;
+	}
+	if (bad.empty())
+	{
+		std::cout << std::format("OK - {} entries, trailer + all content hashes valid\n", arc.size());
+		return 0;
+	}
+	std::cout << std::format("FAIL - {} content hash mismatch(es):\n", bad.size());
+	for (const std::string& path : bad)
+	{
+		std::cout << std::format("  {}\n", path);
+	}
+	return 1;
+}
+
+#ifdef DEF_CLAUDE_TESTING
+[[nodiscard]] bool entries_equal(const entry& a, const entry& b)
+{
+	if (a.path != b.path || a.type() != b.type() || a.raw != b.raw || a.content_hash != b.content_hash)
+	{
+		return false;
+	}
+	if (a.type() == entry_type::image)
+	{
+		const auto& x = std::get<hb::hba::image_meta>(a.meta);
+		const auto& y = std::get<hb::hba::image_meta>(b.meta);
+		return x.width == y.width && x.height == y.height && x.logical_w == y.logical_w &&
+		       x.logical_h == y.logical_h;
+	}
+	if (a.type() == entry_type::spritesheet)
+	{
+		const auto& x = std::get<hb::hba::spritesheet_meta>(a.meta);
+		const auto& y = std::get<hb::hba::spritesheet_meta>(b.meta);
+		if (x.sheet_w != y.sheet_w || x.sheet_h != y.sheet_h || x.frames.size() != y.frames.size())
+		{
+			return false;
+		}
+		for (std::size_t i = 0; i < x.frames.size(); ++i)
+		{
+			const auto& fx = x.frames[i];
+			const auto& fy = y.frames[i];
+			if (fx.x != fy.x || fx.y != fy.y || fx.w != fy.w || fx.h != fy.h ||
+			    fx.pivot_x != fy.pivot_x || fx.pivot_y != fy.pivot_y)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+	if (a.type() == entry_type::audio)
+	{
+		const auto& x = std::get<hb::hba::audio_meta>(a.meta);
+		const auto& y = std::get<hb::hba::audio_meta>(b.meta);
+		return x.sample_rate == y.sample_rate && x.channels == y.channels && x.codec == y.codec &&
+		       x.frame_count == y.frame_count;
+	}
+	return true;
+}
+
+[[nodiscard]] archive build_sample_archive()
+{
+	archive source;
+	entry data_entry;
+	data_entry.path = "data/config.json";
+	const std::string json = R"({"hello":"world","n":42})";
+	data_entry.raw.assign(json.begin(), json.end());
+	source.add(data_entry);
+
+	entry image_entry;
+	image_entry.path = "sprites/icon";
+	image_entry.raw.assign(64 * 32 * 4, 0xAB);
+	image_entry.meta = hb::hba::image_meta{64, 32, 64, 32};
+	source.add(image_entry);
+
+	entry sheet_entry;
+	sheet_entry.path = "sprites/entities/boar";
+	sheet_entry.raw.assign(128 * 128 * 4, 0x11);
+	hb::hba::spritesheet_meta sheet_meta;
+	sheet_meta.sheet_w = 128;
+	sheet_meta.sheet_h = 128;
+	sheet_meta.logical_w = 64;
+	sheet_meta.logical_h = 64;
+	sheet_meta.frames = {{0, 0, 32, 48, -16, -40}, {32, 0, 32, 48, -16, -40}, {64, 0, 30, 46, -15, -38}};
+	sheet_entry.meta = std::move(sheet_meta);
+	source.add(sheet_entry);
+
+	entry audio_entry;
+	audio_entry.path = "sound/music/town.ogg";
+	audio_entry.raw = {'O', 'g', 'g', 'S', 0, 2, 3, 4, 5, 6, 7};
+	audio_entry.meta = hb::hba::audio_meta{44100, 2, hb::hba::audio_codec::ogg_vorbis, 0};
+	audio_entry.compress = false;
+	source.add(audio_entry);
+	return source;
+}
+
+[[nodiscard]] bool round_trip_matches(const archive& source, const fs::path& temp, key_span key)
+{
+	source.save(temp, key);
+	const archive loaded = archive::open(temp, key);
+	if (loaded.size() != source.size())
+	{
+		return false;
+	}
+	for (const entry* original : source.entries())
+	{
+		const entry* round = loaded.find(original->path);
+		if (round == nullptr || !entries_equal(*original, *round))
+		{
+			std::cout << std::format("  MISMATCH: {}\n", original->path);
+			return false;
+		}
+	}
+	return true;
+}
+
+// Deterministic synthetic content, byte-identical to the C# splitwrite/splitread, so a spanned
+// archive written by one implementation is read back and verified by the other. Stored raw
+// (compress=false) so blob sizes are predictable and splitting is deterministic.
+constexpr int split_blob_count = 250;
+
+[[nodiscard]] entry split_blob(int i)
+{
+	entry e;
+	e.path = std::format("data/blob/{:03}", i);
+	const std::size_t len = 30000 + static_cast<std::size_t>(i * 997) % 50000;
+	e.raw.resize(len);
+	for (std::size_t j = 0; j < len; ++j)
+	{
+		e.raw[j] = static_cast<std::uint8_t>((i * 131 + static_cast<int>(j) * 17 + 7) & 0xFF);
+	}
+	e.meta = std::monostate{};
+	e.compress = false;
+	return e;
+}
+
+int cmd_splitwrite(const fs::path& path, std::uint64_t part_max_bytes)
+{
+	archive arc;
+	for (int i = 0; i < split_blob_count; ++i)
+	{
+		arc.add(split_blob(i));
+	}
+	const auto files = arc.save_split(path, part_max_bytes, {});
+	std::cout << std::format("wrote {} file(s):", files.size());
+	for (const auto& file : files)
+	{
+		std::cout << ' ' << file.filename().string();
+	}
+	std::cout << '\n';
+	return 0;
+}
+
+int cmd_splitread(const fs::path& path)
+{
+	const archive arc = archive::open(path, {});
+	int bad = 0;
+	for (int i = 0; i < split_blob_count; ++i)
+	{
+		const entry expected = split_blob(i);
+		const entry* got = arc.find(expected.path);
+		if (got == nullptr || got->raw != expected.raw)
+		{
+			++bad;
+		}
+	}
+	std::cout << std::format("splitread {}: {} entries, spanned={}, cap={} -> {}\n",
+	                         path.filename().string(), arc.size(), arc.spanned(), arc.part_size_bytes(),
+	                         bad == 0 ? "OK" : "FAIL");
+	return bad == 0 ? 0 : 1;
+}
+
+int cmd_selftest()
+{
+	const fs::path temp = fs::temp_directory_path() / "hba_selftest.hba";
+	bool ok = true;
+
+	// 1) plain round trip
+	ok = ok && round_trip_matches(build_sample_archive(), temp, {});
+	std::cout << std::format("  plain round trip: {}\n", ok ? "ok" : "FAIL");
+
+	// 1b) file-backed lazy mount reads + decodes the same payloads as a full open (single file)
+	{
+		const archive mounted = archive::mount(temp, {});
+		const archive full = archive::open(temp, {});
+		bool mount_ok = mounted.mounted() && mounted.size() == full.size();
+		for (const entry* item : full.entries())
+		{
+			if (mounted.materialize(item->path) != item->raw)
+			{
+				mount_ok = false;
+				break;
+			}
+		}
+		ok = ok && mount_ok;
+		std::cout << std::format("  mount single-file: {}\n", mount_ok ? "ok" : "FAIL");
+	}
+
+	// 2) with a trained dictionary
+	{
+		archive dict_archive = build_sample_archive();
+		for (int i = 0; i < 8; ++i) // give the trainer enough varied samples
+		{
+			entry e;
+			e.path = std::format("sprites/pad/{}", i);
+			e.raw.assign(2048, static_cast<std::uint8_t>(i * 17 + 3));
+			dict_archive.add(std::move(e));
+		}
+		dict_archive.train_dictionary(default_dictionary_capacity);
+		const bool dict_ok = round_trip_matches(dict_archive, temp, {});
+		ok = ok && dict_ok;
+		std::cout << std::format("  dictionary round trip: {} (dict {} bytes)\n",
+		                         dict_ok ? "ok" : "FAIL", dict_archive.dictionary().size());
+	}
+
+	// 3) encrypted round trip + wrong-key rejection
+	{
+		std::array<std::uint8_t, hb::hba::aead_key_size> key{};
+		hb::hba::random_bytes(key);
+		archive enc = build_sample_archive();
+		enc.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		const bool enc_ok = round_trip_matches(enc, temp, key);
+
+		std::array<std::uint8_t, hb::hba::aead_key_size> wrong = key;
+		wrong[0] ^= 0xFF;
+		bool rejected = false;
+		try
+		{
+			(void)archive::open(temp, wrong);
+		}
+		catch (const std::exception&)
+		{
+			rejected = true;
+		}
+		ok = ok && enc_ok && rejected;
+		std::cout << std::format("  encrypted round trip: {}, wrong key rejected: {}\n",
+		                         enc_ok ? "ok" : "FAIL", rejected ? "ok" : "FAIL");
+	}
+
+	// 4) mutation (move + remove) survives a reload
+	{
+		archive m = build_sample_archive();
+		m.save(temp, {});
+		archive mutated = archive::open(temp, {});
+		mutated.move("sprites", "art");
+		mutated.remove("data/config.json");
+		mutated.save(temp, {});
+		const archive after = archive::open(temp, {});
+		const bool mut_ok = after.contains("art/icon") && after.contains("art/entities/boar") &&
+		                    !after.contains("sprites/icon") && !after.contains("data/config.json");
+		ok = ok && mut_ok;
+		std::cout << std::format("  mutation round trip: {}\n", mut_ok ? "ok" : "FAIL");
+	}
+
+	// 5) spanned (split) round trip: force multiple parts, verify every entry survives across
+	// volume boundaries, and confirm a missing sidecar is detected rather than mis-read.
+	{
+		archive spanned_source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			spanned_source.add(split_blob(i));
+		}
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_split.hba";
+		const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, {});
+		const archive loaded = archive::open(base, {});
+		bool span_ok = loaded.spanned() && files.size() > 1 && loaded.size() == spanned_source.size();
+		for (const entry* original : spanned_source.entries())
+		{
+			const entry* round = loaded.find(original->path);
+			if (round == nullptr || round->raw != original->raw)
+			{
+				span_ok = false;
+				break;
+			}
+		}
+		// file-backed lazy mount across the spanned set: materialize reads each entry from the
+		// right volume file on demand (near-zero resident memory).
+		{
+			const archive mounted = archive::mount(base, {});
+			bool mount_ok = mounted.mounted() && mounted.spanned() && mounted.size() == spanned_source.size();
+			for (const entry* original : spanned_source.entries())
+			{
+				if (mounted.materialize(original->path) != original->raw)
+				{
+					mount_ok = false;
+					break;
+				}
+			}
+			span_ok = span_ok && mount_ok;
+			std::cout << std::format("  mount spanned + materialize: {}\n", mount_ok ? "ok" : "FAIL");
+		}
+
+		bool missing_detected = false;
+		if (files.size() > 1)
+		{
+			std::error_code rm;
+			fs::remove(files.back(), rm);
+			try
+			{
+				(void)archive::open(base, {});
+			}
+			catch (const std::exception&)
+			{
+				missing_detected = true;
+			}
+		}
+		for (const auto& file : files)
+		{
+			std::error_code rm;
+			fs::remove(file, rm);
+		}
+		ok = ok && span_ok && missing_detected;
+		std::cout << std::format("  spanned round trip: {} ({} parts), missing-part detected: {}\n",
+		                         span_ok ? "ok" : "FAIL", files.size(), missing_detected ? "ok" : "FAIL");
+	}
+
+	std::error_code ec;
+	fs::remove(temp, ec);
+	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
+	return ok ? 0 : 1;
+}
+#endif
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+	const std::vector<std::string_view> args(argv + 1, argv + argc);
+	if (args.empty())
+	{
+		std::cout << usage;
+		return 1;
+	}
+
+	const std::string_view command = args[0];
+	try
+	{
+#ifdef DEF_CLAUDE_TESTING
+		if (command == "selftest")
+		{
+			return cmd_selftest();
+		}
+		if (command == "splitwrite" && args.size() >= 2)
+		{
+			std::uint64_t part = 4ull * 1024 * 1024;
+			if (const auto value = option_value(args, "--part-mb"))
+			{
+				part = static_cast<std::uint64_t>(std::stoull(std::string(*value))) * 1024 * 1024;
+			}
+			return cmd_splitwrite(fs::path(args[1]), part);
+		}
+		if (command == "splitread" && args.size() >= 2)
+		{
+			return cmd_splitread(fs::path(args[1]));
+		}
+#endif
+		const std::vector<std::uint8_t> key = load_key(args);
+		const bool json = has_flag(args, "--json");
+
+		if (command == "genkey" && args.size() >= 2)
+		{
+			return cmd_genkey(fs::path(args[1]));
+		}
+		if (command == "create" && args.size() >= 2)
+		{
+			return cmd_create(fs::path(args[1]), has_flag(args, "--encrypt"), key);
+		}
+		if (command == "add" && args.size() >= 4)
+		{
+			entry_type type = entry_type::data;
+			if (const auto value = option_value(args, "--type"))
+			{
+				type = parse_type(*value);
+			}
+			return cmd_add(fs::path(args[1]), std::string(args[2]), fs::path(args[3]), type, key);
+		}
+		if (command == "list" && args.size() >= 2)
+		{
+			return cmd_list(fs::path(args[1]), json, key);
+		}
+		if (command == "tree" && args.size() >= 2)
+		{
+			return cmd_tree(fs::path(args[1]), key);
+		}
+		if (command == "inspect" && args.size() >= 3)
+		{
+			return cmd_inspect(fs::path(args[1]), std::string(args[2]), json, key);
+		}
+		if (command == "extract" && args.size() >= 4)
+		{
+			return cmd_extract(fs::path(args[1]), std::string(args[2]), fs::path(args[3]), key);
+		}
+		if (command == "extract-all" && args.size() >= 3)
+		{
+			return cmd_extract_all(fs::path(args[1]), fs::path(args[2]), key);
+		}
+		if (command == "remove" && args.size() >= 3)
+		{
+			return cmd_remove(fs::path(args[1]), std::string(args[2]), key);
+		}
+		if (command == "move" && args.size() >= 4)
+		{
+			return cmd_move(fs::path(args[1]), std::string(args[2]), std::string(args[3]), key);
+		}
+		if (command == "train-dict" && args.size() >= 2)
+		{
+			std::size_t capacity = default_dictionary_capacity;
+			if (const auto value = option_value(args, "--capacity"))
+			{
+				capacity = static_cast<std::size_t>(std::stoull(std::string(*value)));
+			}
+			return cmd_train_dict(fs::path(args[1]), capacity, key);
+		}
+		if (command == "compact" && args.size() >= 2)
+		{
+			return cmd_compact(fs::path(args[1]), key);
+		}
+		if (command == "stats" && args.size() >= 2)
+		{
+			return cmd_stats(fs::path(args[1]), json, key);
+		}
+		if (command == "verify" && args.size() >= 2)
+		{
+			return cmd_verify(fs::path(args[1]), json, key);
+		}
+
+		std::cout << usage;
+		return 1;
+	}
+	catch (const std::exception& error)
+	{
+		std::cerr << std::format("error: {}\n", error.what());
+		return 1;
+	}
+}

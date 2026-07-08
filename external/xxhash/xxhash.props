@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Opt-in: import this from a .vcxproj to use xxHash (single header, BSD-2).
+     Include as: #include <xxhash.h>
+     Exactly one .cpp in the importing project defines XXH_IMPLEMENTATION before
+     including the header (see projects/hba/src/xxhash_impl.cpp). Everywhere else the
+     header provides plain declarations. The .hba format hashes with XXH3-64 (name /
+     lookup) and XXH3-128 (content / integrity); C# matches via System.IO.Hashing. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(SolutionDir)external\xxhash;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

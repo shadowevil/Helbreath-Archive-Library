@@ -1,0 +1,254 @@
+#include "hba/codec.h"
+
+#include <zdict.h>
+#include <zstd.h>
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <stdexcept>
+
+// Windows CNG (BCrypt) provides AES-256-GCM without a third-party crypto dependency. This
+// is the only Windows-only translation unit in the library; everything else is portable.
+#include <windows.h>
+
+#include <bcrypt.h>
+
+#pragma comment(lib, "bcrypt.lib")
+
+namespace hb::hba
+{
+
+namespace
+{
+
+[[nodiscard]] bool nt_success(NTSTATUS status) { return status >= 0; }
+
+void check_nt(NTSTATUS status, const char* what)
+{
+	if (!nt_success(status))
+	{
+		throw std::runtime_error(
+			std::format("hba crypto: {} failed (0x{:08X})", what, static_cast<std::uint32_t>(status)));
+	}
+}
+
+// RAII for a CNG AES-GCM key bound to a 32-byte key. Isolated so encrypt/decrypt share it.
+class gcm_key
+{
+public:
+	explicit gcm_key(std::span<const std::uint8_t> key)
+	{
+		if (key.size() != aead_key_size)
+		{
+			throw std::runtime_error("hba crypto: key must be 32 bytes");
+		}
+		check_nt(BCryptOpenAlgorithmProvider(&m_alg, BCRYPT_AES_ALGORITHM, nullptr, 0),
+		         "open AES provider");
+		check_nt(BCryptSetProperty(m_alg, BCRYPT_CHAINING_MODE,
+		                           reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+		                           sizeof(BCRYPT_CHAIN_MODE_GCM), 0),
+		         "set GCM mode");
+		check_nt(BCryptGenerateSymmetricKey(m_alg, &m_key, nullptr, 0,
+		                                    reinterpret_cast<PUCHAR>(const_cast<std::uint8_t*>(key.data())),
+		                                    static_cast<ULONG>(key.size()), 0),
+		         "import key");
+	}
+
+	~gcm_key()
+	{
+		if (m_key != nullptr)
+		{
+			BCryptDestroyKey(m_key);
+		}
+		if (m_alg != nullptr)
+		{
+			BCryptCloseAlgorithmProvider(m_alg, 0);
+		}
+	}
+
+	gcm_key(const gcm_key&) = delete;
+	gcm_key& operator=(const gcm_key&) = delete;
+
+	[[nodiscard]] BCRYPT_KEY_HANDLE handle() const { return m_key; }
+
+private:
+	BCRYPT_ALG_HANDLE m_alg = nullptr;
+	BCRYPT_KEY_HANDLE m_key = nullptr;
+};
+
+void fill_auth_info(BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO& info, std::span<const std::uint8_t> nonce,
+                    std::span<const std::uint8_t> aad, std::uint8_t* tag, std::size_t tag_size)
+{
+	BCRYPT_INIT_AUTH_MODE_INFO(info);
+	info.pbNonce = const_cast<PUCHAR>(nonce.data());
+	info.cbNonce = static_cast<ULONG>(nonce.size());
+	info.pbAuthData = aad.empty() ? nullptr : const_cast<PUCHAR>(aad.data());
+	info.cbAuthData = static_cast<ULONG>(aad.size());
+	info.pbTag = tag;
+	info.cbTag = static_cast<ULONG>(tag_size);
+}
+
+} // namespace
+
+std::vector<std::uint8_t> zstd_compress(std::span<const std::uint8_t> raw, int level,
+                                        std::span<const std::uint8_t> dictionary)
+{
+	const std::size_t bound = ZSTD_compressBound(raw.size());
+	std::vector<std::uint8_t> out(bound);
+
+	std::size_t written = 0;
+	if (dictionary.empty())
+	{
+		written = ZSTD_compress(out.data(), out.size(), raw.data(), raw.size(), level);
+	}
+	else
+	{
+		ZSTD_CCtx* cctx = ZSTD_createCCtx();
+		if (cctx == nullptr)
+		{
+			throw std::runtime_error("hba: ZSTD_createCCtx failed");
+		}
+		written = ZSTD_compress_usingDict(cctx, out.data(), out.size(), raw.data(), raw.size(),
+		                                  dictionary.data(), dictionary.size(), level);
+		ZSTD_freeCCtx(cctx);
+	}
+	if (ZSTD_isError(written) != 0)
+	{
+		throw std::runtime_error(std::format("hba: zstd compress: {}", ZSTD_getErrorName(written)));
+	}
+	out.resize(written);
+	return out;
+}
+
+std::vector<std::uint8_t> zstd_decompress(std::span<const std::uint8_t> compressed,
+                                          std::size_t raw_size,
+                                          std::span<const std::uint8_t> dictionary)
+{
+	std::vector<std::uint8_t> out(raw_size);
+	std::size_t written = 0;
+	if (dictionary.empty())
+	{
+		written = ZSTD_decompress(out.data(), out.size(), compressed.data(), compressed.size());
+	}
+	else
+	{
+		ZSTD_DCtx* dctx = ZSTD_createDCtx();
+		if (dctx == nullptr)
+		{
+			throw std::runtime_error("hba: ZSTD_createDCtx failed");
+		}
+		written = ZSTD_decompress_usingDict(dctx, out.data(), out.size(), compressed.data(),
+		                                    compressed.size(), dictionary.data(), dictionary.size());
+		ZSTD_freeDCtx(dctx);
+	}
+	if (ZSTD_isError(written) != 0)
+	{
+		throw std::runtime_error(std::format("hba: zstd decompress: {}", ZSTD_getErrorName(written)));
+	}
+	if (written != raw_size)
+	{
+		throw std::runtime_error("hba: zstd decompressed size mismatch (corrupt entry)");
+	}
+	return out;
+}
+
+std::vector<std::uint8_t> zstd_train_dictionary(const std::vector<std::vector<std::uint8_t>>& samples,
+                                                std::size_t dictionary_capacity)
+{
+	std::vector<std::uint8_t> concatenated;
+	std::vector<std::size_t> sizes;
+	sizes.reserve(samples.size());
+	for (const auto& sample : samples)
+	{
+		concatenated.insert(concatenated.end(), sample.begin(), sample.end());
+		sizes.push_back(sample.size());
+	}
+	if (concatenated.empty() || sizes.size() < 4)
+	{
+		return {}; // zstd needs a handful of samples to train anything useful
+	}
+
+	std::vector<std::uint8_t> dictionary(dictionary_capacity);
+	const std::size_t written = ZDICT_trainFromBuffer(dictionary.data(), dictionary.size(),
+	                                                  concatenated.data(), sizes.data(),
+	                                                  static_cast<unsigned>(sizes.size()));
+	if (ZDICT_isError(written) != 0)
+	{
+		// Not fatal: too little / too uniform sample material simply yields no dictionary.
+		return {};
+	}
+	dictionary.resize(written);
+	return dictionary;
+}
+
+void random_bytes(std::span<std::uint8_t> out)
+{
+	check_nt(BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()),
+	                         BCRYPT_USE_SYSTEM_PREFERRED_RNG),
+	         "random bytes");
+}
+
+std::vector<std::uint8_t> aead_encrypt(std::span<const std::uint8_t> key,
+                                       std::span<const std::uint8_t> nonce,
+                                       std::span<const std::uint8_t> plaintext,
+                                       std::span<const std::uint8_t> aad)
+{
+	if (nonce.size() != aead_nonce_size)
+	{
+		throw std::runtime_error("hba crypto: nonce must be 12 bytes");
+	}
+	const gcm_key key_handle(key);
+
+	std::vector<std::uint8_t> out(plaintext.size() + aead_tag_size);
+	std::array<std::uint8_t, aead_tag_size> tag{};
+
+	BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+	fill_auth_info(info, nonce, aad, tag.data(), tag.size());
+
+	ULONG produced = 0;
+	check_nt(BCryptEncrypt(key_handle.handle(), const_cast<PUCHAR>(plaintext.data()),
+	                       static_cast<ULONG>(plaintext.size()), &info, nullptr, 0, out.data(),
+	                       static_cast<ULONG>(plaintext.size()), &produced, 0),
+	         "encrypt");
+	std::copy(tag.begin(), tag.end(), out.begin() + static_cast<std::ptrdiff_t>(plaintext.size()));
+	return out;
+}
+
+std::vector<std::uint8_t> aead_decrypt(std::span<const std::uint8_t> key,
+                                       std::span<const std::uint8_t> nonce,
+                                       std::span<const std::uint8_t> ciphertext_with_tag,
+                                       std::span<const std::uint8_t> aad)
+{
+	if (nonce.size() != aead_nonce_size)
+	{
+		throw std::runtime_error("hba crypto: nonce must be 12 bytes");
+	}
+	if (ciphertext_with_tag.size() < aead_tag_size)
+	{
+		throw std::runtime_error("hba crypto: ciphertext too short for a tag");
+	}
+	const std::size_t cipher_size = ciphertext_with_tag.size() - aead_tag_size;
+	const gcm_key key_handle(key);
+
+	std::array<std::uint8_t, aead_tag_size> tag{};
+	std::copy(ciphertext_with_tag.begin() + static_cast<std::ptrdiff_t>(cipher_size),
+	          ciphertext_with_tag.end(), tag.begin());
+
+	BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+	fill_auth_info(info, nonce, aad, tag.data(), tag.size());
+
+	std::vector<std::uint8_t> out(cipher_size);
+	ULONG produced = 0;
+	const NTSTATUS status =
+		BCryptDecrypt(key_handle.handle(), const_cast<PUCHAR>(ciphertext_with_tag.data()),
+		              static_cast<ULONG>(cipher_size), &info, nullptr, 0, out.data(),
+		              static_cast<ULONG>(cipher_size), &produced, 0);
+	if (!nt_success(status))
+	{
+		throw std::runtime_error("hba crypto: decrypt/authentication failed (wrong key or tampered)");
+	}
+	return out;
+}
+
+} // namespace hb::hba

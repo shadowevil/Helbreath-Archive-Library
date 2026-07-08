@@ -1,0 +1,14 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+  </Configurations>
+  <Folder Name="/cpp/">
+    <Project Path="external/zstd/zstd.vcxproj" Id="a1b2c3d4-0002-4a5b-8c7d-200000000003" />
+    <Project Path="projects/hba/hba.vcxproj" Id="a1b2c3d4-0002-4a5b-8c7d-200000000001" />
+    <Project Path="projects/hba/cli/hbacli.vcxproj" Id="a1b2c3d4-0002-4a5b-8c7d-200000000002" />
+  </Folder>
+  <Folder Name="/csharp/">
+    <Project Path="projects/hbatool/Hba.Core/Hba.Core.csproj" Id="a1b2c3d4-0003-4a5b-8c7d-300000000001" />
+    <Project Path="projects/hbatool/Hba.Cli/Hba.Cli.csproj" Id="a1b2c3d4-0003-4a5b-8c7d-300000000002" />
+  </Folder>
+</Solution>

@@ -1,0 +1,285 @@
+# .hba archive format spec (HBA1)
+
+Status: IMPLEMENTED and shipping (HBA1, minor version 0). Both implementations exist and
+are cross-validated: the C++ library hb::hba (projects/hba) and the C# library Hba.Core.
+The game client mounts .hba archives (including split/spanned sets) in production; the
+hbacli and hbacs tools author and inspect them. This document remains the single source of
+truth for the on-disk bytes.
+Scope: this document is the single source of truth for the on-disk byte layout. The
+C++ library and the C# library are two INDEPENDENT implementations of this spec, kept
+honest against each other with golden files. When code and this doc disagree, the doc
+is wrong or the code is wrong - never "whatever the struct happens to serialize".
+
+All multi-byte integers are LITTLE-ENDIAN. No compiler struct packing is assumed on
+either side: every field is read/written by explicit offset. ASCII only.
+
+
+## 0. Design intent (why the bytes are shaped this way)
+
+- Path-addressed, not slot-addressed. Every asset has a UTF-8 path (e.g.
+  "sprites/items/longsword"). Lookup is O(1) via a hash table. "Folders" are virtual:
+  they are just shared path prefixes, never stored as objects. Move/rename a folder =
+  bulk edit of path strings for the affected entries; zero pixel data moves.
+- mmap-friendly. A reader maps the whole file and seeks to an entry's data_offset. Data
+  blobs are 16-byte aligned.
+- Mutable via append + compact. Updating an asset appends a new blob at the data tail
+  and rewrites only the (small) trailer. The old blob becomes dead space, reclaimed by
+  an explicit compact/vacuum pass.
+- Compress then encrypt. raw bytes -> zstd (optional shared dictionary) -> optional
+  per-entry AEAD. Never the reverse (ciphertext does not compress).
+- Self-describing. Frame tables, sheet dimensions, logical sizes, and audio format all
+  live UNCOMPRESSED in a meta region, so a tool reads geometry without touching pixels.
+
+
+## 1. Physical layout
+
+    +-----------------------------+  offset 0
+    | header (128 bytes, fixed)   |
+    +-----------------------------+  header.data_offset (128)
+    | data region                 |  append-only; live + dead blobs interleaved
+    |   blob, blob, blob, ...      |  each blob 16-byte aligned
+    +-----------------------------+  <- trailer starts here (rewritten on every save)
+    | dictionary blob (optional)  |
+    | meta region                 |  uncompressed per-entry side-data
+    | path blob                   |  concatenated UTF-8 path strings
+    | index region                |  fixed-size entry records
+    | hash table                  |  name_hash -> entry index
+    +-----------------------------+
+    | footer (32 bytes, fixed)    |  at EOF; enables end-scan validation
+    +-----------------------------+
+
+The header carries absolute offsets to every trailer section, so section order inside
+the trailer is not load-bearing (the order above is what the writer emits). The footer
+lets a reader validate from EOF and detect truncation.
+
+
+## 2. Header (128 bytes at offset 0)
+
+    off  size  field                type    notes
+    0    4     magic                char[4] 'H','B','A','1' (major version is the '1')
+    4    2     version_minor        u16     backward-compatible additions bump this
+    6    2     header_flags         u16     bit0 has_dictionary
+                                            bit1 any_entry_encrypted
+    8    16    archive_uuid         u8[16]  random at creation; stable across rewrites
+    24   4     encryption_algo      u32     0 none, 1 aes-256-gcm, 2 chacha20-poly1305
+    28   4     kdf_algo             u32     0 none, 1 hkdf-sha256, 2 argon2id
+    32   8     data_offset          u64     start of data region (normally 128)
+    40   8     data_used            u64     bytes from data_offset to trailer start
+    48   8     dict_offset          u64     0 if no dictionary
+    56   8     dict_size            u64
+    64   8     meta_offset          u64
+    72   8     meta_size            u64
+    80   8     pathblob_offset      u64
+    88   8     pathblob_size        u64
+    96   8     index_offset         u64
+    104  8     index_size           u64     == entry_count * entry_record_size
+    112  8     hashtable_offset     u64
+    120  4     entry_count          u32
+    124  4     hashtable_slots      u32     power of two; slot size 4 bytes
+
+entry_record_size is fixed at 80 (see section 4). hashtable size in bytes =
+hashtable_slots * 4.
+
+
+## 3. Data region
+
+A sequence of blobs. Each blob is one entry's payload after the transform pipeline:
+
+    raw asset bytes
+      -> (if entry_flags.zstd) zstd compress, using the shared dictionary if
+         entry_flags.dict is set
+      -> (if entry_flags.encrypted) AEAD encrypt with a fresh 12-byte nonce; the
+         16-byte auth tag is APPENDED to the ciphertext
+
+stored_size in the entry record counts the on-disk bytes (compressed + tag if any).
+Blobs start on 16-byte boundaries; padding between blobs is undefined dead bytes.
+Dead space (superseded blobs after an update) is simply not referenced by any live
+entry and is reclaimed by compact (section 8).
+
+
+## 4. Index region: entry records (80 bytes each)
+
+    off  size  field           type     notes
+    0    16    content_hash    u8[16]   xxhash3-128 of the RAW (pre-transform) bytes
+    16   8     name_hash       u64      xxhash3-64 of the path (for hash-table probe)
+    24   8     data_offset     u64      absolute offset of this entry's blob
+    32   8     stored_size     u64      on-disk blob size (post-transform, incl. tag)
+    40   8     raw_size        u64      uncompressed, pre-encryption size
+    48   4     path_offset     u32      byte offset into the path blob
+    52   2     path_length     u16      path length in bytes (UTF-8, not terminated)
+    54   2     type            u16      0 data, 1 image, 2 spritesheet, 3 audio
+    56   2     entry_flags     u16      bit0 zstd, bit1 encrypted, bit2 dict,
+                                        bit3 dead (skipped by readers; used mid-compact)
+    58   4     meta_offset     u32      byte offset into the meta region (0 if type=data)
+    62   4     meta_size       u32
+    66   12    nonce           u8[12]   AEAD nonce; all-zero if not encrypted
+    78   2     reserved        u16      must be 0
+
+content_hash doubles as the dedup key: two entries with identical raw bytes may share a
+single blob (same data_offset/stored_size). AEAD additional-authenticated-data (AAD)
+is the entry's path bytes concatenated with content_hash, binding a ciphertext to its
+identity so blobs cannot be swapped between entries.
+
+
+## 5. Meta region (uncompressed, type-specific)
+
+Referenced by entry.meta_offset / meta_size. Never compressed or encrypted, so tools
+read it without a key or a codec.
+
+type = 0 (data): no meta record (meta_offset/size = 0). Blob is arbitrary bytes
+  (json, registries, text, ...).
+
+type = 1 (image): a single raw RGBA8 image.
+    off  size  field
+    0    2     width       u16   pixels
+    2    2     height      u16
+    4    2     logical_w   u16   on-screen footprint (== width unless HD-baked)
+    6    2     logical_h   u16
+  Blob = width * height * 4 raw RGBA bytes (pre-zstd).
+
+type = 2 (spritesheet): one raw RGBA8 sheet + a frame table.
+    off  size  field
+    0    2     sheet_w     u16
+    2    2     sheet_h     u16
+    4    2     logical_w   u16
+    6    2     logical_h   u16
+    8    4     frame_count u32
+    12   ...   frames      frame_count * frame_record (12 bytes each)
+  frame_record (mirrors the 1999 layout, the field the whole project already speaks):
+    off  size  field
+    0    2     x           u16   atlas sample rect into the sheet
+    2    2     y           u16
+    4    2     w           u16
+    6    2     h           u16
+    8    2     pivot_x     i16   anchor offset; draw dest = anchor + pivot
+    10   2     pivot_y     i16
+  Blob = sheet_w * sheet_h * 4 raw RGBA bytes.
+
+type = 3 (audio): the ORIGINAL encoded audio file (ogg/wav), stored as-is. Unlike
+images, audio is not decoded to PCM: ogg is already entropy-coded, there is no GPU
+zero-decode win, and decoding balloons size. zstd is typically left OFF for ogg (flag
+it per entry). Meta records format for quick inspection without decoding:
+    off  size  field
+    0    4     sample_rate u32   Hz
+    4    2     channels    u16
+    6    2     codec       u16   0 wav/pcm, 1 ogg-vorbis
+    8    4     frame_count u32   sample frames (0 if unknown without decode)
+
+
+## 6. Path blob
+
+Concatenated UTF-8 path bytes for all entries, no separators, no terminators. Each
+entry slices it with path_offset / path_length. Paths use '/' as the virtual folder
+separator, no leading slash, case-sensitive. There is no directory object: the folder
+tree a tool shows is derived by splitting paths on '/'.
+
+
+## 7. Hash table (name lookup)
+
+hashtable_slots u32 slots (power of two). Empty slot = 0xFFFFFFFF. Insert/lookup:
+
+    slot = name_hash & (hashtable_slots - 1)
+    linear-probe forward (wrapping) until the slot's entry has a matching name_hash
+    AND a byte-equal path (name_hash collisions are confirmed against the real path).
+
+Target load factor <= 0.70; the writer grows slots to the next power of two as needed.
+name_hash is xxhash3-64 of the path bytes.
+
+
+## 8. Mutation semantics
+
+- add(path, bytes, type, meta): append a blob to the data tail, add an entry, rewrite
+  the trailer. If content_hash already exists, reuse that blob (dedup).
+- replace(path, ...): append the new blob, repoint the entry, leave the old blob dead.
+- remove(path): drop the entry (and its hash-table slot); its blob becomes dead.
+- move/rename(old_prefix, new_prefix): rewrite path strings + name_hash + hash table
+  for every entry under the prefix. No blob moves.
+- compact/vacuum: stream live blobs into a fresh file in index order, dropping dead
+  space, rebuild dict/meta/path/index/hashtable/footer. This is the only operation that
+  reclaims space; everything else only appends.
+
+Concurrency: many readers may mmap a file at once. A writer takes exclusive access
+(append + atomic trailer rewrite); readers open a consistent snapshot via the footer.
+
+
+## 9. Encryption
+
+- Encryption is OPTIONAL and per archive: header.encryption_algo = none leaves every blob
+  in the clear. When set, it currently means aes-256-gcm (chacha20-poly1305 is reserved).
+- A 32-byte master key is supplied to the library at open()/save() time and is NEVER stored
+  in the archive. v0 takes the key raw from a keyfile; header.kdf_algo stays none (passphrase
+  KDF via argon2id/hkdf is reserved for a later version).
+- Order is compress THEN encrypt. Each encrypted entry uses a fresh random 12-byte nonce
+  (stored in the record); the 16-byte GCM tag is APPENDED to the ciphertext, so
+  stored_size = ciphertext + 16. AAD = path bytes || content_hash (both on-disk plaintext,
+  so available at decrypt time; this binds a ciphertext to its exact entry).
+- The dictionary section is encrypted the same way when encryption is on, laid out as
+  nonce(12) || ciphertext || tag(16), with a fixed AAD of the ASCII bytes "hba:dictionary:v1".
+- The meta region and path blob are NOT encrypted (they are geometry/paths, not asset
+  payload) - deliberate, so a tool browses structure without the key. Hiding names too would
+  be a future whole-trailer mode, not v0.
+- Implementation note: on Windows the C++ library uses CNG (BCrypt) for AES-256-GCM; the C#
+  library uses System.Security.Cryptography.AesGcm. Both are standard AES-256-GCM and
+  interoperate on the same bytes.
+
+
+## 10. Footer (32 bytes at EOF)
+
+    off  size  field           notes
+    0    8     trailer_offset  u64   start of the trailer (dict/meta/path/index/hash)
+    8    16    trailer_hash    u8[16] xxhash3-128 over [trailer_offset .. footer start)
+    24   4     parts_len       u32   0 = single file; else spanned parts-table byte length (see 12)
+    28   4     magic           char[4] 'H','B','A','1'
+
+A reader validates by seeking to EOF-32, checking the magic, then hashing the trailer
+and comparing. A mismatch means truncation or corruption. `parts_len` was `reserved`
+(must-be-0) through the single-file era, so a single-file archive is byte-identical to a
+pre-spanning writer; a non-zero value marks a spanned set (section 12).
+
+
+## 11. Spanned volumes (splitting a large archive across files)
+
+To keep any single file under a size cap (e.g. 99 MB, so hosts/tools that dislike huge
+files stay happy), an archive may be written as a PRIMARY `name.hba` plus ordered sidecar
+data files `name.hbap1`, `name.hbap2`, ... All parts are required to reopen the set.
+
+The logical byte stream is unchanged - the directory (header + trailer + footer) still
+addresses data by a single contiguous logical offset space starting at `data_offset`
+(128). Splitting is purely physical:
+
+- The PRIMARY holds `header + volume-0 data + trailer + parts_table + footer`. Its trailer
+  section offsets in the header (dict/meta/path/index/hashtable) are therefore the PHYSICAL
+  positions in the primary, sitting right after volume-0 data (not after all data). For a
+  single-file archive physical == logical, so this is the same as sections 1-10.
+- Each sidecar `name.hbapK` is raw `volume-K data` only (no header/footer). A blob never
+  straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts.
+- Index records still store LOGICAL data offsets. A reader maps a logical offset to a
+  (file, physical offset) using: volume 0 = `[data_offset, data_offset + c0)` in the
+  primary where `c0 = trailer_offset - data_offset`; volume K = the next
+  `sidecar_len[K]` bytes, physically at offset 0 of `name.hbapK`.
+
+Parts table (immediately before the footer, inside the hashed trailer range; length =
+footer `parts_len`):
+
+    off  size  field            notes
+    0    2     version          u16   = 1
+    2    2     sidecar_count     u16   N (number of .hbapK files)
+    4    4     part_size_bytes   u32   the cap the writer used (informational / UI)
+    8    8*N   sidecar_len[]     u64   byte length of each sidecar, in order
+
+Open-time validation: the sum `c0 + sum(sidecar_len)` must equal `data_used`; every
+`name.hbapK` must exist and match `sidecar_len[K]` exactly, otherwise the archive is
+reported as corrupt / missing a data part. A pre-spanning (single-file-only) reader that
+opens a spanned primary reads `parts_len` as the old `reserved` and ignores it, then fails
+cleanly (seek past end) on the first entry whose data lives in a sidecar - it never returns
+wrong bytes.
+
+
+## 12. Open questions / to settle before implementation
+
+- entry_record_size is frozen at 80; adding fields later means a version_minor bump and
+  a reserved-field reinterpretation, or an HBA2 major.
+- Do we need a per-archive "listfile"-style human name table beyond paths? (Probably no;
+  paths already are the names.)
+- Argon2id parameters (memory/iterations) if passphrase KDF is used.
+- Whether dedup (shared blobs) is on by default or opt-in per add.
