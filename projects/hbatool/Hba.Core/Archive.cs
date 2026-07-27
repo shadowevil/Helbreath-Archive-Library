@@ -529,35 +529,94 @@ public sealed class Archive
         file.PutU32((uint)partsLen); // footer reserved := parts-table length (0 => single file)
         file.PutBytes(Format.Magic);
 
+        // Two-phase commit: every volume is first written to a sibling ".tmp" and flushed to the
+        // device, then each tmp is atomically swapped over its final name. Each final path therefore
+        // holds either the complete old file or the complete new file - never a torn write, never a
+        // stale file with a touched mtime.
+        //
+        // Scope of that guarantee, precisely:
+        // - It covers process death (kill / crash), which is what the rename buys us. It is NOT a
+        //   power-loss guarantee: the file CONTENTS are flushed to the device, but the directory
+        //   entry the rename updates is not, so an unflushed metadata journal can still lose the
+        //   swap itself across a hard power cut.
+        // - It is PER FILE. A spanned archive commits its volumes one rename at a time, so a kill
+        //   mid-sequence can leave a mixed set. That is detected, not silently served: every volume
+        //   is written with a fresh index, and the per-entry content hash is verified on decode in
+        //   Open's lazy loader, so a stale part fails loudly. A mixed set whose part lengths differ
+        //   is rejected outright at open time by the parts-table length check.
         var written = new List<string> { basePath };
-        File.WriteAllBytes(basePath, file.ToArray());
-
-        ulong sidecarStart = ends[0];
-        for (int v = 1; v < volumeCount; v++)
+        var swaps = new List<(string Final, string Tmp)> { (basePath, basePath + ".tmp") };
+        try
         {
-            var w = new ByteWriter();
-            for (int i = 0; i < count; i++)
+            WriteDurable(basePath + ".tmp", file.ToArray());
+
+            ulong sidecarStart = ends[0];
+            for (int v = 1; v < volumeCount; v++)
             {
-                if (dataOffsets[i] < sidecarStart || dataOffsets[i] >= ends[v]) continue;
-                w.PadUntil(dataOffsets[i] - sidecarStart);
-                w.PutBytes(blobs[i]);
+                var w = new ByteWriter();
+                for (int i = 0; i < count; i++)
+                {
+                    if (dataOffsets[i] < sidecarStart || dataOffsets[i] >= ends[v]) continue;
+                    w.PadUntil(dataOffsets[i] - sidecarStart);
+                    w.PutBytes(blobs[i]);
+                }
+                w.PadUntil(ends[v] - sidecarStart);
+                string sidecar = basePath + "p" + v;
+                WriteDurable(sidecar + ".tmp", w.ToArray());
+                swaps.Add((sidecar, sidecar + ".tmp"));
+                written.Add(sidecar);
+                sidecarStart = ends[v];
             }
-            w.PadUntil(ends[v] - sidecarStart);
-            string sidecar = basePath + "p" + v;
-            File.WriteAllBytes(sidecar, w.ToArray());
-            written.Add(sidecar);
-            sidecarStart = ends[v];
+
+            foreach (var (final, tmp) in swaps) SwapDurable(tmp, final);
+        }
+        catch
+        {
+            foreach (var (_, tmp) in swaps)
+            {
+                try { File.Delete(tmp); } catch { /* best effort; a leftover .tmp is inert */ }
+            }
+            throw;
         }
 
-        // Sweep away any sidecars left by a previous, larger split of this archive.
+        // Sweep away any sidecars left by a previous, larger split of this archive, plus any ".tmp"
+        // volumes orphaned by an earlier save that was killed between writing and swapping (the
+        // in-flight cleanup below only runs for exceptions, never for a kill).
         for (int v = volumeCount; ; v++)
         {
             string stale = basePath + "p" + v;
-            if (!File.Exists(stale)) break;
-            File.Delete(stale);
+            bool any = false;
+            foreach (string path in new[] { stale, stale + ".tmp" })
+            {
+                if (!File.Exists(path)) continue;
+                try { File.Delete(path); any = true; } catch { /* leave it; it is inert */ }
+            }
+            if (!any) break;
         }
 
         return written;
+    }
+
+    // Writes bytes to path and does not return until they are physically flushed to the device
+    // (Flush(true) = FlushFileBuffers), so the subsequent swap can never expose a partial file.
+    private static void WriteDurable(string path, byte[] bytes)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(flushToDisk: true);
+    }
+
+    // Atomically replaces final with tmp: ReplaceFile when the target exists, else a plain rename.
+    private static void SwapDurable(string tmp, string final)
+    {
+        if (File.Exists(final))
+        {
+            File.Replace(tmp, final, destinationBackupFileName: null, ignoreMetadataErrors: true);
+        }
+        else
+        {
+            File.Move(tmp, final);
+        }
     }
 
     // Writes a single-file .hba. This is exactly SaveSplit with an unbounded part size (which
@@ -803,6 +862,18 @@ public sealed class Archive
                 if (zstdEntry)
                 {
                     stage = Codec.ZstdDecompress(stage, (int)capturedRec.raw, entryDict);
+                }
+                // Verify the decoded payload against the index's content hash (XXH3-128 over the raw
+                // bytes, so this costs far less than the decompression above). Without it a data blob
+                // that does not match its index entry reads back as valid content: the trailer hash
+                // covers only the primary's directory, and sidecars are checked by length alone, so a
+                // spanned archive whose volumes come from different saves (a kill between the per-file
+                // swaps in SaveSplit) would silently serve stale bytes under a fresh index.
+                if (!Hashing.HashContent(stage).AsSpan().SequenceEqual(capturedRec.hash))
+                {
+                    throw new InvalidDataException(
+                        $"content hash mismatch for '{self.Path}' (stale or corrupt data" +
+                        (spannedLen != 0 ? "; a spanned part may be from a different save)" : ")"));
                 }
                 return stage;
             }, capturedRec.raw);
