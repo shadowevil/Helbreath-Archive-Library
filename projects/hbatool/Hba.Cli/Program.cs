@@ -22,12 +22,21 @@ Usage:
   hbacs train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
   hbacs stats    <archive.hba> [--json] [--keyfile <k>]
   hbacs verify   <archive.hba> [--json] [--keyfile <k>]
+  hbacs split    <archive.hba> --part-size <bytes> [--keyfile <k>]
+  hbacs finish-save <archive.hba> [--json] [--keyfile <k>]
   hbacs convert-client <client-root> <out-root> [--level N] [--part-mb N] [--no-split]
+
+Every command that saves keeps a spanned set spanned at its recorded part size; 'split' changes
+the part size ('--part-size 0' writes one file). 'finish-save' completes a save that was
+interrupted between its file swaps, from the '.tmp' files it kept, once they verify.
 """;
 
 const int DefaultDictionaryCapacity = 112640;
 
 var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+
+// Commands whose failure on an archive gets the finish-save hint when '.tmp' files stand next to it.
+string[] archiveCommands = { "add", "list", "tree", "inspect", "extract", "remove", "train-dict", "stats", "verify", "split" };
 
 if (args.Length == 0)
 {
@@ -225,12 +234,73 @@ try
                     entries = arc.Count, ok = bad.Count == 0, mismatched = bad,
                     failures = failures.Select(f => new { path = f.Path, error = f.Error })
                 }, jsonOpts));
+                if (bad.Count > 0) PrintFinishSaveHint(Console.Error, args[1]); // stdout stays JSON
                 return bad.Count == 0 ? 0 : 1;
             }
             if (bad.Count == 0) { Console.WriteLine($"OK - {arc.Count} entries, trailer + all content hashes valid"); return 0; }
             Console.WriteLine($"FAIL - {bad.Count} of {arc.Count} entries failed verification:");
             foreach (var f in failures) Console.WriteLine($"  {f.Path}: {f.Error}");
+            PrintFinishSaveHint(Console.Out, args[1]);
             return 1;
+        }
+
+        case "split" when args.Length >= 2:
+        {
+            // Re-saves the archive at a new part size: a spanned set at that cap, or one file for 0
+            // (sidecars removed). The only command that changes a set's shape (spec sect. 8).
+            string? sizeText = OptionValue(args, "--part-size");
+            if (sizeText == null || !long.TryParse(sizeText, out long partSize) || partSize < 0)
+            {
+                Console.Error.WriteLine("error: split needs --part-size <bytes> (0 writes a single file)");
+                return 1;
+            }
+            if (partSize > uint.MaxValue)
+            {
+                Console.Error.WriteLine($"error: --part-size {partSize} is above {uint.MaxValue}, the largest part_size_bytes the parts table records (a u32)");
+                return 1;
+            }
+            using var arc = Archive.Open(args[1], key);
+            var files = arc.SaveSplit(args[1], partSize == 0 ? long.MaxValue : partSize, key);
+            Console.WriteLine(files.Count == 1
+                ? $"saved {args[1]} as one file ({new FileInfo(files[0]).Length} bytes)"
+                : $"saved {args[1]} as {files.Count} files at a {partSize}-byte cap: " +
+                  string.Join(", ", files.Select(f => $"{Path.GetFileName(f)} ({new FileInfo(f).Length})")));
+            return 0;
+        }
+
+        case "finish-save" when args.Length >= 2:
+        {
+            // The explicit roll-forward of an interrupted save (spec sect. 8). A refusal changes nothing
+            // and exits 1 with its reason; a failed swap or final verify throws (the error line below,
+            // no JSON), and running finish-save again completes it.
+            var result = Archive.FinishSave(args[1], key);
+            string? reason = result.Reason switch
+            {
+                null => null,
+                FinishSaveRefusal.NoTmp => "no-tmp",
+                FinishSaveRefusal.CurrentSetVerifies => "current-set-verifies",
+                FinishSaveRefusal.CandidatesInvalid => "candidates-invalid",
+                FinishSaveRefusal.KeyRequired => "key-required",
+                _ => throw new InvalidOperationException($"unknown refusal {result.Reason}"),
+            };
+            if (json)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    ok = result.Finished, finished = result.Finished,
+                    swapped = result.Swapped.Select(Path.GetFileName), removed = result.Removed.Select(Path.GetFileName), reason
+                }, jsonOpts));
+                return result.Finished ? 0 : 1;
+            }
+            if (!result.Finished)
+            {
+                Console.Error.WriteLine($"finish-save refused ({reason}): {result.Detail}");
+                return 1;
+            }
+            foreach (var f in result.Swapped) Console.WriteLine($"  swapped {Path.GetFileName(f)}.tmp -> {Path.GetFileName(f)}");
+            foreach (var f in result.Removed) Console.WriteLine($"  removed {Path.GetFileName(f)}");
+            Console.WriteLine($"finished {args[1]}: {result.Swapped.Count} swapped, {result.Removed.Count} removed, verify OK");
+            return 0;
         }
 
 #if DEBUG
@@ -379,12 +449,13 @@ try
         }
 
 #if DEBUG
-        case "splittest":
+        case "splittest" when args.Length >= 2:
         {
             // Round-trips a synthetic archive through SaveSplit at a small cap: verifies every
             // part stays under the cap, every entry survives byte-for-byte across the volume
             // boundaries, and a missing sidecar is reported rather than silently mis-read.
-            string tmp = Path.Combine(Path.GetTempPath(), "hba_splittest");
+            // Writes test.hba and its parts into the directory given (the caller's scratch).
+            string tmp = args[1];
             Directory.CreateDirectory(tmp);
             string basePath = Path.Combine(tmp, "test.hba");
             var rnd = new Random(1234);
@@ -469,7 +540,23 @@ try
 catch (Exception ex)
 {
     Console.Error.WriteLine($"error: {ex.Message}");
+    if (args.Length >= 2 && archiveCommands.Contains(args[0])) PrintFinishSaveHint(Console.Error, args[1]);
     return 1;
+}
+
+// Spec sect. 8: a tool that fails to open or verify a set with a '.tmp' next to any of its files says
+// so and points at finish-save. The line is the same in hbacli.
+static void PrintFinishSaveHint(TextWriter to, string archive)
+{
+    try
+    {
+        if (Archive.FindSaveTempFiles(archive).Count == 0) return;
+    }
+    catch (Exception)
+    {
+        return; // an unusable path: the error already printed says why
+    }
+    to.WriteLine($"hint: '.tmp' files next to this archive may finish an interrupted save; run: finish-save {archive}");
 }
 
 #if DEBUG

@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0041",
+  "summary": "Hba.Core Archive.Open of a spanned set has no identity re-check or retry while a save swaps volumes",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    "dotnet",
+    "bug"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T23:34:38Z",
+  "updated": "2026-09-30T23:34:38Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0034",
+      "HBA-0026"
+    ]
+  },
+  "body": "Spec sect. 8 \"Concurrency\" (since HBA-0026) says a reader opening a spanned set checks, once all volumes are open, that each name still holds the file it opened, and retries if not. `Hba.Core`'s `Archive.Open` (`OpenFrom`) does not, so a set opened while another process's spanned save swaps its volumes can fail spuriously (never misread: sect. 11 lengths and content hashes). The native `archive::open()` has the same gap (HBA-0034); `mount()` does the check.\n\n**Done when:** `Archive.Open` re-checks the volume identities after opening all of them and retries a few times before failing with a \"re-open\" message, with a test under concurrent spanned saves; Debug and Release build clean; the Workbench session is told.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n"
+}

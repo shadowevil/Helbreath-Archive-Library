@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -86,16 +88,24 @@ public:
                                                      std::span<const std::uint8_t> dictionary,
                                                      std::span<const std::uint8_t> key)
 {
-	if ((flags & entry_flag_encrypted) != 0)
+	// The codec and crypto errors do not know which entry they decode; name it (HBA-0016, HBA-0035).
+	try
 	{
-		const std::vector<std::uint8_t> aad = build_entry_aad(path, content_hash);
-		stage = aead_decrypt(key, nonce, stage, aad);
+		if ((flags & entry_flag_encrypted) != 0)
+		{
+			const std::vector<std::uint8_t> aad = build_entry_aad(path, content_hash);
+			stage = aead_decrypt(key, nonce, stage, aad);
+		}
+		if ((flags & entry_flag_zstd) != 0)
+		{
+			const std::span<const std::uint8_t> dict =
+				((flags & entry_flag_dict) != 0) ? dictionary : std::span<const std::uint8_t>{};
+			stage = zstd_decompress(stage, static_cast<std::size_t>(raw_size), dict);
+		}
 	}
-	if ((flags & entry_flag_zstd) != 0)
+	catch (const std::runtime_error& error)
 	{
-		const std::span<const std::uint8_t> dict =
-			((flags & entry_flag_dict) != 0) ? dictionary : std::span<const std::uint8_t>{};
-		stage = zstd_decompress(stage, static_cast<std::size_t>(raw_size), dict);
+		throw std::runtime_error(std::format("{} for {}", error.what(), path));
 	}
 	if (hash_content(stage) != content_hash)
 	{
@@ -352,6 +362,14 @@ struct prepared_entry
 	std::filesystem::path result = base;
 	result += ("p" + std::to_string(index));
 	return result;
+}
+
+// The last line of an error about a set that ".tmp" files may finish (spec sect. 8, "Finishing an
+// interrupted save"); the toolkit CLIs print the same line.
+[[nodiscard]] std::string pending_save_hint(const std::filesystem::path& path)
+{
+	return std::format("hint: '.tmp' files next to this archive may finish an interrupted save; run: finish-save {}",
+	                   path.string());
 }
 
 // A mount()ed archive holds no payloads and keeps per-entry disk records parallel to its
@@ -1073,6 +1091,10 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 
 		for (; swapped < written.size(); ++swapped)
 		{
+			if (swapped > 0)
+			{
+				detail::test_pause_between_swaps();
+			}
 			detail::swap_durable(temps[swapped], written[swapped]);
 		}
 	}
@@ -1091,8 +1113,8 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 		}
 		throw std::runtime_error(std::format(
 			"{}\nhba: the save is incomplete: {} of {} files were replaced, so the set is mixed. The complete "
-			"new files were kept; rename each .tmp over its final name to finish the new set:{}",
-			error.what(), swapped, written.size(), waiting));
+			"new files were kept; rename each .tmp over its final name to finish the new set:{}\n{}",
+			error.what(), swapped, written.size(), waiting, pending_save_hint(path)));
 	}
 	catch (...)
 	{
@@ -1125,9 +1147,15 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 void archive::save(const std::filesystem::path& path, std::span<const std::uint8_t> key) const
 {
 	throw_if_mounted(m_mounted, "save");
-	// A single file is just a spanned save with an unreachable cap: no sidecars, byte-identical
-	// to a standalone writer. One implementation of the on-disk layout, so the two cannot drift.
-	save_split(path, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()), key);
+	// Spec sect. 8, "Re-saving a spanned set": an archive opened from a spanned set carries its cap
+	// in m_part_size_bytes and is written as a spanned set again. A single file is just a spanned
+	// save with an unreachable cap: no sidecars, byte-identical to a standalone writer. One
+	// implementation of the on-disk layout, so the two cannot drift. A set that now fits under its
+	// cap is written as one file, as a first split is (spec sect. 8); this object keeps the cap, so
+	// its later saves split again once the data outgrows it.
+	constexpr auto unreachable = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+	const std::uint64_t cap = (m_part_size_bytes != 0) ? std::min(m_part_size_bytes, unreachable) : unreachable;
+	save_split(path, cap, key);
 }
 
 archive archive::open(const std::filesystem::path& path, std::span<const std::uint8_t> key)
@@ -1341,11 +1369,12 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	// file it opened, or a sidecar missing or of the wrong length. A save in progress settles within
 	// milliseconds, so those are retried; what persists is a genuinely incomplete set and fails with
 	// its own message. A mount never proceeds on a mixed set.
+	const auto sidecar_of = [&path](int k) { return sidecar_path(path, k); };
 	for (int attempt = 1;; ++attempt)
 	{
 		try
 		{
-			return mount_once(path, key);
+			return mount_once(path, sidecar_of, key);
 		}
 		catch (const set_changed&)
 		{
@@ -1358,7 +1387,9 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	}
 }
 
-archive archive::mount_once(const std::filesystem::path& path, std::span<const std::uint8_t> key)
+archive archive::mount_once(const std::filesystem::path& path,
+                            const std::function<std::filesystem::path(int)>& sidecar_of,
+                            std::span<const std::uint8_t> key)
 {
 	// Every volume is opened once and held for the mount's lifetime, so the mount reads one
 	// snapshot even after the files are replaced by name (detail::mounted_file, HBA-0026).
@@ -1468,7 +1499,7 @@ archive archive::mount_once(const std::filesystem::path& path, std::span<const s
 		for (std::uint16_t k = 0; k < sidecar_count; ++k)
 		{
 			const std::uint64_t sidecar_len = sidecar_lengths[k];
-			const std::filesystem::path sidecar = sidecar_path(path, k + 1);
+			const std::filesystem::path sidecar = sidecar_of(k + 1);
 			std::error_code ec;
 			if (!std::filesystem::exists(sidecar, ec))
 			{
@@ -1583,6 +1614,258 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 
 	return decode_entry(std::move(stage), path, record.flags, record.nonce, record.content_hash,
 	                    record.raw_size, m_dictionary, m_key);
+}
+
+namespace
+{
+
+// What finish_save needs to know about a primary before verifying anything (spec sect. 8,
+// "Finishing an interrupted save", step 1): whether it is encrypted, and the sidecar count N its
+// parts table names (0 for a single file). Read from the header, footer and parts table only; the
+// full verify of step 2c follows. nullopt when the file is missing or too damaged to say.
+struct set_shape
+{
+	bool encrypted = false;
+	std::uint16_t sidecar_count = 0;
+};
+
+[[nodiscard]] std::optional<set_shape> read_set_shape(const std::filesystem::path& path)
+{
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(path, ec))
+	{
+		return std::nullopt;
+	}
+	try
+	{
+		const detail::mounted_file file(path);
+		if (file.size() < header_size + footer_size)
+		{
+			return std::nullopt;
+		}
+		std::vector<std::uint8_t> head(header_size);
+		file.read_at(0, head);
+		std::vector<std::uint8_t> foot(footer_size);
+		file.read_at(file.size() - footer_size, foot);
+		const header_fields h = parse_header(head);
+		const footer_fields f = parse_footer(foot);
+		set_shape shape;
+		shape.encrypted = (h.encryption != encryption_algo::none);
+		if (f.parts_len != 0)
+		{
+			if (f.parts_len < 8 || f.parts_len > file.size() - header_size - footer_size)
+			{
+				return std::nullopt;
+			}
+			std::vector<std::uint8_t> parts(8);
+			file.read_at(file.size() - footer_size - f.parts_len, parts);
+			byte_reader reader(parts);
+			if (reader.get_u16() != 1)
+			{
+				return std::nullopt;
+			}
+			shape.sidecar_count = reader.get_u16();
+		}
+		return shape;
+	}
+	catch (const std::exception&)
+	{
+		return std::nullopt;
+	}
+}
+
+// A full verify of a mounted set: every entry decoded and checked against its content hash
+// (mounting already checked the header, the trailer hash and each sidecar's length). Returns the
+// first failure, or empty when every entry verifies.
+[[nodiscard]] std::string first_entry_failure(const archive& mounted)
+{
+	for (const entry* item : mounted.entries())
+	{
+		try
+		{
+			(void)mounted.materialize(item->path);
+		}
+		catch (const std::exception& error)
+		{
+			return error.what();
+		}
+	}
+	return {};
+}
+
+} // namespace
+
+std::string_view refusal_code(finish_save_refusal refusal)
+{
+	switch (refusal)
+	{
+	case finish_save_refusal::no_tmp: return "no-tmp";
+	case finish_save_refusal::current_set_verifies: return "current-set-verifies";
+	case finish_save_refusal::candidates_invalid: return "candidates-invalid";
+	case finish_save_refusal::key_required: return "key-required";
+	case finish_save_refusal::none:
+	default: return "";
+	}
+}
+
+finish_save_result finish_save(const std::filesystem::path& path, std::span<const std::uint8_t> key)
+{
+	// Spec sect. 8, "Finishing an interrupted save". A save of a spanned set swaps its volumes one at
+	// a time, and a kill or a failed swap between two of them leaves a mixed set that no reader
+	// accepts. Every ".tmp" is complete and flushed before a save's first swap, so when the
+	// candidates (each file's ".tmp" if present, else the file) form a set that verifies, swapping
+	// them in finishes the save the kill interrupted. Nothing is renamed until all of step 2 holds.
+	finish_save_result result;
+	const auto refuse = [&result](finish_save_refusal refusal, std::string detail = {})
+	{
+		result.refusal = refusal;
+		result.detail = std::move(detail);
+		return result;
+	};
+	const auto exists = [](const std::filesystem::path& file)
+	{
+		std::error_code ec;
+		return std::filesystem::exists(file, ec);
+	};
+	const auto candidate_of = [&exists](const std::filesystem::path& file)
+	{
+		const std::filesystem::path temp = detail::temp_path_for(file);
+		return exists(temp) ? temp : file;
+	};
+
+	// Step 1: the candidate primary defines the set. When it cannot be read, the set's extent is
+	// probed instead (sidecars until neither the file nor its .tmp exists), for step 2a only; step 2c
+	// then fails on that primary.
+	const std::filesystem::path candidate_primary = candidate_of(path);
+	const std::optional<set_shape> shape = read_set_shape(candidate_primary);
+	std::vector<std::filesystem::path> files{path}; // final names: the primary, then hbap1 .. hbapN
+	if (shape)
+	{
+		for (int k = 1; k <= shape->sidecar_count; ++k)
+		{
+			files.push_back(sidecar_path(path, k));
+		}
+	}
+	else
+	{
+		for (int k = 1;; ++k)
+		{
+			const std::filesystem::path sidecar = sidecar_path(path, k);
+			if (!exists(sidecar) && !exists(detail::temp_path_for(sidecar)))
+			{
+				break;
+			}
+			files.push_back(sidecar);
+		}
+	}
+
+	// 2a: at least one candidate is a ".tmp".
+	if (std::ranges::none_of(files, [&](const std::filesystem::path& file) { return exists(detail::temp_path_for(file)); }))
+	{
+		return refuse(finish_save_refusal::no_tmp);
+	}
+
+	// An encrypted set is verified with its key, so without one neither 2b nor 2c can be decided.
+	const std::optional<set_shape> current_shape = read_set_shape(path);
+	const bool encrypted = (shape && shape->encrypted) || (current_shape && current_shape->encrypted);
+	if (encrypted && key.size() != aead_key_size)
+	{
+		return refuse(finish_save_refusal::key_required);
+	}
+
+	const auto final_sidecar = [&path](int k) { return sidecar_path(path, k); };
+	const auto verify_set = [&key](const std::filesystem::path& primary,
+	                               const std::function<std::filesystem::path(int)>& sidecar_of) -> std::string
+	{
+		try
+		{
+			const archive mounted = archive::mount_once(primary, sidecar_of, key);
+			return first_entry_failure(mounted);
+		}
+		catch (const std::exception& error)
+		{
+			return error.what();
+		}
+	};
+
+	// 2b: a current set that still verifies is never replaced; its ".tmp" files are leftovers of a
+	// save killed before its first swap.
+	if (verify_set(path, final_sidecar).empty())
+	{
+		return refuse(finish_save_refusal::current_set_verifies);
+	}
+
+	// 2c: the candidate set passes a full verify. mount_once checks the header against the footer,
+	// the trailer hash and each candidate sidecar's length against the parts table (spec sect. 10,
+	// 11); first_entry_failure checks every entry's content hash (spec sect. 4).
+	const std::string candidate_failure =
+		verify_set(candidate_primary, [&](int k) { return candidate_of(sidecar_path(path, k)); });
+	if (!candidate_failure.empty())
+	{
+		return refuse(finish_save_refusal::candidates_invalid, candidate_failure);
+	}
+
+	// Step 3: swap each ".tmp" over its final name, primary first as a save does. A swap leaves the
+	// candidate set as it was (the file that was "F.tmp" is now F), so after a failure or a kill
+	// here, running finish_save again picks up where this one stopped.
+	for (const std::filesystem::path& file : files)
+	{
+		const std::filesystem::path temp = detail::temp_path_for(file);
+		if (!exists(temp))
+		{
+			continue;
+		}
+		if (!result.swapped.empty())
+		{
+			detail::test_pause_between_swaps();
+		}
+		try
+		{
+			detail::swap_durable(temp, file);
+		}
+		catch (const std::exception& error)
+		{
+			std::string done;
+			for (const std::filesystem::path& swapped : result.swapped)
+			{
+				done += std::format("\n  swapped {}", swapped.string());
+			}
+			throw std::runtime_error(std::format(
+				"{}\nhba: finish-save stopped after swapping {} file(s){}{}\nthe remaining .tmp files are kept; run "
+				"finish-save {} again to complete the set",
+				error.what(), result.swapped.size(), result.swapped.empty() ? "" : ":", done, path.string()));
+		}
+		result.swapped.push_back(file);
+	}
+
+	// Step 4: sidecars past the candidate count, and their ".tmp", as a save's sweep removes them.
+	for (int k = static_cast<int>(files.size());; ++k)
+	{
+		const std::filesystem::path stale = sidecar_path(path, k);
+		const std::filesystem::path stale_temp = detail::temp_path_for(stale);
+		if (!exists(stale) && !exists(stale_temp))
+		{
+			break;
+		}
+		for (const std::filesystem::path& file : {stale, stale_temp})
+		{
+			if (detail::remove_file_quietly(file))
+			{
+				result.removed.push_back(file);
+			}
+		}
+	}
+
+	// The finished set, from its final names.
+	const std::string final_failure = verify_set(path, final_sidecar);
+	if (!final_failure.empty())
+	{
+		throw std::runtime_error(std::format("hba: finish-save swapped {} file(s), but the finished set does not "
+		                                     "verify: {}",
+		                                     result.swapped.size(), final_failure));
+	}
+	result.finished = true;
+	return result;
 }
 
 } // namespace hb::hba

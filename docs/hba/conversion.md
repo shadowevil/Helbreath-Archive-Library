@@ -93,9 +93,11 @@ The default `--part-mb 99` means each shipped file stays comfortably under 99 MB
 - `hbacs verify <name>.hba` - checks the footer/trailer hash and every entry's content
   hash (loads sidecars for a spanned archive, so it also validates the whole part set).
 - `hbacs list <name>.hba` / `hbacs tree <name>.hba` - browse the produced entries.
-- `hbacs splittest` - a self-contained round-trip that splits a synthetic archive at a
-  small cap and confirms every part stays under the cap, every entry survives byte-for-byte
-  across volume boundaries, and a missing sidecar is detected.
+- `hbacs splittest <dir>` (Debug builds only) - a self-contained round-trip in `<dir>` (use a
+  scratch folder such as `working/.claude-working/<role>/`) that splits a synthetic archive at
+  a small cap and confirms every part stays under the cap, every entry survives byte-for-byte
+  across volume boundaries, and a missing sidecar is detected. `hbacs split <archive>
+  --part-size <bytes>` re-splits a real archive in any build.
 
 The C# Workbench opens the same archives for visual review (sprite frames, JSON, fonts,
 audio playback), and can extract images back out to PNG/WebP.

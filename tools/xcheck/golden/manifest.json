@@ -2495,6 +2495,822 @@
           "content_hash": "5df74dc7ce8205439764db0035a902f9"
         }
       ]
+    },
+    "native-spanned.hba": {
+      "writer": "hbacli",
+      "encrypted": false,
+      "trained_dictionary": false,
+      "sidecars": 1,
+      "rows": [
+        {
+          "path": "bin/noise.bin",
+          "type": "data",
+          "raw": 16384,
+          "stored": 16384,
+          "flags": "---",
+          "content_hash": "08626006484327ed8fc18a91e52e7a8a"
+        },
+        {
+          "path": "bin/pattern.bin",
+          "type": "data",
+          "raw": 131072,
+          "stored": 290,
+          "flags": "z--",
+          "content_hash": "aea24795c076a14c113673f9f4c4d129"
+        },
+        {
+          "path": "data/config.json",
+          "type": "data",
+          "raw": 1360,
+          "stored": 338,
+          "flags": "z--",
+          "content_hash": "645ab3b1aea6c2722f062252786c59ca"
+        },
+        {
+          "path": "data/dup_a.txt",
+          "type": "data",
+          "raw": 1152,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "4762c307d64b68652564dff2ded4b0a0"
+        },
+        {
+          "path": "data/dup_b.txt",
+          "type": "data",
+          "raw": 1152,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "4762c307d64b68652564dff2ded4b0a0"
+        },
+        {
+          "path": "data/empty.bin",
+          "type": "data",
+          "raw": 0,
+          "stored": 0,
+          "flags": "---",
+          "content_hash": "7f498d4624c30160d8984701d306aa99"
+        },
+        {
+          "path": "data/one.bin",
+          "type": "data",
+          "raw": 1,
+          "stored": 1,
+          "flags": "---",
+          "content_hash": "0dedaeb71630d079c463c49495aec914"
+        },
+        {
+          "path": "data/remove_me.txt",
+          "type": "data",
+          "raw": 264,
+          "stored": 52,
+          "flags": "z--",
+          "content_hash": "ca8a398f5cc383e01d642f20d0272b41"
+        },
+        {
+          "path": "data/strings/00.json",
+          "type": "data",
+          "raw": 1479,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "6baaee792c4dd343dfe0624daf5fadd1"
+        },
+        {
+          "path": "data/strings/01.json",
+          "type": "data",
+          "raw": 1513,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "1cbd723bb9cf70448dfa24f5345af5f7"
+        },
+        {
+          "path": "data/strings/02.json",
+          "type": "data",
+          "raw": 1527,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "713d8475e54a1946bebcc053ee18eee4"
+        },
+        {
+          "path": "data/strings/03.json",
+          "type": "data",
+          "raw": 1510,
+          "stored": 396,
+          "flags": "z--",
+          "content_hash": "1a286a25144cd0dac9ce45df450927ed"
+        },
+        {
+          "path": "data/strings/04.json",
+          "type": "data",
+          "raw": 1529,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "efc210a7099a6622de0f079be149f8f5"
+        },
+        {
+          "path": "data/strings/05.json",
+          "type": "data",
+          "raw": 1500,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "cfb05a25a455adbe0ef0a5a77b55bc82"
+        },
+        {
+          "path": "data/strings/06.json",
+          "type": "data",
+          "raw": 1513,
+          "stored": 403,
+          "flags": "z--",
+          "content_hash": "a4ab8dcd5c56d365ccde053031efb003"
+        },
+        {
+          "path": "data/strings/07.json",
+          "type": "data",
+          "raw": 1515,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "77de09846224cc2dfe4cc41454c764e5"
+        },
+        {
+          "path": "data/strings/08.json",
+          "type": "data",
+          "raw": 1512,
+          "stored": 395,
+          "flags": "z--",
+          "content_hash": "6b8b4a431b5bb9e53ec3c8fe31208c8e"
+        },
+        {
+          "path": "data/strings/09.json",
+          "type": "data",
+          "raw": 1522,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "5c8ed373a6e8f3156cf54417d2914103"
+        },
+        {
+          "path": "data/strings/10.json",
+          "type": "data",
+          "raw": 1542,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "61949e05cd90f68cdc7c7d90df32c9d5"
+        },
+        {
+          "path": "data/strings/11.json",
+          "type": "data",
+          "raw": 1551,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "be63d6cd391d07917871d8db7d6f1f19"
+        },
+        {
+          "path": "data/strings/12.json",
+          "type": "data",
+          "raw": 1544,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "d25377ee2e519e2ab2967922df172e75"
+        },
+        {
+          "path": "data/strings/13.json",
+          "type": "data",
+          "raw": 1558,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "2a9071b18c8c85b8d8a203f7933c5404"
+        },
+        {
+          "path": "data/strings/14.json",
+          "type": "data",
+          "raw": 1543,
+          "stored": 403,
+          "flags": "z--",
+          "content_hash": "9c715f788a73c904348346a9ea054e23"
+        },
+        {
+          "path": "data/strings/15.json",
+          "type": "data",
+          "raw": 1552,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "8df8d073977e8f773ea28fd79ae0c8fc"
+        },
+        {
+          "path": "data/strings/16.json",
+          "type": "data",
+          "raw": 1551,
+          "stored": 412,
+          "flags": "z--",
+          "content_hash": "2c49adb0c1cd2267ea7d0e13f8bd95e9"
+        },
+        {
+          "path": "data/strings/17.json",
+          "type": "data",
+          "raw": 1553,
+          "stored": 410,
+          "flags": "z--",
+          "content_hash": "cc20a5c3c46aac5b902d211dba6d3cfd"
+        },
+        {
+          "path": "data/strings/18.json",
+          "type": "data",
+          "raw": 1548,
+          "stored": 419,
+          "flags": "z--",
+          "content_hash": "f9d4e0861a63ee7a44e7edd2f80f9d01"
+        },
+        {
+          "path": "data/strings/19.json",
+          "type": "data",
+          "raw": 1557,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "d296b45ff29a0c55ecf64b70a8c951af"
+        },
+        {
+          "path": "data/strings/20.json",
+          "type": "data",
+          "raw": 1540,
+          "stored": 409,
+          "flags": "z--",
+          "content_hash": "92e7d5f359e408f88b98de3eafaf6550"
+        },
+        {
+          "path": "data/strings/21.json",
+          "type": "data",
+          "raw": 1554,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "af0525f7571b73a01f3a6ea6b6bcfe77"
+        },
+        {
+          "path": "data/strings/22.json",
+          "type": "data",
+          "raw": 1554,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "a40c798ce0441fda4e8b79576acb8da0"
+        },
+        {
+          "path": "data/strings/23.json",
+          "type": "data",
+          "raw": 1548,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "d0d8627a418663474bf9a5403888ba0d"
+        },
+        {
+          "path": "data/strings/24.json",
+          "type": "data",
+          "raw": 1559,
+          "stored": 409,
+          "flags": "z--",
+          "content_hash": "c2fab560970ba487d4e7e83c73773c38"
+        },
+        {
+          "path": "data/strings/25.json",
+          "type": "data",
+          "raw": 1558,
+          "stored": 417,
+          "flags": "z--",
+          "content_hash": "75da5bb2523d48d4a7956ddb59b5d326"
+        },
+        {
+          "path": "data/strings/26.json",
+          "type": "data",
+          "raw": 1561,
+          "stored": 407,
+          "flags": "z--",
+          "content_hash": "c000698c73232a7c294eb07894619b08"
+        },
+        {
+          "path": "data/strings/27.json",
+          "type": "data",
+          "raw": 1541,
+          "stored": 418,
+          "flags": "z--",
+          "content_hash": "73cb34080ccef2d21e5db3f7fd0aa1b2"
+        },
+        {
+          "path": "data/strings/28.json",
+          "type": "data",
+          "raw": 1538,
+          "stored": 413,
+          "flags": "z--",
+          "content_hash": "af421046b83e1e4f44e08c7c9c4342cc"
+        },
+        {
+          "path": "data/strings/29.json",
+          "type": "data",
+          "raw": 1555,
+          "stored": 401,
+          "flags": "z--",
+          "content_hash": "2b6a614b651cb91badd547a9221da455"
+        },
+        {
+          "path": "data/strings/30.json",
+          "type": "data",
+          "raw": 1565,
+          "stored": 397,
+          "flags": "z--",
+          "content_hash": "fce8616b9fbd1f441bd5f561dc403e44"
+        },
+        {
+          "path": "data/strings/31.json",
+          "type": "data",
+          "raw": 1540,
+          "stored": 399,
+          "flags": "z--",
+          "content_hash": "2cdb3097222f334904f3e2def0095ba4"
+        },
+        {
+          "path": "data/strings/32.json",
+          "type": "data",
+          "raw": 1546,
+          "stored": 402,
+          "flags": "z--",
+          "content_hash": "cf26293a65d4df435cd3852a86baef07"
+        },
+        {
+          "path": "data/strings/33.json",
+          "type": "data",
+          "raw": 1547,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "6ea36f56fbcc081c23ad2bc0dc224cfc"
+        },
+        {
+          "path": "data/strings/34.json",
+          "type": "data",
+          "raw": 1549,
+          "stored": 414,
+          "flags": "z--",
+          "content_hash": "114214cff85d944b2751f951a8a52a41"
+        },
+        {
+          "path": "data/strings/35.json",
+          "type": "data",
+          "raw": 1538,
+          "stored": 407,
+          "flags": "z--",
+          "content_hash": "58e48857748561b026d33bfd04b4236e"
+        },
+        {
+          "path": "data/strings/36.json",
+          "type": "data",
+          "raw": 1534,
+          "stored": 415,
+          "flags": "z--",
+          "content_hash": "37aca28e340fae4999c886883da107d8"
+        },
+        {
+          "path": "data/strings/37.json",
+          "type": "data",
+          "raw": 1547,
+          "stored": 416,
+          "flags": "z--",
+          "content_hash": "8996a79f01d1b3079f1aeb5d229d3e37"
+        },
+        {
+          "path": "data/strings/38.json",
+          "type": "data",
+          "raw": 1550,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "599e3ece9446f73984c4413d96b13bb7"
+        },
+        {
+          "path": "data/strings/39.json",
+          "type": "data",
+          "raw": 1553,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "027055f9dded28d45924b973ca63e53a"
+        },
+        {
+          "path": "deep/a/b/c.txt",
+          "type": "data",
+          "raw": 200,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "8c951a5c57cccfd48a0065170c46b211"
+        },
+        {
+          "path": "deep/a/d.txt",
+          "type": "data",
+          "raw": 216,
+          "stored": 34,
+          "flags": "z--",
+          "content_hash": "5df74dc7ce8205439764db0035a902f9"
+        }
+      ]
+    },
+    "dotnet-spanned.hba": {
+      "writer": "hbacs",
+      "encrypted": false,
+      "trained_dictionary": false,
+      "sidecars": 1,
+      "rows": [
+        {
+          "path": "bin/noise.bin",
+          "type": "data",
+          "raw": 16384,
+          "stored": 16384,
+          "flags": "---",
+          "content_hash": "08626006484327ed8fc18a91e52e7a8a"
+        },
+        {
+          "path": "bin/pattern.bin",
+          "type": "data",
+          "raw": 131072,
+          "stored": 290,
+          "flags": "z--",
+          "content_hash": "aea24795c076a14c113673f9f4c4d129"
+        },
+        {
+          "path": "data/config.json",
+          "type": "data",
+          "raw": 1360,
+          "stored": 338,
+          "flags": "z--",
+          "content_hash": "645ab3b1aea6c2722f062252786c59ca"
+        },
+        {
+          "path": "data/dup_a.txt",
+          "type": "data",
+          "raw": 1152,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "4762c307d64b68652564dff2ded4b0a0"
+        },
+        {
+          "path": "data/dup_b.txt",
+          "type": "data",
+          "raw": 1152,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "4762c307d64b68652564dff2ded4b0a0"
+        },
+        {
+          "path": "data/empty.bin",
+          "type": "data",
+          "raw": 0,
+          "stored": 0,
+          "flags": "---",
+          "content_hash": "7f498d4624c30160d8984701d306aa99"
+        },
+        {
+          "path": "data/one.bin",
+          "type": "data",
+          "raw": 1,
+          "stored": 1,
+          "flags": "---",
+          "content_hash": "0dedaeb71630d079c463c49495aec914"
+        },
+        {
+          "path": "data/remove_me.txt",
+          "type": "data",
+          "raw": 264,
+          "stored": 52,
+          "flags": "z--",
+          "content_hash": "ca8a398f5cc383e01d642f20d0272b41"
+        },
+        {
+          "path": "data/strings/00.json",
+          "type": "data",
+          "raw": 1479,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "6baaee792c4dd343dfe0624daf5fadd1"
+        },
+        {
+          "path": "data/strings/01.json",
+          "type": "data",
+          "raw": 1513,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "1cbd723bb9cf70448dfa24f5345af5f7"
+        },
+        {
+          "path": "data/strings/02.json",
+          "type": "data",
+          "raw": 1527,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "713d8475e54a1946bebcc053ee18eee4"
+        },
+        {
+          "path": "data/strings/03.json",
+          "type": "data",
+          "raw": 1510,
+          "stored": 396,
+          "flags": "z--",
+          "content_hash": "1a286a25144cd0dac9ce45df450927ed"
+        },
+        {
+          "path": "data/strings/04.json",
+          "type": "data",
+          "raw": 1529,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "efc210a7099a6622de0f079be149f8f5"
+        },
+        {
+          "path": "data/strings/05.json",
+          "type": "data",
+          "raw": 1500,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "cfb05a25a455adbe0ef0a5a77b55bc82"
+        },
+        {
+          "path": "data/strings/06.json",
+          "type": "data",
+          "raw": 1513,
+          "stored": 403,
+          "flags": "z--",
+          "content_hash": "a4ab8dcd5c56d365ccde053031efb003"
+        },
+        {
+          "path": "data/strings/07.json",
+          "type": "data",
+          "raw": 1515,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "77de09846224cc2dfe4cc41454c764e5"
+        },
+        {
+          "path": "data/strings/08.json",
+          "type": "data",
+          "raw": 1512,
+          "stored": 395,
+          "flags": "z--",
+          "content_hash": "6b8b4a431b5bb9e53ec3c8fe31208c8e"
+        },
+        {
+          "path": "data/strings/09.json",
+          "type": "data",
+          "raw": 1522,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "5c8ed373a6e8f3156cf54417d2914103"
+        },
+        {
+          "path": "data/strings/10.json",
+          "type": "data",
+          "raw": 1542,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "61949e05cd90f68cdc7c7d90df32c9d5"
+        },
+        {
+          "path": "data/strings/11.json",
+          "type": "data",
+          "raw": 1551,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "be63d6cd391d07917871d8db7d6f1f19"
+        },
+        {
+          "path": "data/strings/12.json",
+          "type": "data",
+          "raw": 1544,
+          "stored": 408,
+          "flags": "z--",
+          "content_hash": "d25377ee2e519e2ab2967922df172e75"
+        },
+        {
+          "path": "data/strings/13.json",
+          "type": "data",
+          "raw": 1558,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "2a9071b18c8c85b8d8a203f7933c5404"
+        },
+        {
+          "path": "data/strings/14.json",
+          "type": "data",
+          "raw": 1543,
+          "stored": 403,
+          "flags": "z--",
+          "content_hash": "9c715f788a73c904348346a9ea054e23"
+        },
+        {
+          "path": "data/strings/15.json",
+          "type": "data",
+          "raw": 1552,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "8df8d073977e8f773ea28fd79ae0c8fc"
+        },
+        {
+          "path": "data/strings/16.json",
+          "type": "data",
+          "raw": 1551,
+          "stored": 412,
+          "flags": "z--",
+          "content_hash": "2c49adb0c1cd2267ea7d0e13f8bd95e9"
+        },
+        {
+          "path": "data/strings/17.json",
+          "type": "data",
+          "raw": 1553,
+          "stored": 410,
+          "flags": "z--",
+          "content_hash": "cc20a5c3c46aac5b902d211dba6d3cfd"
+        },
+        {
+          "path": "data/strings/18.json",
+          "type": "data",
+          "raw": 1548,
+          "stored": 419,
+          "flags": "z--",
+          "content_hash": "f9d4e0861a63ee7a44e7edd2f80f9d01"
+        },
+        {
+          "path": "data/strings/19.json",
+          "type": "data",
+          "raw": 1557,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "d296b45ff29a0c55ecf64b70a8c951af"
+        },
+        {
+          "path": "data/strings/20.json",
+          "type": "data",
+          "raw": 1540,
+          "stored": 409,
+          "flags": "z--",
+          "content_hash": "92e7d5f359e408f88b98de3eafaf6550"
+        },
+        {
+          "path": "data/strings/21.json",
+          "type": "data",
+          "raw": 1554,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "af0525f7571b73a01f3a6ea6b6bcfe77"
+        },
+        {
+          "path": "data/strings/22.json",
+          "type": "data",
+          "raw": 1554,
+          "stored": 405,
+          "flags": "z--",
+          "content_hash": "a40c798ce0441fda4e8b79576acb8da0"
+        },
+        {
+          "path": "data/strings/23.json",
+          "type": "data",
+          "raw": 1548,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "d0d8627a418663474bf9a5403888ba0d"
+        },
+        {
+          "path": "data/strings/24.json",
+          "type": "data",
+          "raw": 1559,
+          "stored": 409,
+          "flags": "z--",
+          "content_hash": "c2fab560970ba487d4e7e83c73773c38"
+        },
+        {
+          "path": "data/strings/25.json",
+          "type": "data",
+          "raw": 1558,
+          "stored": 417,
+          "flags": "z--",
+          "content_hash": "75da5bb2523d48d4a7956ddb59b5d326"
+        },
+        {
+          "path": "data/strings/26.json",
+          "type": "data",
+          "raw": 1561,
+          "stored": 407,
+          "flags": "z--",
+          "content_hash": "c000698c73232a7c294eb07894619b08"
+        },
+        {
+          "path": "data/strings/27.json",
+          "type": "data",
+          "raw": 1541,
+          "stored": 418,
+          "flags": "z--",
+          "content_hash": "73cb34080ccef2d21e5db3f7fd0aa1b2"
+        },
+        {
+          "path": "data/strings/28.json",
+          "type": "data",
+          "raw": 1538,
+          "stored": 413,
+          "flags": "z--",
+          "content_hash": "af421046b83e1e4f44e08c7c9c4342cc"
+        },
+        {
+          "path": "data/strings/29.json",
+          "type": "data",
+          "raw": 1555,
+          "stored": 401,
+          "flags": "z--",
+          "content_hash": "2b6a614b651cb91badd547a9221da455"
+        },
+        {
+          "path": "data/strings/30.json",
+          "type": "data",
+          "raw": 1565,
+          "stored": 397,
+          "flags": "z--",
+          "content_hash": "fce8616b9fbd1f441bd5f561dc403e44"
+        },
+        {
+          "path": "data/strings/31.json",
+          "type": "data",
+          "raw": 1540,
+          "stored": 399,
+          "flags": "z--",
+          "content_hash": "2cdb3097222f334904f3e2def0095ba4"
+        },
+        {
+          "path": "data/strings/32.json",
+          "type": "data",
+          "raw": 1546,
+          "stored": 402,
+          "flags": "z--",
+          "content_hash": "cf26293a65d4df435cd3852a86baef07"
+        },
+        {
+          "path": "data/strings/33.json",
+          "type": "data",
+          "raw": 1547,
+          "stored": 404,
+          "flags": "z--",
+          "content_hash": "6ea36f56fbcc081c23ad2bc0dc224cfc"
+        },
+        {
+          "path": "data/strings/34.json",
+          "type": "data",
+          "raw": 1549,
+          "stored": 414,
+          "flags": "z--",
+          "content_hash": "114214cff85d944b2751f951a8a52a41"
+        },
+        {
+          "path": "data/strings/35.json",
+          "type": "data",
+          "raw": 1538,
+          "stored": 407,
+          "flags": "z--",
+          "content_hash": "58e48857748561b026d33bfd04b4236e"
+        },
+        {
+          "path": "data/strings/36.json",
+          "type": "data",
+          "raw": 1534,
+          "stored": 415,
+          "flags": "z--",
+          "content_hash": "37aca28e340fae4999c886883da107d8"
+        },
+        {
+          "path": "data/strings/37.json",
+          "type": "data",
+          "raw": 1547,
+          "stored": 416,
+          "flags": "z--",
+          "content_hash": "8996a79f01d1b3079f1aeb5d229d3e37"
+        },
+        {
+          "path": "data/strings/38.json",
+          "type": "data",
+          "raw": 1550,
+          "stored": 398,
+          "flags": "z--",
+          "content_hash": "599e3ece9446f73984c4413d96b13bb7"
+        },
+        {
+          "path": "data/strings/39.json",
+          "type": "data",
+          "raw": 1553,
+          "stored": 406,
+          "flags": "z--",
+          "content_hash": "027055f9dded28d45924b973ca63e53a"
+        },
+        {
+          "path": "deep/a/b/c.txt",
+          "type": "data",
+          "raw": 200,
+          "stored": 36,
+          "flags": "z--",
+          "content_hash": "8c951a5c57cccfd48a0065170c46b211"
+        },
+        {
+          "path": "deep/a/d.txt",
+          "type": "data",
+          "raw": 216,
+          "stored": 34,
+          "flags": "z--",
+          "content_hash": "5df74dc7ce8205439764db0035a902f9"
+        }
+      ]
     }
   }
 }

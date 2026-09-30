@@ -88,7 +88,7 @@ public sealed class Entry
 // the file(s) and are read per entry on demand. An opened archive therefore holds a handle to each of
 // its files until Dispose (or finalization): the handles share read, write and delete, so they block
 // neither other readers nor a replacing save of the same files.
-public sealed class Archive : IDisposable
+public sealed partial class Archive : IDisposable
 {
     private const uint EmptySlot = 0xFFFFFFFFu;
     private static readonly byte[] DictAad = Encoding.ASCII.GetBytes("hba:dictionary:v1");
@@ -99,6 +99,7 @@ public sealed class Archive : IDisposable
     private byte[] _uuid;
     private bool _spanned;
     private long _partSizeBytes;
+    private bool _capUnknown; // opened from a spanned set whose parts table records no cap (part_size_bytes 0)
     private VolumeSet? _source; // the files lazy entries read from; null for an archive never opened or saved
 
     public EncryptionAlgo Encryption { get; set; } = EncryptionAlgo.None;
@@ -106,10 +107,27 @@ public sealed class Archive : IDisposable
     public IReadOnlyList<byte> Dictionary => _dictionary;
     public int Count => _entries.Count;
 
-    // True when the archive was opened from a spanned set (primary .hba + .hbapN sidecars);
-    // PartSizeBytes echoes the size cap it was split at (0 when single-file).
+    // True when the files the archive reads from - as opened, or as last saved - are a spanned set
+    // (primary .hba + .hbapN sidecars).
     public bool IsSpanned => _spanned;
-    public long PartSizeBytes => _partSizeBytes;
+
+    // The size cap Save splits at; 0 writes a single file. Open sets it to a spanned set's recorded
+    // part_size_bytes (spec sect. 11), so saving an archive opened from a spanned set writes a spanned
+    // set again (spec sect. 8), and SaveSplit sets it to the cap it was given (0 for long.MaxValue).
+    // Set it to choose the shape of the next Save; at most uint.MaxValue, the largest cap the parts
+    // table records. It is kept in memory when a save fits in one file (which records no cap on disk),
+    // so later saves in the same session still split at it.
+    public long PartSizeBytes
+    {
+        get => _partSizeBytes;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, (long)uint.MaxValue);
+            _partSizeBytes = value;
+            _capUnknown = false;
+        }
+    }
 
     public Archive()
     {
@@ -350,9 +368,34 @@ public sealed class Archive : IDisposable
     // table, and the footer, followed by the first data volume. Overflow data spills into sidecar
     // files basePath + "p1", "p2", ... All parts are required to reopen the archive. When the
     // whole archive fits, this writes a single ordinary .hba (byte-identical to Save) and deletes
-    // any stale sidecars. Returns the list of files written (primary first).
+    // any stale sidecars. Returns the list of files written (primary first). The cap becomes
+    // PartSizeBytes, the one later Save calls use: long.MaxValue asks for a single file (0), and a cap
+    // above uint.MaxValue is kept as uint.MaxValue, which is what the parts table records.
     public List<string> SaveSplit(string basePath, long partMaxBytes, ReadOnlySpan<byte> key = default,
         int compressionLevel = Format.ZstdLevel, IProgress<double>? progress = null)
+    {
+        var written = SaveCore(basePath, partMaxBytes, key, compressionLevel, progress);
+        PartSizeBytes = partMaxBytes == long.MaxValue ? 0 : Math.Min(partMaxBytes, uint.MaxValue);
+        return written;
+    }
+
+    // Writes the archive in the shape PartSizeBytes names: a single file when it is 0, else a spanned
+    // set at that cap. An archive opened from a spanned set therefore stays spanned (spec sect. 8);
+    // a save whose data all fits in the primary still writes one file (no parts table), as SaveSplit does.
+    public void Save(string path, ReadOnlySpan<byte> key = default, int compressionLevel = Format.ZstdLevel,
+        IProgress<double>? progress = null)
+    {
+        if (_capUnknown)
+        {
+            throw new InvalidOperationException(
+                "this archive was opened from a spanned set that records no part size (part_size_bytes 0), so a save cannot keep " +
+                "its shape; set PartSizeBytes (0 for a single file) or call SaveSplit with a cap");
+        }
+        SaveCore(path, _partSizeBytes > 0 ? _partSizeBytes : long.MaxValue, key, compressionLevel, progress);
+    }
+
+    private List<string> SaveCore(string basePath, long partMaxBytes, ReadOnlySpan<byte> key,
+        int compressionLevel, IProgress<double>? progress)
     {
         int count = _entries.Count;
         bool encrypting = Encryption != EncryptionAlgo.None;
@@ -562,7 +605,8 @@ public sealed class Archive : IDisposable
         // Failure handling follows the same line. Before the first swap nothing final has changed,
         // so every ".tmp" this save created is removed. Once a swap has happened the ".tmp" files
         // still waiting are the only copy of the new volumes, so they are kept and the error names
-        // each final file they belong to (renaming each over its final name completes the set).
+        // each final file they belong to. FinishSave (the CLIs' finish-save) completes the set from
+        // them once it has checked they form a verifying set; renaming each by hand does the same.
         var written = new List<string> { basePath };
         var swaps = new List<(string Final, string Tmp)> { (basePath, basePath + ".tmp") };
         int swapped = 0;
@@ -623,10 +667,11 @@ public sealed class Archive : IDisposable
                 .Select(s => $"{s.Final} (complete new contents in {s.Tmp})");
             throw new IOException(
                 $"save of {basePath} failed after {swapped} of {swaps.Count} files were swapped, so the set on disk mixes old and new volumes " +
-                $"({ex.Message}). The remaining new volumes were kept: rename each .tmp over its final name to complete the new set. " +
-                $"Still waiting: {string.Join("; ", waiting)}",
+                $"({ex.Message}). The remaining new volumes were kept: finish-save (Archive.FinishSave) completes the new set after " +
+                $"checking them, as does renaming each .tmp over its final name. Still waiting: {string.Join("; ", waiting)}",
                 ex);
         }
+        _spanned = sidecarCount > 0;
 
         // The new files hold every entry now, so the entries that read from disk are pointed at their
         // blobs there and the old files are let go (before the sweep below, which may delete some).
@@ -688,13 +733,6 @@ public sealed class Archive : IDisposable
         return written;
     }
 
-    // Writes a single-file .hba. This is exactly SaveSplit with an unbounded part size (which
-    // takes the byte-identical single-volume path and writes no sidecars); the returned file
-    // list is discarded.
-    public void Save(string path, ReadOnlySpan<byte> key = default, int compressionLevel = Format.ZstdLevel,
-        IProgress<double>? progress = null)
-        => SaveSplit(path, long.MaxValue, key, compressionLevel, progress);
-
     private static InvalidDataException HeaderBad(string check) =>
         new($"archive is corrupt: the header is inconsistent with the footer ({check})");
 
@@ -712,12 +750,17 @@ public sealed class Archive : IDisposable
     // index, parts table); no payload is read here. Each entry reads, decodes and hash-checks its
     // own blob on first Raw access (or through Verify), from handles to the archive's files that
     // the returned archive holds until Dispose.
-    public static Archive Open(string path, ReadOnlySpan<byte> key = default)
+    public static Archive Open(string path, ReadOnlySpan<byte> key = default) =>
+        Open(path, key, k => SidecarPath(path, k));
+
+    // Opens the set whose primary is the file at primaryPath and whose sidecar K (1-based) is the file
+    // sidecarPath(K). Open passes the set's own names; FinishSave passes a candidate set.
+    private static Archive Open(string primaryPath, ReadOnlySpan<byte> key, Func<int, string> sidecarPath)
     {
         var handles = new List<SafeFileHandle>();
         try
         {
-            return OpenFrom(path, key, handles);
+            return OpenFrom(primaryPath, key, handles, sidecarPath);
         }
         catch
         {
@@ -726,7 +769,10 @@ public sealed class Archive : IDisposable
         }
     }
 
-    private static Archive OpenFrom(string path, ReadOnlySpan<byte> key, List<SafeFileHandle> handles)
+    private static string SidecarPath(string primaryPath, int k) => primaryPath + "p" + k;
+
+    private static Archive OpenFrom(string path, ReadOnlySpan<byte> key, List<SafeFileHandle> handles,
+        Func<int, string> sidecarPath)
     {
         SafeFileHandle primary = VolumeSet.OpenRead(path);
         handles.Add(primary);
@@ -921,7 +967,8 @@ public sealed class Archive : IDisposable
             }
             int sidecarCount = pr.U16();
             arc._spanned = true;
-            arc._partSizeBytes = pr.U32(); // part_size_bytes (echoed to the UI)
+            arc._partSizeBytes = pr.U32(); // part_size_bytes: the UI's echo, and the cap Save keeps
+            arc._capUnknown = arc._partSizeBytes == 0;
             if (8 + 8L * sidecarCount > spannedLen)
             {
                 throw new InvalidDataException("spanned parts table is out of range (corrupt archive)");
@@ -935,7 +982,7 @@ public sealed class Archive : IDisposable
             long logical = (long)dataOffset + c0;
             for (int k = 0; k < sidecarCount; k++)
             {
-                string sidecar = path + "p" + (k + 1);
+                string sidecar = sidecarPath(k + 1);
                 SafeFileHandle part;
                 try
                 {

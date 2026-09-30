@@ -38,6 +38,8 @@ internal sealed class VolumeSet : IDisposable
         _handles = handles;
     }
 
+    public int VolumeCount => _paths.Length;
+
     public static SafeFileHandle OpenRead(string path) =>
         File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
             FileOptions.RandomAccess);

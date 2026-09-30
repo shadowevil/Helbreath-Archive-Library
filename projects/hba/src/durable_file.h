@@ -28,6 +28,11 @@ void write_durable(const std::filesystem::path& path, std::span<const std::uint8
 // about a second before failing.
 void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path& final_path);
 
+// Test hook between two swaps of one set (a save's, or finish_save's). Debug builds only: when the
+// environment variable HBA_TEST_SWAP_PAUSE_MS holds a positive number, it sleeps that long, so a
+// kill test can stop the process at a known point between swaps. Release builds do nothing.
+void test_pause_between_swaps();
+
 // Deletes path if it is a file (never a directory), ignoring errors: temp files and stale
 // sidecars are inert if one survives. Returns true when a file was deleted.
 bool remove_file_quietly(const std::filesystem::path& path);

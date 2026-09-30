@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0035",
+  "summary": "hbacli extract: zstd-decode and decrypt failures do not name the entry (HBA-0016 standard)",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "bug",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:10:06Z",
+  "updated": "2026-09-30T22:10:06Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0016",
+      "HBA-0023"
+    ]
+  },
+  "body": "`hbacli extract` of a corrupt entry fails correctly (exit 1, no file written), but for a zstd decode failure and for an AEAD decrypt failure the error does not name the entry, against the HBA-0016 standard (\"entry named in messages\"). `hbacs` names the entry in both cases, and a content-hash mismatch is named by both. `verify` names every failing entry in both CLIs.\n\nMeasured, xcheck (HBA-0023 harness, Debug, hbacli built at ad8cfcb), 2026-09-30:\n\n| case | hbacli error text |\n|---|---|\n| zstd entry with a flipped byte (clear and dictionary archives) | `error: hba: zstd decompress: Data corruption detected` |\n| encrypted entry with a flipped byte (stored raw or zstd) | `error: hba crypto: decrypt/authentication failed (wrong key or tampered)` |\n\n**Done when:** both messages name the entry's path (for example `... for data/config.json`), and xcheck's damage section (\"extract of corrupt <path> fails, names it\") passes for hbacli on clear, dictionary, encrypted and spanned archives.\n\nSource: xcheck damage section, 2026-09-30 (HBA-0023).\n"
+}

@@ -31,7 +31,8 @@
   <Import Project="$(SolutionDir)external\zstd\zstd.props" />
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(SolutionDir)projects\hba\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- $(SolutionDir)projects: shared/util/claude_testing.h (DEF_CLAUDE_TESTING, Debug-only test hooks) -->
+      <AdditionalIncludeDirectories>$(SolutionDir)projects\hba\include;$(SolutionDir)projects;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>

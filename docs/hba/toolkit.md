@@ -98,15 +98,52 @@ every command. Commands as built (run either tool with no arguments for its usag
                                                       lists every failing entry)
 - compact <archive>                                  (hbacli only)
 - train-dict <archive> [--capacity <bytes>]          (build/refresh the shared zstd dictionary)
+- split <archive> --part-size <bytes>                (re-save as a spanned set with that cap;
+                                                      0 = one file; at most 4294967295)
+- finish-save <archive> [--json]                     (finish an interrupted save from its
+                                                      ".tmp" files; spec.md sect. 8)
 - convert-client <client-root> <out-root> ...        (hbacs only; see conversion.md)
 
+Spanned sets (spec.md sect. 8, 11): every command that saves keeps a spanned set spanned at the
+cap recorded in its parts table, unless the data now fits in the primary, when it writes one
+file. Both writers reserve 1 MiB of the primary for the parts table, so a cap must exceed about
+1 MiB plus the directory (a smaller one is refused: "part size ... is too small to hold the
+archive directory").
+
+Interrupted saves: a save writes every file to "<file>.tmp" before swapping any into place. If
+it is interrupted between swaps, the set is mixed and every reader refuses it; a failing command
+then ends with `hint: '.tmp' files next to this archive may finish an interrupted save; run:
+finish-save <archive>` (on stderr for `--json` output). `finish-save` swaps the ".tmp" files in
+only when the current set does not verify and the ".tmp" candidates do; otherwise it changes
+nothing and says why. `--json` prints `{"ok", "finished", "swapped", "removed", "reason"}`, with
+`ok` equal to `finished` and `reason` one of `no-tmp`, `current-set-verifies`,
+`candidates-invalid`, `key-required` (exit 1). A failed swap is an error (exit 1, no JSON) that
+names the files already swapped; running it again completes the set.
+
+Holding files: an `hb::hba` mount keeps every volume open (read and delete sharing, no write
+sharing) until the last copy of the archive is gone, so it reads its own snapshot while another
+process re-saves the set, and copying over a mounted file in place is refused. An `Hba.Core`
+archive also holds its files (shared for read, write and delete; call `Dispose()`), reading
+payloads on demand (HBA-0037 tracks the difference).
+
 There is no `xcheck` command in either CLI. Cross-validation is a separate script that drives
-both built CLIs: `python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba>]`.
-It writes with each CLI and reads with both (clear, trained dictionary, encrypted, both),
-runs an add/remove/move/compact sequence alternating the CLIs, checks that both reject the
-same damaged files (corrupt entries, damaged header fields, truncation), and reads the
-committed golden archives in `tools/xcheck/golden/` (written once by each CLI; regenerate
-only deliberately, with `--regen-golden`). It exits non-zero on any disagreement.
+both built CLIs: `python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba>]
+[--hbacli <exe>] [--hbacs <exe>]`. Its sections:
+- matrix / mutate: writes with each CLI and reads with both (clear, trained dictionary,
+  encrypted, both; image, spritesheet and audio entries included), then an add/remove/move/
+  compact sequence alternating the CLIs;
+- damage: on clear, dictionary, encrypted and spanned archives, corrupt entries (stored raw and
+  zstd), damaged header fields, six truncations and short or missing sidecars; both CLIs must
+  refuse the same things, name the entry or the damage in the error, keep metadata commands
+  working on corrupt entries, and stay under a 256 MB peak (`--damage-mem-mb`);
+- keys: no key, a wrong key, a short keyfile;
+- spanned: split, mutations, re-split and join with both CLIs (HBA-0027);
+- finish: interrupted spanned saves finished by each CLI, and the four refusals (HBA-0028);
+- golden: the committed archives in `tools/xcheck/golden/` (written once by each CLI, spanned
+  included; `--regen-golden` writes only missing ones, `--regen-all` rewrites them, deliberately);
+- selftest: `hbacli selftest` (Debug only).
+It exits non-zero on any disagreement. Not covered: entry-level lies under a valid trailer
+hash (Python has no xxh3-128); the C++ Debug selftest covers them for hbacli only.
 
 zstd level: both writers default to **9** (`hb::hba::default_zstd_level`, `Format.ZstdLevel`).
 `hbacs` takes `--level N` on `add` and `convert-client` only (the value is passed to zstd

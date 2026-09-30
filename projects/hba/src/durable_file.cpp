@@ -1,9 +1,13 @@
 #include "durable_file.h"
 
+#include "shared/util/claude_testing.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <format>
 #include <stdexcept>
 #include <string>
@@ -220,6 +224,23 @@ void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path&
 	throw std::runtime_error(std::format(
 		"hba: cannot replace {} (Win32 error {}{}); it is unchanged", final_path.string(), error,
 		error == ERROR_SHARING_VIOLATION ? ", another process has it open without FILE_SHARE_DELETE" : ""));
+}
+
+void test_pause_between_swaps()
+{
+#ifdef DEF_CLAUDE_TESTING
+	wchar_t value[32]{};
+	const DWORD length = GetEnvironmentVariableW(L"HBA_TEST_SWAP_PAUSE_MS", value, static_cast<DWORD>(std::size(value)));
+	if (length == 0 || length >= std::size(value))
+	{
+		return;
+	}
+	const unsigned long milliseconds = std::wcstoul(value, nullptr, 10);
+	if (milliseconds > 0)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+	}
+#endif
 }
 
 bool remove_file_quietly(const std::filesystem::path& path)
