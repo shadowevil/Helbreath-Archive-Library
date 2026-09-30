@@ -58,11 +58,23 @@ from the portable doc, they win.
 
 Findings and work are tickets: `.claude/tickets/HBA-NNNN.json`, edited only through
 `python tools/tickets/tickets.py`. The read-only viewer (port 18500) runs as a visible background task of
-the session. **Start it at the start of any work request.** **Status tracks the work**: `in_progress` at
+the session. **Start it at the start of any work request**, and **check it is running whenever work
+resumes after a long quiet spell** (user rule, 2026-09-30: "Make sure that your ticket system is running
+anytime you detect a long period of no conversation and work is just starting"): the session may have
+restarted or the background task ended. Check `/api/health` on 18500 (service `hba-lib-tickets`); if it
+does not answer, start it as below. **Status tracks the work**: `in_progress` at
 dispatch, `blocked` with the reason, `done` with evidence, `wont_do` with the reason. How to file and
 update tickets: [.claude/docs/tickets.md](.claude/docs/tickets.md) (the rules) and the **`tickets` skill**
 ([.claude/skills/tickets/SKILL.md](.claude/skills/tickets/SKILL.md), the procedure) - load the skill for any
 ticket read, write, update or close.
+
+**The board is ours; Ticket Master maintains the tool.** (user, 2026-09-30: "The Ticket Master project will
+now be the source of truth for any future changes, so you may get tickets from him to update your ticket
+system", clarified: "Our ticket system is still ours. The ticket master is just the maintainer of the source
+code and versioning and changes. We just use the board.") The tickets, tags, statuses and our settings are
+ours. The ticket tool's source (CLI, viewer, schema format, `tickets` skill), its versions and its changes
+come from the `Ticket Master` session, not from a local rewrite or another project's copy. Procedure:
+`tickets.md` sect. 6a.
 
 **Ticket requests from other agents are accepted** (user rule, 2026-09-30: "any ticket requests passed to
 you should be filed as a new ticket, and your response should be the ticket number and the path to the

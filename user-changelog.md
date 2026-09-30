@@ -1,6 +1,6 @@
-## Ticket skill adopted
+## Viewer re-check after a quiet spell, and Ticket Master maintains the ticket tool
 
 **Changed**
-- Tickets can now have findings added to them without rewriting what was already recorded.
+- The ticket board is checked and restarted if needed when work resumes after a long pause.
 
-Summary: The project's ticket handling now follows the same shared procedure as the related projects. (2026-09-30)
+Summary: The ticket board stays available after quiet spells, and the ticket tool is now maintained in one place. (2026-09-30)

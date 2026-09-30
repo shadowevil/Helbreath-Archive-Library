@@ -1,13 +1,12 @@
-## Ticket skill adopted
+## Viewer re-check after a quiet spell, and Ticket Master maintains the ticket tool
 
 ### Project
 
 **Added**
-- `.claude/skills/tickets/SKILL.md`: Helbreath's `tickets` skill (read, file, update, close, peer boards), adapted to hba-lib's paths and port, with a section for ticket requests from other sessions; staged and installed after a read-only review (HBA-0005).
-- `.claude/tickets/config.json` holds the store's id prefix (`HBA-`), first number and name.
+- `CLAUDE.md` and `.claude/docs/tickets.md` sect. 4 record the rule: re-check the ticket viewer (`/api/health` on 18500) when work resumes after a long quiet gap (HBA-0006).
+- `.claude/docs/tickets.md` sect. 6a: the board (tickets, tags, our settings) stays ours; the Ticket Master session maintains the ticket tool's source, versions and hooks; its update requests are filed, then applied to the tool only.
 
 **Changed**
-- `tools/tickets/tickets.py` reads `config.json` and builds its id patterns from the prefix, and `set --append-body-file` appends to a body without rewriting it (ported from Helbreath).
-- `.claude/docs/tickets.md` documents `config.json`, appending, peer boards (sect. 5a) and points to the skill; `CLAUDE.md` indexes the skill.
+- Hooks for the viewer re-check (T1) and for local edits to the ticket tool (T2) were staged log-only and passed a read-only review, then handed to Ticket Master to own and distribute instead of being installed here (HBA-0006, blocked on that distribution).
 
-Summary: Project adopts the tickets skill and brings the ticket CLI up to Helbreath's config-driven version. (2026-09-30)
+Summary: Project records two ticket-system rules and hands their reviewed hooks to Ticket Master. (2026-09-30)
