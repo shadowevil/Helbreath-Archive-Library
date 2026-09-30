@@ -1,7 +1,7 @@
 {
   "id": "HBA-0010",
   "summary": "Rename the Workbench session to hba-workbench in CLAUDE.md, workflow docs and the tickets skill",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -11,9 +11,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T17:58:37Z",
-  "updated": "2026-09-30T17:58:37Z",
+  "updated": "2026-09-30T17:58:38Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "e194c83"
+    ],
     "files": [
       "CLAUDE.md",
       ".claude/skills/tickets/SKILL.md"
