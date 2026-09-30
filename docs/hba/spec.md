@@ -92,6 +92,7 @@ A sequence of blobs. Each blob is one entry's payload after the transform pipeli
          16-byte auth tag is APPENDED to the ciphertext
 
 stored_size in the entry record counts the on-disk bytes (compressed + tag if any).
+A zstd-compressed blob is exactly one zstd frame (with or without the shared dictionary).
 The zstd compression level is NOT part of the format: it is the writer's choice, is not
 recorded in the file, and a reader MUST decode a blob written at any level. (Non-normative:
 both toolkit writers, hb::hba and Hba.Core, default to level 9; the level may differ per save.)
@@ -245,6 +246,36 @@ A reader validates by seeking to EOF-32, checking the magic, then hashing the tr
 and comparing. A mismatch means truncation or corruption. `parts_len` was `reserved`
 (must-be-0) through the single-file era, so a single-file archive is byte-identical to a
 pre-spanning writer; a non-zero value marks a spanned set (section 12).
+
+Header validation (MUST, at open, before any trailer section is read). The header is not
+covered by trailer_hash, so a reader checks it against the footer and rejects the archive
+as corrupt if any of these fails. "Trailer range" is [trailer_offset, EOF - 32 - parts_len)
+in the file that holds the header (the primary, for a spanned set):
+
+- magic is 'HBA1' and data_offset >= 128;
+- single file (parts_len = 0): data_offset + data_used = trailer_offset. Spanned: the
+  section 11 rules (data_offset + c0 = trailer_offset, c0 + sum(sidecar_len) = data_used);
+- index_size = entry_count * 80, and hashtable_slots is a power of two greater than
+  entry_count;
+- dict_size > 0 exactly when header_flags bit0 (has_dictionary) is set; dict_offset = 0
+  when dict_size = 0;
+- each section [offset, offset + size) lies wholly inside the trailer range: the dictionary
+  (when present), meta (meta_size), path blob (pathblob_size), index (index_size) and hash
+  table (hashtable_slots * 4). Offset + size is computed without overflow;
+- the sections tile the trailer range exactly. Take the sections with size > 0 and sort
+  them by offset (their order is still not load-bearing): the first starts at
+  trailer_offset, each one starts where the previous one ends, and the last one ends at
+  the end of the trailer range. A section with size 0 has its offset inside
+  [trailer_offset, end of trailer range], and a dictionary with size 0 has offset 0 (above).
+
+Writers already satisfy all of these; this makes a reader's acceptance of a damaged header
+deterministic, since the two libraries otherwise locate sections differently. The tiling
+rule means any single damaged offset or size field is rejected, even one that still
+points inside the trailer.
+
+A reader also never allocates from an unchecked size: before reading an entry it checks
+that [data_offset, data_offset + stored_size) lies inside its volume, and that the blob's
+zstd frame declares a content size (when it declares one) equal to raw_size.
 
 
 ## 11. Spanned volumes (splitting a large archive across files)

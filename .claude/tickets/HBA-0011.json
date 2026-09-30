@@ -1,7 +1,7 @@
 {
   "id": "HBA-0011",
   "summary": "Saving a mounted hb::hba archive may write empty payloads (save/save_split/train_dictionary use unloaded raw)",
-  "status": "open",
+  "status": "in_progress",
   "severity": "medium",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T18:07:47Z",
-  "updated": "2026-09-30T18:07:47Z",
+  "updated": "2026-09-30T18:27:09Z",
   "links": {
     "commits": [],
     "files": [

@@ -626,6 +626,19 @@ public sealed class Archive
         IProgress<double>? progress = null)
         => SaveSplit(path, long.MaxValue, key, compressionLevel, progress);
 
+    private static InvalidDataException HeaderBad(string check) =>
+        new($"archive is corrupt: the header is inconsistent with the footer ({check})");
+
+    // A header section [offset, offset + size) must lie wholly inside the trailer range
+    // [start, end). Written so offset + size is never computed (no ulong overflow).
+    private static void CheckSection(string name, ulong offset, ulong size, ulong start, ulong end)
+    {
+        if (offset < start || offset > end || size > end - offset)
+        {
+            throw HeaderBad($"{name} section [{offset}, +{size}) lies outside the trailer range [{start}, {end})");
+        }
+    }
+
     public static Archive Open(string path, ReadOnlySpan<byte> key = default)
     {
         byte[] bytes = File.ReadAllBytes(path);
@@ -644,25 +657,25 @@ public sealed class Archive
         {
             throw new InvalidDataException($"archive minor version {version} is newer than supported {Format.VersionMinor}");
         }
-        r.Skip(2); // header_flags
+        ushort headerFlags = r.U16();
 
         var arc = new Archive();
         arc._uuid = r.Bytes(16).ToArray();
         arc.Encryption = (EncryptionAlgo)r.U32();
         r.Skip(4); // kdf
-        r.Skip(8); // data_offset
+        ulong dataOffset = r.U64();
         ulong dataUsed = r.U64();
         ulong dictOffset = r.U64();
         ulong dictSize = r.U64();
         ulong metaAbs = r.U64();
-        r.Skip(8); // meta_size
+        ulong metaSize = r.U64();
         ulong pathAbs = r.U64();
-        r.Skip(8); // pathblob_size
+        ulong pathSize = r.U64();
         ulong indexAbs = r.U64();
-        r.Skip(8); // index_size
-        r.Skip(8); // hashtable_offset
+        ulong indexSize = r.U64();
+        ulong hashtableOffset = r.U64();
         uint entryCount = r.U32();
-        r.Skip(4); // slots
+        uint slots = r.U32();
 
         bool encrypted = arc.Encryption != EncryptionAlgo.None;
         byte[]? keyArr = null;
@@ -685,11 +698,76 @@ public sealed class Archive
         {
             if (footer.U8() != expected) throw new InvalidDataException("bad footer magic (truncated or corrupt)");
         }
-        ulong expectedTrailer = dictOffset != 0 ? dictOffset : metaAbs;
-        if (trailerOffset != expectedTrailer || trailerOffset > (ulong)(bytes.Length - Format.FooterSize))
+
+        // Header validation (spec sect. 10): the header is not covered by trailer_hash, so it is
+        // checked against the footer here, before any trailer section is located or read.
+        if (dataOffset < Format.FirstDataOffset)
         {
-            throw new InvalidDataException("footer trailer offset is inconsistent");
+            throw HeaderBad($"data_offset {dataOffset} is below {Format.FirstDataOffset}");
         }
+        ulong footerStart = (ulong)(bytes.Length - Format.FooterSize);
+        if ((ulong)spannedLen > footerStart || trailerOffset > footerStart - spannedLen)
+        {
+            throw HeaderBad($"trailer_offset {trailerOffset} lies outside the file (footer at {footerStart}, parts_len {spannedLen})");
+        }
+        ulong trailerEnd = footerStart - spannedLen; // the trailer range is [trailerOffset, trailerEnd)
+        if (trailerOffset < dataOffset)
+        {
+            throw HeaderBad($"trailer_offset {trailerOffset} is below data_offset {dataOffset}");
+        }
+        if (spannedLen == 0 && (dataUsed > ulong.MaxValue - dataOffset || dataOffset + dataUsed != trailerOffset))
+        {
+            throw HeaderBad($"data_offset + data_used ({dataOffset} + {dataUsed}) does not equal trailer_offset {trailerOffset}");
+        }
+        if (indexSize != (ulong)entryCount * Format.EntryRecordSize)
+        {
+            throw HeaderBad($"index_size {indexSize} is not entry_count {entryCount} * {Format.EntryRecordSize}");
+        }
+        if (slots == 0 || (slots & (slots - 1)) != 0 || slots <= entryCount)
+        {
+            throw HeaderBad($"hashtable_slots {slots} is not a power of two greater than entry_count {entryCount}");
+        }
+        bool hasDictionary = (headerFlags & Format.HeaderFlagHasDictionary) != 0;
+        if ((dictSize > 0) != hasDictionary)
+        {
+            throw HeaderBad($"dict_size {dictSize} disagrees with header_flags has_dictionary ({(hasDictionary ? "set" : "clear")})");
+        }
+        if (dictSize == 0 && dictOffset != 0)
+        {
+            throw HeaderBad($"dict_offset {dictOffset} is non-zero but dict_size is 0");
+        }
+        ulong hashtableSize = (ulong)slots * 4;
+        if (dictSize > 0) CheckSection("dictionary", dictOffset, dictSize, trailerOffset, trailerEnd);
+        CheckSection("meta", metaAbs, metaSize, trailerOffset, trailerEnd);
+        CheckSection("path blob", pathAbs, pathSize, trailerOffset, trailerEnd);
+        CheckSection("index", indexAbs, indexSize, trailerOffset, trailerEnd);
+        CheckSection("hash table", hashtableOffset, hashtableSize, trailerOffset, trailerEnd);
+
+        // The sections with size > 0 must tile the trailer range exactly (in any order): the
+        // first starts at trailer_offset, each starts where the previous ends, the last ends at
+        // the end of the range. Every section is already inside the range, so offset + size
+        // cannot overflow here. This rejects a damaged offset or size that still points inside.
+        var tiles = new List<(string Name, ulong Offset, ulong Size)>(5);
+        if (dictSize > 0) tiles.Add(("dictionary", dictOffset, dictSize));
+        if (metaSize > 0) tiles.Add(("meta", metaAbs, metaSize));
+        if (pathSize > 0) tiles.Add(("path blob", pathAbs, pathSize));
+        if (indexSize > 0) tiles.Add(("index", indexAbs, indexSize));
+        tiles.Add(("hash table", hashtableOffset, hashtableSize)); // slots >= 1, so never empty
+        tiles.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+        ulong expectStart = trailerOffset;
+        foreach (var t in tiles)
+        {
+            if (t.Offset != expectStart)
+            {
+                throw HeaderBad($"{t.Name} section starts at {t.Offset} but the previous section ends at {expectStart} (sections must tile the trailer range exactly)");
+            }
+            expectStart = t.Offset + t.Size;
+        }
+        if (expectStart != trailerEnd)
+        {
+            throw HeaderBad($"sections end at {expectStart} but the trailer range ends at {trailerEnd} (sections must tile the trailer range exactly)");
+        }
+
         byte[] actualTrailerHash = Hashing.HashContent(
             bytes.AsSpan((int)trailerOffset, (bytes.Length - Format.FooterSize) - (int)trailerOffset));
         if (!actualTrailerHash.AsSpan().SequenceEqual(storedTrailerHash))
@@ -721,17 +799,25 @@ public sealed class Archive
         // holds it. A single-file archive is trivially (bytes, offset). A spanned archive keeps
         // only its first data volume in the primary .hba; the remainder live in sidecar files
         // (path + "p1", "p2", ...) which MUST all be present, or the archive is incomplete.
-        Func<ulong, byte[]> sourceOf;
-        Func<ulong, int> offsetOf;
+        // locate(lo, stored) also checks that [lo, lo + stored) lies inside one volume, so a damaged
+        // index record can never size a buffer or slice a span out of range (spec sect. 10).
+        Func<ulong, ulong, (byte[] Source, int Offset)> locate;
         if (spannedLen == 0)
         {
-            sourceOf = _ => bytes;
-            offsetOf = lo => (int)lo;
+            ulong dataEnd = trailerOffset; // == data_offset + data_used, checked above
+            locate = (lo, stored) =>
+            {
+                if (lo < dataOffset || lo > dataEnd || stored > dataEnd - lo)
+                {
+                    throw new InvalidDataException($"data [{lo}, +{stored}) lies outside the data region [{dataOffset}, {dataEnd})");
+                }
+                return (bytes, (int)lo);
+            };
         }
         else
         {
-            int partsAbs = (bytes.Length - Format.FooterSize) - (int)spannedLen;
-            if (partsAbs < (int)trailerOffset)
+            int partsAbs = (int)trailerEnd; // the parts table starts where the trailer range ends
+            if (spannedLen < 8)
             {
                 throw new InvalidDataException("spanned parts table is out of range (corrupt archive)");
             }
@@ -745,23 +831,22 @@ public sealed class Archive
             int sidecarCount = pr.U16();
             arc._spanned = true;
             arc._partSizeBytes = pr.U32(); // part_size_bytes (echoed to the UI)
+            if (8 + 8L * sidecarCount > spannedLen)
+            {
+                throw new InvalidDataException("spanned parts table is out of range (corrupt archive)");
+            }
             var sidecarLens = new long[sidecarCount];
             for (int k = 0; k < sidecarCount; k++)
             {
                 sidecarLens[k] = (long)pr.U64();
             }
 
-            ulong trailerStart = dictOffset != 0 ? dictOffset : metaAbs;
-            long c0 = (long)trailerStart - Format.HeaderSize; // primary (volume 0) data byte length
-            if (c0 < 0)
-            {
-                throw new InvalidDataException("spanned primary layout is inconsistent (corrupt archive)");
-            }
+            long c0 = (long)(trailerOffset - dataOffset); // primary (volume 0) data byte length
 
             var volSources = new List<byte[]> { bytes };
-            var volStart = new List<long> { (long)Format.FirstDataOffset }; // logical start of the volume
-            var volBase = new List<long> { (long)Format.FirstDataOffset };  // physical base within its source
-            long logical = (long)Format.FirstDataOffset + c0;
+            var volStart = new List<long> { (long)dataOffset }; // logical start of the volume
+            var volBase = new List<long> { (long)dataOffset };  // physical base within its source
+            long logical = (long)dataOffset + c0;
             for (int k = 0; k < sidecarCount; k++)
             {
                 string sidecar = path + "p" + (k + 1);
@@ -781,7 +866,7 @@ public sealed class Archive
                 volBase.Add(0);
                 logical += sidecarLens[k];
             }
-            if (logical != (long)Format.FirstDataOffset + (long)dataUsed)
+            if (logical != (long)dataOffset + (long)dataUsed)
             {
                 throw new InvalidDataException("spanned data length does not match the header (corrupt or incomplete archive)");
             }
@@ -789,16 +874,24 @@ public sealed class Archive
             var starts = volStart.ToArray();
             var sources = volSources.ToArray();
             var bases = volBase.ToArray();
-            int Volume(ulong lo)
+            var lens = new long[starts.Length]; // byte length of each volume's data
+            lens[0] = c0;
+            for (int v = 1; v < lens.Length; v++) lens[v] = sidecarLens[v - 1];
+            locate = (lo, stored) =>
             {
-                for (int v = starts.Length - 1; v >= 0; v--)
+                if (lo > (ulong)long.MaxValue || (long)lo < starts[0])
                 {
-                    if ((long)lo >= starts[v]) return v;
+                    throw new InvalidDataException($"data offset {lo} lies outside the data region");
                 }
-                return 0;
-            }
-            sourceOf = lo => sources[Volume(lo)];
-            offsetOf = lo => { int v = Volume(lo); return (int)(bases[v] + ((long)lo - starts[v])); };
+                int v = starts.Length - 1;
+                while (v > 0 && (long)lo < starts[v]) v--;
+                long inVolume = (long)lo - starts[v];
+                if (inVolume > lens[v] || stored > (ulong)(lens[v] - inVolume))
+                {
+                    throw new InvalidDataException($"data [{lo}, +{stored}) lies outside its volume {v} ({lens[v]} bytes)");
+                }
+                return (sources[v], (int)(bases[v] + inVolume));
+            };
         }
 
         // Index records.
@@ -809,7 +902,7 @@ public sealed class Archive
         {
             byte[] hash = r.Bytes(16).ToArray();
             r.Skip(8); // name_hash
-            ulong dataOffset = r.U64();
+            ulong entryOffset = r.U64();
             ulong stored = r.U64();
             ulong raw = r.U64();
             uint pathOff = r.U32();
@@ -820,7 +913,7 @@ public sealed class Archive
             uint metaSz = r.U32();
             byte[] nonce = r.Bytes(Format.AeadNonceSize).ToArray();
             r.Skip(2); // reserved
-            records[i] = (hash, dataOffset, stored, raw, pathOff, pathLen, type, flags, metaOff, metaSz, nonce);
+            records[i] = (hash, entryOffset, stored, raw, pathOff, pathLen, type, flags, metaOff, metaSz, nonce);
         }
 
         foreach (var rec in records)
@@ -852,16 +945,53 @@ public sealed class Archive
             var self = e;
             e.SetLazy(() =>
             {
-                byte[] source = sourceOf(capturedRec.dataOffset);
-                int physOffset = offsetOf(capturedRec.dataOffset);
-                byte[] stage = source.AsSpan(physOffset, (int)capturedRec.stored).ToArray();
+                // Every failure below names the entry. Nothing is sized from stored_size or
+                // raw_size until it has been checked (spec sect. 10).
+                byte[] stage;
+                try
+                {
+                    var (source, physOffset) = locate(capturedRec.dataOffset, capturedRec.stored);
+                    stage = source.AsSpan(physOffset, (int)capturedRec.stored).ToArray();
+                }
+                catch (InvalidDataException ex)
+                {
+                    throw new InvalidDataException($"bad data range for '{self.Path}': {ex.Message}", ex);
+                }
                 if (encEntry)
                 {
-                    stage = Codec.AeadDecrypt(keyArr!, capturedRec.nonce, stage, BuildEntryAad(self.Path, capturedRec.hash));
+                    try
+                    {
+                        stage = Codec.AeadDecrypt(keyArr!, capturedRec.nonce, stage, BuildEntryAad(self.Path, capturedRec.hash));
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidDataException($"decrypt failed for '{self.Path}': {ex.Message}", ex);
+                    }
                 }
                 if (zstdEntry)
                 {
-                    stage = Codec.ZstdDecompress(stage, (int)capturedRec.raw, entryDict);
+                    try
+                    {
+                        // The frame header's declared content size must equal raw_size, and raw_size
+                        // must be plausible for the frame's length (a zstd block of up to 128 KiB needs
+                        // at least 3 bytes) before an output buffer is sized from it.
+                        if (capturedRec.raw > int.MaxValue ||
+                            capturedRec.raw > ((ulong)stage.Length / 3 + 1) * 131072UL)
+                        {
+                            throw new InvalidDataException($"raw_size {capturedRec.raw} is not plausible for a {stage.Length}-byte frame");
+                        }
+                        ulong declared = ZstdSharp.Decompressor.GetDecompressedSize(stage);
+                        if (declared != capturedRec.raw)
+                        {
+                            throw new InvalidDataException($"frame declares {declared} bytes but the index says raw_size {capturedRec.raw}");
+                        }
+                        stage = Codec.ZstdDecompress(stage, (int)capturedRec.raw, entryDict);
+                    }
+                    catch (Exception ex)
+                    {
+                        // ZstdSharp's own message names neither the entry nor the stage.
+                        throw new InvalidDataException($"zstd decode failed for '{self.Path}': {ex.Message}", ex);
+                    }
                 }
                 // Verify the decoded payload against the index's content hash (XXH3-128 over the raw
                 // bytes, so this costs far less than the decompression above). Without it a data blob

@@ -269,9 +269,12 @@ int cmd_add(const fs::path& archive_path, const std::string& entry_path, const f
 	return 0;
 }
 
+// list, tree, inspect and stats only report directory metadata, so they mount() the archive and
+// never decode a payload: they are fast, and one corrupt entry does not stop them (verify and
+// extract are the commands that check content).
 int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 {
-	const archive arc = archive::open(archive_path, key);
+	const archive arc = archive::mount(archive_path, key);
 	if (as_json)
 	{
 		nlohmann::ordered_json out = nlohmann::ordered_json::array();
@@ -279,7 +282,7 @@ int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 		{
 			out.push_back({{"path", item->path},
 			               {"type", type_name(item->type())},
-			               {"raw", item->raw.size()},
+			               {"raw", item->raw_size},
 			               {"stored", item->stored_size},
 			               {"flags", flag_letters(item->on_disk_flags)},
 			               {"content_hash", to_hex(item->content_hash)}});
@@ -292,7 +295,7 @@ int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 	for (const entry* item : arc.entries())
 	{
 		std::cout << std::format("  {:<12} {:>10} {:>10} {:>6}  {}\n", type_name(item->type()),
-		                         item->raw.size(), item->stored_size, flag_letters(item->on_disk_flags),
+		                         item->raw_size, item->stored_size, flag_letters(item->on_disk_flags),
 		                         item->path);
 	}
 	return 0;
@@ -300,7 +303,7 @@ int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 
 int cmd_tree(const fs::path& archive_path, key_span key)
 {
-	const archive arc = archive::open(archive_path, key);
+	const archive arc = archive::mount(archive_path, key);
 	std::map<std::string, std::vector<std::string>> children;
 	for (const entry* item : arc.entries())
 	{
@@ -344,7 +347,7 @@ int cmd_tree(const fs::path& archive_path, key_span key)
 
 int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, bool as_json, key_span key)
 {
-	const archive arc = archive::open(archive_path, key);
+	const archive arc = archive::mount(archive_path, key);
 	const entry* item = arc.find(entry_path);
 	if (item == nullptr)
 	{
@@ -355,7 +358,7 @@ int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, boo
 	{
 		nlohmann::ordered_json out = {{"path", item->path},
 		                              {"type", type_name(item->type())},
-		                              {"raw", item->raw.size()},
+		                              {"raw", item->raw_size},
 		                              {"stored", item->stored_size},
 		                              {"flags", flag_letters(item->on_disk_flags)},
 		                              {"content_hash", to_hex(item->content_hash)},
@@ -365,7 +368,7 @@ int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, boo
 	}
 	std::cout << std::format("path:         {}\n", item->path);
 	std::cout << std::format("type:         {}\n", type_name(item->type()));
-	std::cout << std::format("raw size:     {} bytes\n", item->raw.size());
+	std::cout << std::format("raw size:     {} bytes\n", item->raw_size);
 	std::cout << std::format("stored size:  {} bytes ({})\n", item->stored_size,
 	                         flag_letters(item->on_disk_flags));
 	std::cout << std::format("content_hash: {}\n", to_hex(item->content_hash));
@@ -462,14 +465,14 @@ int cmd_compact(const fs::path& archive_path, key_span key)
 
 int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 {
-	const archive arc = archive::open(archive_path, key);
+	const archive arc = archive::mount(archive_path, key);
 	std::uint64_t raw_total = 0;
 	std::uint64_t stored_total = 0;
 	std::size_t compressed = 0;
 	std::size_t encrypted = 0;
 	for (const entry* item : arc.entries())
 	{
-		raw_total += item->raw.size();
+		raw_total += item->raw_size;
 		stored_total += item->stored_size;
 		if (item->on_disk_flags & hb::hba::entry_flag_zstd) ++compressed;
 		if (item->on_disk_flags & hb::hba::entry_flag_encrypted) ++encrypted;
@@ -890,6 +893,191 @@ int cmd_selftest()
 		}
 		ok = ok && corrupt_ok;
 		std::cout << std::format("  corrupt entry rejected on open + materialize: {}\n", corrupt_ok ? "ok" : "FAIL");
+	}
+
+	// 7) header validation (spec sect. 10): damage one header field at a time; open() and mount()
+	// must both reject it as inconsistent with the footer. The intact file must pass both.
+	{
+		build_sample_archive().save(temp, {});
+		const std::vector<std::uint8_t> intact = read_file(temp);
+		bool header_ok = true;
+		try
+		{
+			(void)archive::open(temp, {});
+			(void)archive::mount(temp, {});
+		}
+		catch (const std::exception&)
+		{
+			header_ok = false;
+		}
+		struct damage
+		{
+			const char* name;
+			std::size_t offset;
+			std::uint8_t mask;
+		};
+		const damage cases[] = {
+			{"index_offset", 100, 0xFF},  // byte 100 lies inside index_offset (96..103)
+			{"data_used", 40, 0x10},
+			{"has_dictionary", 6, 0x01},
+			{"hashtable_slots", 124, 0x03},
+			{"index_size", 104, 0x50},
+			{"data_offset", 32, 0x80},
+			// Shifted by 16 but still inside the trailer: only the tiling rule catches these.
+			{"index_offset +-16", 96, 0x10},
+			{"hashtable_offset +-16", 112, 0x10},
+			{"pathblob_offset +-16", 80, 0x10},
+			{"meta_size +-8", 72, 0x08},
+		};
+		for (const damage& d : cases)
+		{
+			std::vector<std::uint8_t> bytes = intact;
+			bytes[d.offset] ^= d.mask;
+			write_file(temp, bytes);
+			const auto rejects = [&](auto&& load)
+			{
+				try
+				{
+					load();
+				}
+				catch (const std::exception& error)
+				{
+					return std::string_view(error.what()).find("header is inconsistent with the footer") !=
+					       std::string_view::npos;
+				}
+				return false;
+			};
+			const bool open_rejected = rejects([&] { (void)archive::open(temp, {}); });
+			const bool mount_rejected = rejects([&] { (void)archive::mount(temp, {}); });
+			if (!open_rejected || !mount_rejected)
+			{
+				std::cout << std::format("  header damage {} not rejected (open {}, mount {})\n", d.name,
+				                         open_rejected, mount_rejected);
+				header_ok = false;
+			}
+		}
+		ok = ok && header_ok;
+		std::cout << std::format("  damaged header rejected on open + mount: {}\n", header_ok ? "ok" : "FAIL");
+	}
+
+	// 8) a mounted archive is read-only: every mutation and save throws, and nothing is written.
+	// It still reports each entry's sizes and flags without decoding a payload.
+	{
+		const archive source = build_sample_archive();
+		source.save(temp, {});
+		const fs::path copy = fs::temp_directory_path() / "hba_selftest_mounted_save.hba";
+		std::error_code rm;
+		fs::remove(copy, rm);
+		archive mounted = archive::mount(temp, {});
+		bool readonly_ok = true;
+		const auto refuses = [&](const char* name, auto&& action)
+		{
+			try
+			{
+				action();
+			}
+			catch (const std::exception& error)
+			{
+				if (std::string_view(error.what()).find("mounted read-only") != std::string_view::npos)
+				{
+					return;
+				}
+			}
+			std::cout << std::format("  mounted {} was not refused\n", name);
+			readonly_ok = false;
+		};
+		refuses("save", [&] { mounted.save(copy, {}); });
+		refuses("save_split", [&] { (void)mounted.save_split(copy, 1ull << 30, {}); });
+		refuses("train_dictionary", [&] { (void)mounted.train_dictionary(default_dictionary_capacity); });
+		refuses("set_dictionary", [&] { mounted.set_dictionary({}); });
+		refuses("set_encryption", [&] { mounted.set_encryption(hb::hba::encryption_algo::aes_256_gcm); });
+		refuses("add", [&] { mounted.add(split_blob(1)); });
+		refuses("put", [&] { mounted.put(split_blob(1)); });
+		refuses("remove", [&] { (void)mounted.remove("data/config.json"); });
+		refuses("move", [&] { (void)mounted.move("sprites", "art"); });
+		readonly_ok = readonly_ok && !fs::exists(copy, rm) && mounted.size() == source.size();
+		for (const entry* original : source.entries())
+		{
+			const entry* lazy = mounted.find(original->path);
+			if (lazy == nullptr || !lazy->raw.empty() || lazy->raw_size != original->raw.size() ||
+			    mounted.materialize(original->path) != original->raw)
+			{
+				readonly_ok = false;
+			}
+		}
+		ok = ok && readonly_ok;
+		std::cout << std::format("  mounted archive is read-only, sizes without decode: {}\n",
+		                         readonly_ok ? "ok" : "FAIL");
+	}
+
+	// 9) sizes in an index record are checked before they size a buffer (spec sect. 10): give the
+	// compressed sprites/icon record a huge stored_size, then a huge raw_size, and re-seal the
+	// trailer hash so only those checks stand in the way. open() and materialize() must both
+	// fail cleanly on that entry; its neighbour still materializes.
+	{
+		build_sample_archive().save(temp, {});
+		const std::vector<std::uint8_t> intact = read_file(temp);
+		const auto get_u64 = [](const std::vector<std::uint8_t>& b, std::size_t at)
+		{
+			std::uint64_t value = 0;
+			for (int i = 7; i >= 0; --i)
+			{
+				value = (value << 8) | b[at + static_cast<std::size_t>(i)];
+			}
+			return value;
+		};
+		const auto put_u64 = [](std::vector<std::uint8_t>& b, std::size_t at, std::uint64_t value)
+		{
+			for (std::size_t i = 0; i < 8; ++i)
+			{
+				b[at + i] = static_cast<std::uint8_t>((value >> (i * 8)) & 0xFF);
+			}
+		};
+		const std::size_t footer_at = intact.size() - hb::hba::footer_size;
+		const std::size_t trailer_at = static_cast<std::size_t>(get_u64(intact, footer_at));
+		const std::size_t icon_record = static_cast<std::size_t>(get_u64(intact, 96)) + 1 * hb::hba::entry_record_size;
+		struct tamper
+		{
+			const char* name;
+			std::size_t field; // offset inside the 80-byte record
+			const char* expect;
+		};
+		const tamper cases[] = {{"stored_size", 32, "outside its data volume"},
+		                        {"raw_size", 40, "declared content size"}};
+		bool sizes_ok = true;
+		for (const tamper& t : cases)
+		{
+			std::vector<std::uint8_t> bytes = intact;
+			put_u64(bytes, icon_record + t.field, 1ull << 40);
+			const hb::hba::content_digest seal = hb::hba::hash_content(
+				std::span<const std::uint8_t>(bytes.data() + trailer_at, footer_at - trailer_at));
+			std::copy(seal.begin(), seal.end(), bytes.begin() + static_cast<std::ptrdiff_t>(footer_at + 8));
+			write_file(temp, bytes);
+			const auto fails_with = [&](auto&& load)
+			{
+				try
+				{
+					load();
+				}
+				catch (const std::exception& error)
+				{
+					return std::string_view(error.what()).find(t.expect) != std::string_view::npos;
+				}
+				return false;
+			};
+			const bool open_failed = fails_with([&] { (void)archive::open(temp, {}); });
+			const archive mounted = archive::mount(temp, {});
+			const bool read_failed = fails_with([&] { (void)mounted.materialize("sprites/icon"); });
+			const bool neighbour_ok = !mounted.materialize("sprites/entities/boar").empty();
+			if (!open_failed || !read_failed || !neighbour_ok)
+			{
+				std::cout << std::format("  huge {} not refused (open {}, materialize {}, neighbour {})\n", t.name,
+				                         open_failed, read_failed, neighbour_ok);
+				sizes_ok = false;
+			}
+		}
+		ok = ok && sizes_ok;
+		std::cout << std::format("  record sizes checked before allocating: {}\n", sizes_ok ? "ok" : "FAIL");
 	}
 
 	std::error_code ec;

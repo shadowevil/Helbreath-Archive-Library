@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0021",
+  "summary": "Unknown encryption_algo/kdf_algo/flag bits accepted; hbacli and hbacs disagree on encryption_algo 0",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "xcheck",
+    "crypto"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:15:37Z",
+  "updated": "2026-09-30T19:15:37Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/spec.md"
+    ],
+    "tickets": [
+      "HBA-0015"
+    ]
+  },
+  "body": "The header fields `encryption_algo`, `kdf_algo` and the undefined `header_flags` bits are not validated, and the two readers disagree on one case. Measured by the test agent, 2026-09-30, Release:\n- `encryption_algo` 7 on an encrypted archive: both CLIs accept it (`verify` OK).\n- `encryption_algo` 0 on an archive whose entries are encrypted: hbacli `verify` OK; hbacs `verify` fails all 30 entries with `decrypt failed ...: Value cannot be null`. The two CLIs disagree, and hbacs's message is poor.\n- `kdf_algo` 9, `header_flags` bit1 (any_entry_encrypted) toggled, other flag bits set, and a zeroed archive_uuid: accepted by both.\n\n**Done when:** the spec says which values a reader rejects (unknown algorithms, `encryption_algo` inconsistent with encrypted entries, reserved flag bits), both CLIs match it, and the xcheck harness has cases for them.\n\nSource: test agent report on the hba-09-open-tickets set, 2026-09-30.\n"
+}

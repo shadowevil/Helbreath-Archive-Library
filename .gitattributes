@@ -61,3 +61,10 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+###############################################################################
+# .hba archives, spanned sidecars and key files are binary (tools/xcheck/golden)
+###############################################################################
+*.hba    binary
+*.hbap*  binary
+*.key    binary

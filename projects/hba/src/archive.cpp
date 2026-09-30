@@ -349,12 +349,295 @@ void write_file(const std::filesystem::path& path, const std::vector<std::uint8_
 	}
 }
 
+// A mount()ed archive holds no payloads and keeps per-entry disk records parallel to its
+// entries, so any mutation or save would write empty payloads or desync those records.
+void throw_if_mounted(bool mounted, std::string_view operation)
+{
+	if (mounted)
+	{
+		throw std::runtime_error(
+			std::format("hba: archive is mounted read-only; open() it to modify ({})", operation));
+	}
+}
+
+// The 128-byte header as read from disk (spec sect. 2).
+struct header_fields
+{
+	std::uint16_t header_flags = 0;
+	std::array<std::uint8_t, 16> uuid{};
+	encryption_algo encryption = encryption_algo::none;
+	std::uint64_t data_offset = 0;
+	std::uint64_t data_used = 0;
+	std::uint64_t dict_offset = 0;
+	std::uint64_t dict_size = 0;
+	std::uint64_t meta_offset = 0;
+	std::uint64_t meta_size = 0;
+	std::uint64_t pathblob_offset = 0;
+	std::uint64_t pathblob_size = 0;
+	std::uint64_t index_offset = 0;
+	std::uint64_t index_size = 0;
+	std::uint64_t hashtable_offset = 0;
+	std::uint32_t entry_count = 0;
+	std::uint32_t hashtable_slots = 0;
+};
+
+// The 32-byte footer (spec sect. 10).
+struct footer_fields
+{
+	std::uint64_t trailer_offset = 0;
+	content_digest trailer_hash{};
+	std::uint32_t parts_len = 0; // 0 = single file; else spanned parts-table length
+};
+
+// Parses the header; checks magic and version. Shared by open() and mount().
+[[nodiscard]] header_fields parse_header(std::span<const std::uint8_t> head)
+{
+	byte_reader reader(head);
+	for (const std::uint8_t expected : magic)
+	{
+		if (reader.get_u8() != expected)
+		{
+			throw std::runtime_error("hba: bad magic (not an HBA1 archive)");
+		}
+	}
+	const std::uint16_t version = reader.get_u16();
+	if (version > format_version_minor)
+	{
+		throw std::runtime_error(std::format("hba: archive minor version {} is newer than supported {}",
+		                                     version, format_version_minor));
+	}
+	header_fields h;
+	h.header_flags = reader.get_u16();
+	for (std::uint8_t& byte : h.uuid)
+	{
+		byte = reader.get_u8();
+	}
+	h.encryption = static_cast<encryption_algo>(reader.get_u32());
+	reader.skip(4); // kdf_algo
+	h.data_offset = reader.get_u64();
+	h.data_used = reader.get_u64();
+	h.dict_offset = reader.get_u64();
+	h.dict_size = reader.get_u64();
+	h.meta_offset = reader.get_u64();
+	h.meta_size = reader.get_u64();
+	h.pathblob_offset = reader.get_u64();
+	h.pathblob_size = reader.get_u64();
+	h.index_offset = reader.get_u64();
+	h.index_size = reader.get_u64();
+	h.hashtable_offset = reader.get_u64();
+	h.entry_count = reader.get_u32();
+	h.hashtable_slots = reader.get_u32();
+	return h;
+}
+
+// Parses the footer; checks its magic. Shared by open() and mount().
+[[nodiscard]] footer_fields parse_footer(std::span<const std::uint8_t> foot)
+{
+	byte_reader reader(foot);
+	footer_fields f;
+	f.trailer_offset = reader.get_u64();
+	const auto hash_bytes = reader.get_bytes(f.trailer_hash.size());
+	std::copy(hash_bytes.begin(), hash_bytes.end(), f.trailer_hash.begin());
+	f.parts_len = reader.get_u32();
+	for (const std::uint8_t expected : magic)
+	{
+		if (reader.get_u8() != expected)
+		{
+			throw std::runtime_error("hba: bad footer magic (truncated or corrupt)");
+		}
+	}
+	return f;
+}
+
+[[noreturn]] void throw_header_inconsistent(const std::string& check)
+{
+	throw std::runtime_error(
+		std::format("hba: header is inconsistent with the footer: {} (corrupt archive)", check));
+}
+
+// Spec sect. 10, "Header validation": the header is not covered by trailer_hash, so before any
+// trailer section is read it is checked against the footer. file_size is the size of the file
+// holding the header (the primary, for a spanned set). The spanned rule c0 + sum(sidecar_len)
+// = data_used needs the parts table and is checked where that table is read.
+void validate_header(const header_fields& h, const footer_fields& f, std::uint64_t file_size)
+{
+	// Trailer range = [trailer_offset, EOF - 32 - parts_len). file_size >= header + footer.
+	const std::uint64_t before_footer = file_size - footer_size;
+	if (f.parts_len > before_footer || f.trailer_offset > before_footer - f.parts_len)
+	{
+		throw_header_inconsistent(std::format("trailer range [{}, EOF - 32 - parts_len {}) is empty or past EOF {}",
+		                                      f.trailer_offset, f.parts_len, file_size));
+	}
+	const std::uint64_t trailer_begin = f.trailer_offset;
+	const std::uint64_t trailer_end = before_footer - f.parts_len;
+
+	if (h.data_offset < header_size)
+	{
+		throw_header_inconsistent(std::format("data_offset {} is below {}", h.data_offset, header_size));
+	}
+	if (f.parts_len == 0)
+	{
+		if (h.data_used > std::numeric_limits<std::uint64_t>::max() - h.data_offset ||
+		    h.data_offset + h.data_used != trailer_begin)
+		{
+			throw_header_inconsistent(std::format("data_offset {} + data_used {} != trailer_offset {}",
+			                                      h.data_offset, h.data_used, trailer_begin));
+		}
+	}
+	else if (trailer_begin < h.data_offset || trailer_begin - h.data_offset > h.data_used)
+	{
+		// Spanned: c0 = trailer_offset - data_offset must exist and fit inside data_used.
+		throw_header_inconsistent(std::format("spanned primary data (data_offset {}, trailer_offset {}) "
+		                                      "does not fit data_used {}",
+		                                      h.data_offset, trailer_begin, h.data_used));
+	}
+
+	if (h.index_size != static_cast<std::uint64_t>(h.entry_count) * entry_record_size)
+	{
+		throw_header_inconsistent(std::format("index_size {} != entry_count {} * {}", h.index_size,
+		                                      h.entry_count, entry_record_size));
+	}
+	if (h.hashtable_slots == 0 || (h.hashtable_slots & (h.hashtable_slots - 1)) != 0 ||
+	    h.hashtable_slots <= h.entry_count)
+	{
+		throw_header_inconsistent(std::format("hashtable_slots {} is not a power of two greater than entry_count {}",
+		                                      h.hashtable_slots, h.entry_count));
+	}
+
+	const bool flag_dict = (h.header_flags & header_flag_has_dictionary) != 0;
+	if (flag_dict != (h.dict_size > 0))
+	{
+		throw_header_inconsistent(std::format("has_dictionary flag is {} but dict_size is {}",
+		                                      flag_dict ? 1 : 0, h.dict_size));
+	}
+	if (h.dict_size == 0 && h.dict_offset != 0)
+	{
+		throw_header_inconsistent(std::format("dict_offset {} is non-zero with dict_size 0", h.dict_offset));
+	}
+
+	struct section
+	{
+		std::string_view name;
+		std::uint64_t offset = 0;
+		std::uint64_t size = 0;
+	};
+	std::vector<section> sections;
+	if (h.dict_size > 0) // a size-0 dictionary has offset 0 (checked above), not a trailer offset
+	{
+		sections.push_back({"dictionary", h.dict_offset, h.dict_size});
+	}
+	sections.push_back({"meta", h.meta_offset, h.meta_size});
+	sections.push_back({"path blob", h.pathblob_offset, h.pathblob_size});
+	sections.push_back({"index", h.index_offset, h.index_size});
+	sections.push_back({"hash table", h.hashtable_offset, static_cast<std::uint64_t>(h.hashtable_slots) * 4});
+
+	// Each section lies wholly inside the trailer range (a size-0 one may sit at its end).
+	for (const section& s : sections)
+	{
+		if (s.offset < trailer_begin || s.offset > trailer_end || s.size > trailer_end - s.offset)
+		{
+			throw_header_inconsistent(std::format("{} section [{}, {} + {}) lies outside the trailer range [{}, {})",
+			                                      s.name, s.offset, s.offset, s.size, trailer_begin, trailer_end));
+		}
+	}
+
+	// The non-empty sections, in offset order, tile the trailer range exactly: no gap, no
+	// overlap. Their order is not load-bearing; any single damaged offset or size breaks this.
+	std::erase_if(sections, [](const section& s) { return s.size == 0; });
+	std::ranges::sort(sections, [](const section& a, const section& b) { return a.offset < b.offset; });
+	std::uint64_t cursor = trailer_begin;
+	for (const section& s : sections)
+	{
+		if (s.offset != cursor)
+		{
+			throw_header_inconsistent(std::format("sections do not tile the trailer range: {} starts at {}, expected {}",
+			                                      s.name, s.offset, cursor));
+		}
+		cursor = s.offset + s.size; // no overflow: inside the trailer range (checked above)
+	}
+	if (cursor != trailer_end)
+	{
+		throw_header_inconsistent(std::format("sections do not tile the trailer range: they end at {}, the range ends at {}",
+		                                      cursor, trailer_end));
+	}
+}
+
+// Spec sect. 10: before reading an entry, its blob [data_offset, data_offset + stored_size) must
+// lie inside the volume that holds it, so no buffer is sized from an unchecked stored_size.
+void require_blob_in_volume(std::string_view path, std::uint64_t data_offset, std::uint64_t stored_size,
+                            std::uint64_t volume_start, std::uint64_t volume_len)
+{
+	const std::uint64_t in_volume = data_offset - volume_start;
+	if (data_offset < volume_start || in_volume > volume_len || stored_size > volume_len - in_volume)
+	{
+		throw std::runtime_error(std::format("hba: entry {} data [{}, {} + {}) lies outside its data volume (corrupt archive)",
+		                                     path, data_offset, data_offset, stored_size));
+	}
+}
+
+// Spec sect. 10 / 11, the spanned half of header validation: c0 + sum(sidecar_len) = data_used,
+// checked as soon as the parts table is read and before any sidecar is touched.
+void validate_spanned_length(const header_fields& h, std::uint64_t c0, std::span<const std::uint64_t> sidecar_lengths)
+{
+	std::uint64_t total = c0;
+	for (const std::uint64_t length : sidecar_lengths)
+	{
+		if (length > std::numeric_limits<std::uint64_t>::max() - total)
+		{
+			throw_header_inconsistent("c0 + sum(sidecar_len) overflows");
+		}
+		total += length;
+	}
+	if (total != h.data_used)
+	{
+		throw_header_inconsistent(std::format("c0 {} + sum(sidecar_len) = {} != data_used {}", c0, total, h.data_used));
+	}
+}
+
+// Reads entry_count index records (spec sect. 4) starting at the reader's position.
+[[nodiscard]] std::vector<raw_record> read_records(byte_reader& reader, std::uint32_t entry_count)
+{
+	std::vector<raw_record> records(entry_count);
+	for (raw_record& record : records)
+	{
+		const auto digest_bytes = reader.get_bytes(16);
+		std::copy(digest_bytes.begin(), digest_bytes.end(), record.content_hash.begin());
+		reader.skip(8); // name_hash (recomputed from the path; the hash table is rebuilt in memory)
+		record.data_offset = reader.get_u64();
+		record.stored_size = reader.get_u64();
+		record.raw_size = reader.get_u64();
+		record.path_offset = reader.get_u32();
+		record.path_length = reader.get_u16();
+		record.type = reader.get_u16();
+		record.entry_flags = reader.get_u16();
+		record.meta_offset = reader.get_u32();
+		record.meta_size = reader.get_u32();
+		const auto nonce_bytes = reader.get_bytes(aead_nonce_size);
+		std::copy(nonce_bytes.begin(), nonce_bytes.end(), record.nonce.begin());
+		reader.skip(2); // reserved
+	}
+	return records;
+}
+
 } // namespace
 
 archive::archive() : m_uuid(generate_uuid()) {}
 
+void archive::set_encryption(encryption_algo algo)
+{
+	throw_if_mounted(m_mounted, "set_encryption");
+	m_encryption = algo;
+}
+
+void archive::set_dictionary(std::vector<std::uint8_t> dictionary)
+{
+	throw_if_mounted(m_mounted, "set_dictionary");
+	m_dictionary = std::move(dictionary);
+}
+
 std::size_t archive::train_dictionary(std::size_t capacity_bytes)
 {
+	throw_if_mounted(m_mounted, "train_dictionary");
 	std::vector<std::vector<std::uint8_t>> samples;
 	samples.reserve(m_entries.size());
 	for (const entry& item : m_entries)
@@ -402,6 +685,7 @@ std::vector<const entry*> archive::entries() const
 
 void archive::add(entry item)
 {
+	throw_if_mounted(m_mounted, "add");
 	if (item.path.empty())
 	{
 		throw std::runtime_error("hba: entry path is empty");
@@ -411,17 +695,20 @@ void archive::add(entry item)
 		throw std::runtime_error(std::format("hba: entry already exists: {}", item.path));
 	}
 	item.content_hash = hash_content(item.raw);
+	item.raw_size = item.raw.size();
 	m_index[item.path] = m_entries.size();
 	m_entries.push_back(std::move(item));
 }
 
 void archive::put(entry item)
 {
+	throw_if_mounted(m_mounted, "put");
 	if (item.path.empty())
 	{
 		throw std::runtime_error("hba: entry path is empty");
 	}
 	item.content_hash = hash_content(item.raw);
+	item.raw_size = item.raw.size();
 	const auto it = m_index.find(item.path);
 	if (it != m_index.end())
 	{
@@ -434,6 +721,7 @@ void archive::put(entry item)
 
 bool archive::remove(std::string_view path)
 {
+	throw_if_mounted(m_mounted, "remove");
 	const auto it = m_index.find(std::string(path));
 	if (it == m_index.end())
 	{
@@ -446,6 +734,7 @@ bool archive::remove(std::string_view path)
 
 std::size_t archive::move(std::string_view old_prefix, std::string_view new_prefix)
 {
+	throw_if_mounted(m_mounted, "move");
 	const std::string old_str(old_prefix);
 	const std::string new_str(new_prefix);
 	const std::string old_dir = old_str + '/';
@@ -498,6 +787,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
                                                        std::uint64_t part_max_bytes,
                                                        std::span<const std::uint8_t> key) const
 {
+	throw_if_mounted(m_mounted, "save_split");
 	const std::size_t count = m_entries.size();
 	const bool encrypting = (m_encryption != encryption_algo::none);
 	if (encrypting && key.size() != aead_key_size)
@@ -759,6 +1049,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 
 void archive::save(const std::filesystem::path& path, std::span<const std::uint8_t> key) const
 {
+	throw_if_mounted(m_mounted, "save");
 	// A single file is just a spanned save with an unreachable cap: no sidecars, byte-identical
 	// to a standalone writer. One implementation of the on-disk layout, so the two cannot drift.
 	save_split(path, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()), key);
@@ -772,43 +1063,17 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 		throw std::runtime_error("hba: file too small to be an archive");
 	}
 
-	byte_reader reader(bytes);
-	for (const std::uint8_t expected : magic)
-	{
-		if (reader.get_u8() != expected)
-		{
-			throw std::runtime_error("hba: bad magic (not an HBA1 archive)");
-		}
-	}
-	const std::uint16_t version = reader.get_u16();
-	if (version > format_version_minor)
-	{
-		throw std::runtime_error(
-			std::format("hba: archive minor version {} is newer than supported {}", version,
-			            format_version_minor));
-	}
-	reader.skip(2); // header_flags (informational; regions carry the authority)
+	const std::span<const std::uint8_t> all(bytes);
+	const header_fields h = parse_header(all.first(header_size));
 
 	archive result;
-	for (std::size_t i = 0; i < result.m_uuid.size(); ++i)
-	{
-		result.m_uuid[i] = reader.get_u8();
-	}
-	result.m_encryption = static_cast<encryption_algo>(reader.get_u32());
-	reader.skip(4); // kdf_algo
-	reader.skip(8); // data_offset (regions are absolute; not needed to re-derive)
-	const std::uint64_t data_used = reader.get_u64();
-	const std::uint64_t dict_offset = reader.get_u64();
-	const std::uint64_t dict_size = reader.get_u64();
-	const std::uint64_t meta_abs = reader.get_u64();
-	reader.skip(8); // meta_size
-	const std::uint64_t path_abs = reader.get_u64();
-	reader.skip(8); // pathblob_size
-	const std::uint64_t index_abs = reader.get_u64();
-	reader.skip(8); // index_size
-	reader.skip(8); // hashtable_offset (rebuilt in memory)
-	const std::uint32_t entry_count = reader.get_u32();
-	reader.skip(4); // hashtable_slots
+	result.m_uuid = h.uuid;
+	result.m_encryption = h.encryption;
+	const std::uint64_t dict_offset = h.dict_offset;
+	const std::uint64_t dict_size = h.dict_size;
+	const std::uint64_t meta_abs = h.meta_offset;
+	const std::uint64_t path_abs = h.pathblob_offset;
+	const std::uint32_t entry_count = h.entry_count;
 
 	const bool encrypted = (result.m_encryption != encryption_algo::none);
 	if (encrypted && key.size() != aead_key_size)
@@ -816,29 +1081,16 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 		throw std::runtime_error("hba: this archive is encrypted; a 32-byte key is required to open it");
 	}
 
-	// Validate the trailer against the footer hash before trusting any offsets.
-	byte_reader footer(bytes);
-	footer.seek(bytes.size() - footer_size);
-	const std::uint64_t trailer_offset = footer.get_u64();
-	const auto stored_trailer_hash = footer.get_bytes(16);
-	const std::uint32_t parts_len = footer.get_u32(); // 0 = single file; else spanned parts-table size
-	for (const std::uint8_t expected : magic)
-	{
-		if (footer.get_u8() != expected)
-		{
-			throw std::runtime_error("hba: bad footer magic (truncated or corrupt)");
-		}
-	}
-	const std::uint64_t expected_trailer = (dict_offset != 0) ? dict_offset : meta_abs;
-	if (trailer_offset != expected_trailer || trailer_offset > bytes.size() - footer_size)
-	{
-		throw std::runtime_error("hba: footer trailer offset is inconsistent");
-	}
+	// Check the header against the footer (spec sect. 10), then the trailer against the footer
+	// hash, before trusting any offsets.
+	const footer_fields f = parse_footer(all.last(footer_size));
+	validate_header(h, f, bytes.size());
+	const std::uint64_t trailer_offset = f.trailer_offset;
+	const std::uint32_t parts_len = f.parts_len;
 	const content_digest actual_trailer_hash = hash_content(std::span<const std::uint8_t>(
 		bytes.data() + trailer_offset,
 		static_cast<std::size_t>((bytes.size() - footer_size) - trailer_offset)));
-	if (!std::equal(actual_trailer_hash.begin(), actual_trailer_hash.end(),
-	                stored_trailer_hash.begin()))
+	if (actual_trailer_hash != f.trailer_hash)
 	{
 		throw std::runtime_error("hba: trailer hash mismatch (corrupt archive)");
 	}
@@ -865,27 +1117,9 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 	}
 
 	// Read the index records.
-	std::vector<raw_record> records(entry_count);
-	reader.seek(index_abs);
-	for (std::uint32_t i = 0; i < entry_count; ++i)
-	{
-		raw_record& record = records[i];
-		const auto digest_bytes = reader.get_bytes(16);
-		std::copy(digest_bytes.begin(), digest_bytes.end(), record.content_hash.begin());
-		reader.skip(8); // name_hash (recomputed from the path; the hash table is rebuilt in memory)
-		record.data_offset = reader.get_u64();
-		record.stored_size = reader.get_u64();
-		record.raw_size = reader.get_u64();
-		record.path_offset = reader.get_u32();
-		record.path_length = reader.get_u16();
-		record.type = reader.get_u16();
-		record.entry_flags = reader.get_u16();
-		record.meta_offset = reader.get_u32();
-		record.meta_size = reader.get_u32();
-		const auto nonce_bytes = reader.get_bytes(aead_nonce_size);
-		std::copy(nonce_bytes.begin(), nonce_bytes.end(), record.nonce.begin());
-		reader.skip(2); // reserved
-	}
+	byte_reader reader(bytes);
+	reader.seek(h.index_offset);
+	const std::vector<raw_record> records = read_records(reader, entry_count);
 
 	// Build the volume map: where each LOGICAL data offset physically lives. A single-file
 	// archive is one volume (the primary). A spanned archive (footer parts_len != 0) keeps its
@@ -894,16 +1128,14 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 	std::vector<const std::vector<std::uint8_t>*> vol_source;
 	std::vector<std::uint64_t> vol_start;
 	std::vector<std::uint64_t> vol_base;
+	std::vector<std::uint64_t> vol_len;
 	vol_source.push_back(&bytes);
-	vol_start.push_back(first_data_offset);
-	vol_base.push_back(first_data_offset);
+	vol_start.push_back(h.data_offset);
+	vol_base.push_back(h.data_offset);
+	vol_len.push_back(trailer_offset - h.data_offset); // volume 0 ends where the trailer starts
 	if (parts_len != 0)
 	{
-		const std::size_t parts_abs = (bytes.size() - footer_size) - parts_len;
-		if (parts_abs < trailer_offset)
-		{
-			throw std::runtime_error("hba: spanned parts table is out of range (corrupt archive)");
-		}
+		const std::size_t parts_abs = (bytes.size() - footer_size) - parts_len; // >= trailer_offset (validated)
 		byte_reader parts_reader(bytes);
 		parts_reader.seek(parts_abs);
 		const std::uint16_t parts_version = parts_reader.get_u16();
@@ -920,10 +1152,10 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 		{
 			sidecar_lengths[k] = parts_reader.get_u64();
 		}
+		const std::uint64_t c0 = trailer_offset - h.data_offset; // primary (volume 0) data length
+		validate_spanned_length(h, c0, sidecar_lengths);
 
-		const std::uint64_t trailer_start = (dict_offset != 0) ? dict_offset : meta_abs;
-		const std::uint64_t c0 = trailer_start - first_data_offset; // primary (volume 0) data length
-		std::uint64_t logical = first_data_offset + c0;
+		std::uint64_t logical = trailer_offset; // == data_offset + c0
 		sidecar_buffers.reserve(sidecar_count); // stable addresses for vol_source pointers
 		for (std::uint16_t k = 0; k < sidecar_count; ++k)
 		{
@@ -946,29 +1178,23 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 			vol_source.push_back(&sidecar_buffers.back());
 			vol_start.push_back(logical);
 			vol_base.push_back(0);
+			vol_len.push_back(sidecar_lengths[k]);
 			logical += sidecar_lengths[k];
-		}
-		if (logical != first_data_offset + data_used)
-		{
-			throw std::runtime_error(
-				"hba: spanned data length does not match the header (corrupt or incomplete archive)");
 		}
 	}
 
-	// Maps a logical data offset to (source buffer, physical offset within it). Highest volume
-	// whose start is <= the offset wins; single-file collapses to the primary at offset == lo.
-	const auto resolve = [&](std::uint64_t logical_offset)
-		-> std::pair<const std::vector<std::uint8_t>*, std::size_t>
+	// Maps a logical data offset to the volume holding it: the highest volume whose start is <=
+	// the offset (volume 0 when below every start, which the extent check then rejects).
+	const auto volume_of = [&](std::uint64_t logical_offset) -> std::size_t
 	{
 		for (std::size_t v = vol_start.size(); v-- > 0;)
 		{
 			if (logical_offset >= vol_start[v])
 			{
-				return {vol_source[v],
-				        static_cast<std::size_t>(vol_base[v] + (logical_offset - vol_start[v]))};
+				return v;
 			}
 		}
-		return {&bytes, static_cast<std::size_t>(logical_offset)};
+		return 0;
 	};
 
 	// Reconstruct entries.
@@ -1009,9 +1235,10 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 			}
 		}
 
-		const auto [data_source, data_physical_offset] = resolve(record.data_offset);
-		byte_reader data_reader(*data_source);
-		data_reader.seek(data_physical_offset);
+		const std::size_t v = volume_of(record.data_offset);
+		require_blob_in_volume(item.path, record.data_offset, record.stored_size, vol_start[v], vol_len[v]);
+		byte_reader data_reader(*vol_source[v]);
+		data_reader.seek(static_cast<std::size_t>(vol_base[v] + (record.data_offset - vol_start[v])));
 		const auto payload = data_reader.get_bytes(static_cast<std::size_t>(record.stored_size));
 
 		// Reverse the on-disk pipeline (decrypt, then decompress) and verify content_hash.
@@ -1022,6 +1249,7 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 		item.compress = (type != entry_type::audio);
 		item.stored_size = record.stored_size;
 		item.on_disk_flags = record.entry_flags;
+		item.raw_size = record.raw_size;
 
 		result.m_entries.push_back(std::move(item));
 	}
@@ -1062,43 +1290,16 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	};
 
 	// Header.
-	const std::vector<std::uint8_t> head = read_at(0, header_size);
-	byte_reader hr(head);
-	for (const std::uint8_t expected : magic)
-	{
-		if (hr.get_u8() != expected)
-		{
-			throw std::runtime_error("hba: bad magic (not an HBA1 archive)");
-		}
-	}
-	const std::uint16_t version = hr.get_u16();
-	if (version > format_version_minor)
-	{
-		throw std::runtime_error(
-			std::format("hba: archive minor version {} is newer than supported {}", version, format_version_minor));
-	}
-	hr.skip(2); // header_flags
+	const header_fields h = parse_header(read_at(0, header_size));
 
 	archive result;
-	for (std::size_t i = 0; i < result.m_uuid.size(); ++i)
-	{
-		result.m_uuid[i] = hr.get_u8();
-	}
-	result.m_encryption = static_cast<encryption_algo>(hr.get_u32());
-	hr.skip(4); // kdf
-	hr.skip(8); // data_offset
-	const std::uint64_t data_used = hr.get_u64();
-	const std::uint64_t dict_offset = hr.get_u64();
-	const std::uint64_t dict_size = hr.get_u64();
-	const std::uint64_t meta_abs = hr.get_u64();
-	hr.skip(8); // meta_size
-	const std::uint64_t path_abs = hr.get_u64();
-	hr.skip(8); // pathblob_size
-	const std::uint64_t index_abs = hr.get_u64();
-	hr.skip(8); // index_size
-	hr.skip(8); // hashtable_offset
-	const std::uint32_t entry_count = hr.get_u32();
-	hr.skip(4); // slots
+	result.m_uuid = h.uuid;
+	result.m_encryption = h.encryption;
+	const std::uint64_t dict_offset = h.dict_offset;
+	const std::uint64_t dict_size = h.dict_size;
+	const std::uint64_t meta_abs = h.meta_offset;
+	const std::uint64_t path_abs = h.pathblob_offset;
+	const std::uint32_t entry_count = h.entry_count;
 
 	const bool encrypted = (result.m_encryption != encryption_algo::none);
 	if (encrypted && key.size() != aead_key_size)
@@ -1106,32 +1307,18 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 		throw std::runtime_error("hba: this archive is encrypted; a 32-byte key is required to open it");
 	}
 
-	// Footer.
-	const std::vector<std::uint8_t> foot = read_at(file_size - footer_size, footer_size);
-	byte_reader fr(foot);
-	const std::uint64_t trailer_offset = fr.get_u64();
-	const auto stored_trailer_hash = fr.get_bytes(16);
-	const std::uint32_t parts_len = fr.get_u32();
-	for (const std::uint8_t expected : magic)
-	{
-		if (fr.get_u8() != expected)
-		{
-			throw std::runtime_error("hba: bad footer magic (truncated or corrupt)");
-		}
-	}
-	const std::uint64_t expected_trailer = (dict_offset != 0) ? dict_offset : meta_abs;
+	// Footer, then the header checked against it (spec sect. 10) before any trailer byte is read.
+	const footer_fields f = parse_footer(read_at(file_size - footer_size, footer_size));
+	validate_header(h, f, file_size);
+	const std::uint64_t trailer_offset = f.trailer_offset;
+	const std::uint32_t parts_len = f.parts_len;
 	const std::uint64_t trailer_end = file_size - footer_size;
-	if (trailer_offset != expected_trailer || trailer_offset > trailer_end)
-	{
-		throw std::runtime_error("hba: footer trailer offset is inconsistent");
-	}
 
 	// Trailer region (dict + meta + paths + index + hashtable + parts) - small; the bulk data
 	// before trailer_offset is never read at mount time.
 	const std::vector<std::uint8_t> trailer =
 		read_at(trailer_offset, static_cast<std::size_t>(trailer_end - trailer_offset));
-	const content_digest actual_trailer_hash = hash_content(trailer);
-	if (!std::equal(actual_trailer_hash.begin(), actual_trailer_hash.end(), stored_trailer_hash.begin()))
+	if (hash_content(trailer) != f.trailer_hash)
 	{
 		throw std::runtime_error("hba: trailer hash mismatch (corrupt archive)");
 	}
@@ -1165,30 +1352,11 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	}
 
 	// Index records.
-	std::vector<raw_record> records(entry_count);
-	byte_reader index_reader = trailer_reader_at(index_abs);
-	for (std::uint32_t i = 0; i < entry_count; ++i)
-	{
-		raw_record& record = records[i];
-		const auto digest_bytes = index_reader.get_bytes(16);
-		std::copy(digest_bytes.begin(), digest_bytes.end(), record.content_hash.begin());
-		index_reader.skip(8); // name_hash
-		record.data_offset = index_reader.get_u64();
-		record.stored_size = index_reader.get_u64();
-		record.raw_size = index_reader.get_u64();
-		record.path_offset = index_reader.get_u32();
-		record.path_length = index_reader.get_u16();
-		record.type = index_reader.get_u16();
-		record.entry_flags = index_reader.get_u16();
-		record.meta_offset = index_reader.get_u32();
-		record.meta_size = index_reader.get_u32();
-		const auto nonce_bytes = index_reader.get_bytes(aead_nonce_size);
-		std::copy(nonce_bytes.begin(), nonce_bytes.end(), record.nonce.begin());
-		index_reader.skip(2); // reserved
-	}
+	byte_reader index_reader = trailer_reader_at(h.index_offset);
+	const std::vector<raw_record> records = read_records(index_reader, entry_count);
 
-	// Volume map: volume 0 is the primary's data region [first_data_offset, trailer_offset).
-	result.m_volumes.push_back({path, first_data_offset, trailer_offset - first_data_offset, first_data_offset});
+	// Volume map: volume 0 is the primary's data region [data_offset, trailer_offset).
+	result.m_volumes.push_back({path, h.data_offset, trailer_offset - h.data_offset, h.data_offset});
 	if (parts_len != 0)
 	{
 		const std::uint64_t parts_abs = trailer_end - parts_len;
@@ -1201,10 +1369,17 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 		const std::uint16_t sidecar_count = parts_reader.get_u16();
 		result.m_spanned = true;
 		result.m_part_size_bytes = parts_reader.get_u32();
-		std::uint64_t logical = trailer_offset; // == first_data_offset + primary data length
+		std::vector<std::uint64_t> sidecar_lengths(sidecar_count);
 		for (std::uint16_t k = 0; k < sidecar_count; ++k)
 		{
-			const std::uint64_t sidecar_len = parts_reader.get_u64();
+			sidecar_lengths[k] = parts_reader.get_u64();
+		}
+		validate_spanned_length(h, trailer_offset - h.data_offset, sidecar_lengths);
+
+		std::uint64_t logical = trailer_offset; // == data_offset + primary data length
+		for (std::uint16_t k = 0; k < sidecar_count; ++k)
+		{
+			const std::uint64_t sidecar_len = sidecar_lengths[k];
 			const std::filesystem::path sidecar = sidecar_path(path, k + 1);
 			std::error_code ec;
 			if (!std::filesystem::exists(sidecar, ec))
@@ -1223,11 +1398,6 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 			result.m_volumes.push_back({sidecar, logical, sidecar_len, 0});
 			logical += sidecar_len;
 		}
-		if (logical != first_data_offset + data_used)
-		{
-			throw std::runtime_error(
-				"hba: spanned data length does not match the header (corrupt or incomplete archive)");
-		}
 	}
 
 	// Build lightweight entries (path + meta only) and stash the lazy records.
@@ -1236,9 +1406,7 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	for (const raw_record& record : records)
 	{
 		entry item;
-		item.path = std::string(
-			reinterpret_cast<const char*>(trailer.data() + (path_abs - trailer_offset) + record.path_offset),
-			record.path_length);
+		item.path = trailer_reader_at(path_abs + record.path_offset).get_text(record.path_length);
 		const auto type = static_cast<entry_type>(record.type);
 		if (record.meta_size > 0 && type != entry_type::data)
 		{
@@ -1260,6 +1428,7 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 		item.compress = (type != entry_type::audio);
 		item.stored_size = record.stored_size;
 		item.on_disk_flags = record.entry_flags;
+		item.raw_size = record.raw_size;
 		// item.raw stays empty - materialize() reads and decodes it on demand.
 
 		lazy_record lazy;
@@ -1299,6 +1468,7 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 			break;
 		}
 	}
+	require_blob_in_volume(path, record.data_offset, record.stored_size, volume->logical_start, volume->byte_len);
 	const std::uint64_t physical = volume->phys_base + (record.data_offset - volume->logical_start);
 
 	std::ifstream in(volume->file, std::ios::binary);

@@ -82,6 +82,9 @@ try
             return 0;
         }
 
+        // list, inspect and stats (and tree) read only the directory: RawSize, StoredSize and the
+        // flags come from the index records, so no payload is decoded and one corrupt entry cannot
+        // abort them. verify and extract are the commands that decode.
         case "list" when args.Length >= 2:
         {
             var arc = Archive.Open(args[1], key);
@@ -89,7 +92,7 @@ try
             {
                 var rows = arc.Entries().Select(e => new
                 {
-                    path = e.Path, type = TypeName(e.Type), raw = e.Raw.Length,
+                    path = e.Path, type = TypeName(e.Type), raw = (long)e.RawSize,
                     stored = e.StoredSize, flags = Format.FlagLetters(e.OnDiskFlags), content_hash = ToHex(e.ContentHash)
                 });
                 Console.WriteLine(JsonSerializer.Serialize(rows, jsonOpts));
@@ -98,7 +101,7 @@ try
             Console.WriteLine($"{arc.Count} entries");
             Console.WriteLine($"  {"type",-12} {"raw",10} {"stored",10} {"flags",6}  path");
             foreach (var e in arc.Entries())
-                Console.WriteLine($"  {TypeName(e.Type),-12} {e.Raw.Length,10} {e.StoredSize,10} {Format.FlagLetters(e.OnDiskFlags),6}  {e.Path}");
+                Console.WriteLine($"  {TypeName(e.Type),-12} {e.RawSize,10} {e.StoredSize,10} {Format.FlagLetters(e.OnDiskFlags),6}  {e.Path}");
             return 0;
         }
 
@@ -119,14 +122,14 @@ try
             {
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
-                    path = e.Path, type = TypeName(e.Type), raw = e.Raw.Length, stored = e.StoredSize,
+                    path = e.Path, type = TypeName(e.Type), raw = (long)e.RawSize, stored = e.StoredSize,
                     flags = Format.FlagLetters(e.OnDiskFlags), content_hash = ToHex(e.ContentHash), meta = MetaObject(e)
                 }, jsonOpts));
                 return 0;
             }
             Console.WriteLine($"path:         {e.Path}");
             Console.WriteLine($"type:         {TypeName(e.Type)}");
-            Console.WriteLine($"raw size:     {e.Raw.Length} bytes");
+            Console.WriteLine($"raw size:     {e.RawSize} bytes");
             Console.WriteLine($"stored size:  {e.StoredSize} bytes ({Format.FlagLetters(e.OnDiskFlags)})");
             Console.WriteLine($"content_hash: {ToHex(e.ContentHash)}");
             if (e.Type == EntryType.Spritesheet && e.Sheet != null)
@@ -180,7 +183,7 @@ try
             long raw = 0, stored = 0; int compressed = 0, encrypted = 0;
             foreach (var e in arc.Entries())
             {
-                raw += e.Raw.Length; stored += (long)e.StoredSize;
+                raw += (long)e.RawSize; stored += (long)e.StoredSize;
                 if ((e.OnDiskFlags & Format.EntryFlagZstd) != 0) compressed++;
                 if ((e.OnDiskFlags & Format.EntryFlagEncrypted) != 0) encrypted++;
             }

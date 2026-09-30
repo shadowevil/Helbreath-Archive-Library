@@ -5,8 +5,8 @@ deliverables below are implemented, cross-validated, and in production use.
 
 Resolved (was a scope guard during initial development): the game is now wired onto
 .hba - the client mounts .hba archives (including split/spanned sets) and the loose
-.pak/.epak pipeline has been retired. The libraries and tools shipped as their own
-solution (hba.slnx / hba_full.slnx); the game consumes the C++ library hb::hba as a
+.pak/.epak pipeline has been retired. The libraries and tools ship as their own
+solution (`hba_full.slnx`, C++ and C#); the game consumes the C++ library hb::hba as a
 prebuilt static library plus headers.
 
 
@@ -17,26 +17,25 @@ prebuilt static library plus headers.
 3. C# GUI tool (Hba.Workbench) - Avalonia, VSCode-style asset workbench.
 4. Headless CLI - author / inspect .hba with rich output; also the cross-test harness.
 
-The two libraries are independent implementations of spec.md, cross-validated on golden
-files: pack with C++, verify with C#, and vice versa.
+The two libraries are independent implementations of spec.md, cross-validated by
+`tools/xcheck/xcheck.py` (section 5): pack with C++, verify with C#, and vice versa, plus
+committed golden archives from each side.
 
 
-## 2. Proposed project layout (all new, isolated)
+## 2. Project layout (this repo)
 
     projects/hba/                 C++ static library (hb::hba)
       include/hba/*.h
       src/*.cpp
-    projects/hba/cli/             C++ headless CLI (links hb::hba)
-    projects/hbatool/             C# side (its own .sln, does not touch helbreath.slnx)
+    projects/hba/cli/             C++ headless CLI hbacli (links hb::hba)
+    projects/hbatool/             C# side
       Hba.Core/                   C# library
-      Hba.Cli/                    C# headless (cross-validation counterpart)
-      Hba.Workbench/              Avalonia GUI tool
-    docs/hba/                     this spec + design (done)
+      Hba.Cli/                    C# headless CLI hbacs (cross-validation counterpart)
+    docs/hba/                     this spec + design
+    tools/xcheck/                 cross-validation harness and golden archives
 
-Root stays clean; everything sits under projects/ and docs/. The C++ projects share
-projects/props/common.props by include only (read, not modified). Registering the new
-C++ projects for the standard MSBuild command is the one place we would edit an existing
-file (helbreath.slnx) - see open questions.
+The Avalonia GUI (Hba.Workbench) lives in its own repository (hba-workshop). The C++
+projects share projects/props/common.props, and `hba_full.slnx` builds C++ and C# together.
 
 
 ## 3. Dependencies
@@ -82,22 +81,36 @@ Control with a matrix RenderTransform for zoom/pan and hit-testing for rect sele
 
 ## 5. Headless CLI (my authoring + cross-test harness)
 
-Human and JSON output modes (--json) for scripting and for me to parse. Commands:
-- create <archive> [--encrypt aes-gcm|chacha20 --keyfile K]
-- add <archive> <path> <file> [--type auto|data|image|spritesheet|audio] [--no-zstd]
-- extract <archive> <path> <out>   / extract-all
+Two CLIs, one per implementation: `hbacli` (C++) and `hbacs` (C#). Human and JSON output
+modes (`--json` on list, inspect, stats, verify). An encrypted archive takes `--keyfile K` on
+every command. Commands as built (run either tool with no arguments for its usage):
+- create <archive> [--encrypt] [--keyfile K]         (AES-256-GCM)
+- genkey <keyfile>                                   (random 32-byte key)
+- add <archive> <path> <file> [--type data|image|spritesheet|audio]
+- extract <archive> <path> <out>
+- extract-all <archive> <outdir>                     (hbacli only)
 - remove <archive> <path>
-- move <archive> <old> <new>       (single entry or a folder prefix)
-- list / tree <archive>            (folder view)
-- inspect <archive> <path>         (entry record + meta, no pixel decode)
-- dump-meta <archive>              (all frame tables + hashes, no pixel decode)
-- verify <archive>                 (footer hash, per-entry content_hash, dedup check)
-- compact <archive>
-- train-dict <archive>             (build/refresh the shared zstd dictionary)
-- xcheck <archive>                 (cross-impl: read with the other library, diff)
+- move <archive> <old-prefix> <new-prefix>           (hbacli only)
+- list / tree <archive>                              (metadata only, no payload decode)
+- inspect <archive> <path>                           (entry record + meta)
+- stats <archive>
+- verify <archive>                                   (trailer hash, every entry's content hash;
+                                                      lists every failing entry)
+- compact <archive>                                  (hbacli only)
+- train-dict <archive> [--capacity <bytes>]          (build/refresh the shared zstd dictionary)
+- convert-client <client-root> <out-root> ...        (hbacs only; see conversion.md)
+
+There is no `xcheck` command in either CLI. Cross-validation is a separate script that drives
+both built CLIs: `python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba>]`.
+It writes with each CLI and reads with both (clear, trained dictionary, encrypted, both),
+runs an add/remove/move/compact sequence alternating the CLIs, checks that both reject the
+same damaged files (corrupt entries, damaged header fields, truncation), and reads the
+committed golden archives in `tools/xcheck/golden/` (written once by each CLI; regenerate
+only deliberately, with `--regen-golden`). It exits non-zero on any disagreement.
 
 zstd level: both writers default to **9** (`hb::hba::default_zstd_level`, `Format.ZstdLevel`).
-`hbacs` takes `--level N` on writing commands; `hbacli` always writes at the default. The level is
+`hbacs` takes `--level N` on `add` and `convert-client` only (the value is passed to zstd
+unchecked); `hbacli` always writes at the default. The level is
 not part of the format (spec.md sect. 3): any level reads back.
 
 "Extensive output" = per-entry sizes (raw / stored / ratio), dead-space accounting,
@@ -105,7 +118,10 @@ dictionary hit stats, and structured verify results, so I can drive the whole fo
 from the terminal and confirm both libraries agree.
 
 
-## 6. Phased build plan
+## 6. Phased build plan (historical)
+
+The plan the toolkit was built to. The golden files and xcheck it names were not committed
+at the time; the harness in section 5 (tools/xcheck, HBA-0004) now plays that role.
 
 Phase 1  C++ lib: header + index + path blob + hashtable + footer; add/remove/list;
          NO compression/encryption yet. Round-trip + golden files. + C++ CLI skeleton.
@@ -121,8 +137,8 @@ the goldens) before the next begins.
 
 ## 7. Open questions (all resolved)
 
-- Solution wiring: the C++ projects ship in their own solution (hba.slnx / hba_full.slnx);
+- Solution wiring: the C++ and C# projects ship in their own solution (`hba_full.slnx`);
   the game does NOT build them - it links the prebuilt hb::hba static library plus headers.
 - .NET target for the C# side: net8.0; Avalonia 11.2.x.
 - Audio codecs at launch: wav + ogg.
-- Golden .hba fixtures live with the cross-validation harness (hbacli/hbacs xcheck).
+- Golden .hba fixtures live with the cross-validation harness, in `tools/xcheck/golden/`.

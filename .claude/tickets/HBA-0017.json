@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0017",
+  "summary": "C++ archive save is not atomic: write_file truncates in place, a crash mid-save can destroy the archive",
+  "status": "open",
+  "severity": "high",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "bug",
+    "native"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:00:05Z",
+  "updated": "2026-09-30T19:00:05Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/src/archive.cpp"
+    ],
+    "tickets": [
+      "HBA-0011"
+    ]
+  },
+  "body": "The C++ save path is not atomic. `write_file` in projects/hba/src/archive.cpp (as of 2026-09-30) truncates the target in place, with no temp file, flush, swap or re-read proof, and `save_split` writes the primary before its sidecars. A crash or kill during `hbacli add`, `remove`, `move`, `compact` or `train-dict`, or during any `hb::hba` save, can leave a truncated or torn archive. This breaks the project rule \"Saves stay atomic ... Never weaken either\" (CLAUDE.md) and the native brief (\"temp file, flush, swap, re-read proof\"). Commit cf70750 made only the C# `SaveSplit` atomic: sibling `<name>.tmp`, `Flush(flushToDisk: true)`, `File.Replace`, and cleanup of orphaned temp files.\n\nFound by the native agent reading the code during HBA-0011, 2026-09-30. Not reproduced by a kill test yet (unverified).\n\n**Done when:** every hb::hba save (single and spanned) writes each volume to a sibling temp file, flushes it and replaces the final name, so each final path holds the complete old file or the complete new one; orphaned temps are cleaned; a kill-during-save test (Debug and Release) shows the old archive intact; the harness passes; and the guarantee's scope (process death vs power loss, per file for spanned sets) is stated in the code as C# does.\n\nSource: native agent report, 2026-09-30.\n"
+}

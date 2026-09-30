@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0024",
+  "summary": "Per-entry error wording differs between CLIs; hbacli extract wrong-key error omits the path; --level unchecked",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:15:37Z",
+  "updated": "2026-09-30T19:15:37Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0016"
+    ]
+  },
+  "body": "Inconsistent error wording between the CLIs (test agent, 2026-09-30): hbacli's zstd error says \"zstd decompress\" while hbacs says \"zstd decode failed for '<path>'\", and hbacli `extract` with a wrong key does not name the entry, although its `verify` does. hbacs `add` accepts `--level 0` and `--level 99` without error; the level goes to zstd unchecked. toolkit.md now says so.\n\n**Done when:** both CLIs name the entry in every per-entry error with matching wording, and `--level` is range-checked or documented as passed through.\n\nSource: test agent report, 2026-09-30.\n"
+}

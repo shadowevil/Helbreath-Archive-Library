@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0020",
+  "summary": "hbacli selftest writes scratch to the system temp folder",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "tooling"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:00:05Z",
+  "updated": "2026-09-30T19:00:05Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/cli/main.cpp"
+    ],
+    "tickets": []
+  },
+  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n"
+}

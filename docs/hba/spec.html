@@ -437,6 +437,29 @@ XXH3-128 and comparing to <code>trailer_hash</code>. A mismatch means truncation
 corruption. <code>parts_len</code> was a must-be-zero reserved field in the single-file era,
 so a single-file archive is byte-identical to a pre-spanning writer; a non-zero value marks a
 spanned set.</p>
+<p><b>Header validation</b> (must, at open, before any trailer section is read). The header is
+not covered by <code>trailer_hash</code>, so a reader checks it against the footer and rejects the
+archive as corrupt if any check fails. The trailer range is
+<code>[trailer_offset, EOF - 32 - parts_len)</code> in the file holding the header.</p>
+<ul>
+  <li>magic is <code>HBA1</code> and <code>data_offset &gt;= 128</code>;</li>
+  <li>single file: <code>data_offset + data_used = trailer_offset</code>; spanned: the spanned-volume
+    rules below;</li>
+  <li><code>index_size = entry_count &times; 80</code>; <code>hashtable_slots</code> is a power of two
+    greater than <code>entry_count</code>;</li>
+  <li><code>dict_size &gt; 0</code> exactly when <code>has_dictionary</code> is set, and
+    <code>dict_offset = 0</code> when <code>dict_size = 0</code>;</li>
+  <li>the dictionary (when present), meta, path blob, index and hash table
+    (<code>hashtable_slots &times; 4</code>) each lie wholly inside the trailer range, with
+    offset + size computed without overflow;</li>
+  <li>the sections tile the trailer range exactly: sorted by offset, the non-empty sections start
+    at <code>trailer_offset</code>, each starts where the previous ends, and the last ends at the
+    end of the range. An empty section's offset lies inside the range (inclusive of its end).</li>
+</ul>
+<p>So any single damaged offset or size field is rejected, even one that still points inside the
+trailer. A reader also never allocates from an unchecked size: it checks that an entry's blob lies
+inside its volume, and that a zstd frame's declared content size equals <code>raw_size</code>,
+before reading or decompressing.</p>
 
 <h2 id="spanned">Spanned volumes</h2>
 <p>To keep any single file under a size cap (e.g. 99 MB), an archive may be written as a

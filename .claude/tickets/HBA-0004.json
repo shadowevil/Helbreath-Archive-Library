@@ -1,7 +1,7 @@
 {
   "id": "HBA-0004",
   "summary": "No cross-validation harness: nothing checks that hbacli and hbacs agree on the bytes",
-  "status": "open",
+  "status": "in_progress",
   "severity": "medium",
   "owner_area": "project",
   "target_patch": "backlog",
@@ -13,15 +13,16 @@
   ],
   "author": "pm",
   "created": "2026-09-30T14:21:09Z",
-  "updated": "2026-09-30T14:21:09Z",
+  "updated": "2026-09-30T18:52:30Z",
   "links": {
     "commits": [],
     "files": [
-      "docs/hba/spec.md"
+      "docs/hba/spec.md",
+      "tools/xcheck/xcheck.py"
     ],
     "tickets": [
       "HBA-0003"
     ]
   },
-  "body": "The toolkit's core guarantee is that the C++ and C# implementations are independent and agree byte for byte on `docs/hba/spec.md` (README, toolkit.md). Nothing in the repo checks that today (2026-09-30): no `xcheck` command in either CLI, no `selftest`, and no golden archives. The `test` verifier has to hand-roll the cross-check (write with one CLI, read and extract with the other, compare sha256) on every run.\n\n**Ask:** a repeatable cross-validation harness. For example, a script under `tools/` (PM) that drives both built CLIs over a fixed matrix (compression levels, trained dictionary, encryption, add/remove/move/compact), plus a small set of committed golden archives. Whether any part belongs in the CLIs themselves (`xcheck`) is a design call for the user and PM.\n\n**Done when:** one command runs the matrix against Debug or Release output and exits non-zero on any disagreement; `test` uses it.\n"
+  "body": "The toolkit's core guarantee is that the C++ and C# implementations are independent and agree byte for byte on `docs/hba/spec.md` (README, toolkit.md). Nothing in the repo checks that today (2026-09-30): no `xcheck` command in either CLI, no `selftest`, and no golden archives. The `test` verifier has to hand-roll the cross-check (write with one CLI, read and extract with the other, compare sha256) on every run.\n\n**Ask:** a repeatable cross-validation harness. For example, a script under `tools/` (PM) that drives both built CLIs over a fixed matrix (compression levels, trained dictionary, encryption, add/remove/move/compact), plus a small set of committed golden archives. Whether any part belongs in the CLIs themselves (`xcheck`) is a design call for the user and PM.\n\n**Done when:** one command runs the matrix against Debug or Release output and exits non-zero on any disagreement; `test` uses it.\n\n**Built, 2026-09-30:** `tools/xcheck/xcheck.py` has 5 sections.\n- matrix: each CLI writes clear, dict, enc and enc+dict archives; both CLIs read each (verify, list, stats, inspect, extract by sha256).\n- mutate: add/remove with the other CLI, then move and compact with hbacli, re-read after each step.\n- damage: 2 corrupt entries, 6 header-damage cases, truncation.\n- golden: committed archives in `tools/xcheck/golden/`, written by each CLI.\n- real: `--real`, copies taken first.\n\nIt exits 1 on any disagreement. Scratch is removed at the end: a marked folder under working/.claude-working/. Each CLI it runs is capped at 8 GB through a Windows job object, because the damage cases can make an unfixed reader allocate without bound. Design call (PM): a script, not a CLI `xcheck` command, so the CLIs stay unchanged. Trial on the pre-fix build: matrix 928/928; mutate+damage 2066/2070, where the 4 failures are HBA-0012 (list on a corrupt archive). toolkit.md, README, team_workflow.md and the test brief now point at it.\n"
 }

@@ -1,11 +1,12 @@
-## Every read checks the entry's content hash, and verify reports every bad entry
+## Damaged headers are rejected, listing never decodes payloads, and a cross-check harness exists
 
 **Fixed**
-- The C++ library and `hbacli` now reject a corrupted entry in an unencrypted archive instead of returning wrong bytes; `extract` and `extract-all` fail and write nothing for it.
-- Editing commands no longer re-save a corrupted archive as if it were valid.
-- `verify` in both CLIs lists every bad entry instead of stopping at the first, and `hbacs verify --json` now prints valid JSON.
+- Both libraries now reject an archive whose header is damaged, instead of misreading it or, in one case, trying to allocate tens of gigabytes.
+- The C++ library refuses to save or modify an archive opened with `mount()`; before, doing so could write empty entries or serve one entry's bytes under another's name.
+- `list`, `tree`, `inspect` and `stats` in both CLIs work on an archive with a corrupt entry, and are much faster because they no longer decompress anything.
+- Decode errors in `hbacs` name the entry that failed.
 
-**Changed**
-- Loading an archive in a Release build costs no measurable extra time for the check; Debug builds load about a quarter slower.
+**Added**
+- The C++ `entry` gains a `raw_size` field; take the new headers and library together.
 
-Summary: Corrupted archive data is now always caught on read, in both libraries and both CLIs. (2026-09-30)
+Summary: Damaged archives are caught earlier and more safely, listing is fast, and both implementations are now checked against each other automatically. (2026-09-30)

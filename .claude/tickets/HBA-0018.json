@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0018",
+  "summary": "Spec silent on index records' path/meta slices staying inside their own sections",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:00:05Z",
+  "updated": "2026-09-30T19:00:05Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/spec.md"
+    ],
+    "tickets": [
+      "HBA-0015"
+    ]
+  },
+  "body": "The spec does not say whether an index record's path slice ([path_offset, +path_length) in the path blob) and meta slice ([meta_offset, +meta_size) in the meta region) must lie inside their own sections. Both readers bounds-check against the file, but a record can point outside its section and still land inside the trailer, reading bytes from a neighbouring section. The trailer hash covers the records, so this only matters for a buggy or hostile writer. Found by the native agent, 2026-09-30.\n\n**Done when:** the spec says whether readers must check each record's path and meta slices against their sections, and both implementations and the xcheck harness match it.\n\nSource: native agent report on HBA-0015, 2026-09-30.\n"
+}

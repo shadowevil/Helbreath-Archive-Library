@@ -16,7 +16,7 @@ together with `CLAUDE.md`. It is this repo's instance of `portable_workflow.md` 
 | Changelogs | `dev-changelog.md` (technical, by area), `user-changelog.md` (what a consumer would notice) |
 | Ticket store | `.claude/tickets/HBA-NNNN.json`, CLI `tools/tickets/tickets.py`, viewer `tools/tickets/serve.py` (port 18500) |
 | Runtime the PM owns | the ticket viewer |
-| Verify surface | the two CLIs, `hbacli` (C++) and `hbacs` (C#): write with one, read with the other, and compare. No automated harness yet (HBA-0004) |
+| Verify surface | the two CLIs, `hbacli` (C++) and `hbacs` (C#): write with one, read with the other, and compare. Automated by `python tools/xcheck/xcheck.py [--config Debug\|Release] [--real <a.hba>]` (HBA-0004), which exits non-zero on any disagreement |
 | Upstreams we own | none. hba-lib is itself the upstream for **Helbreath** (the game) and **hba-workshop** (the Workbench); see "Downstream" |
 
 ## The team

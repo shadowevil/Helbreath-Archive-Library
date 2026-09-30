@@ -13,7 +13,8 @@ the client asset conversion flow is `docs/hba/conversion.md`.
 
 ## What is here
 
-Two independent implementations of the same spec, cross-validated on golden files:
+Two independent implementations of the same spec, cross-validated by `tools/xcheck/xcheck.py`
+(both CLIs over a fixed matrix, plus golden archives from each side):
 
 - **C++ library `hb::hba`** (`projects/hba/`) - runtime-grade read / write / mount /
   compact, plus zstd and AEAD. This is what the game links.

@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0022",
+  "summary": "hbacs holds the whole data region in memory for list/stats, and verify peaks at ~2 GB on spanned minimaps",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    "dotnet",
+    "perf"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:15:37Z",
+  "updated": "2026-09-30T19:15:37Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0012"
+    ]
+  },
+  "body": "hbacs still reads the whole data region into memory for metadata commands, though it no longer decodes payloads (HBA-0012). Measured by the test agent, 2026-09-30, Release, peak working set:\n\n| archive | command | hbacs | hbacli |\n|---|---|---|---|\n| minimaps (spanned, 188 entries, 451 MB data) | list / stats | 460 MB | 2 MB |\n| minimaps | verify | 2082 MB | 33 MB |\n| general.hba (36 MB) | list / stats | 64 MB | 2 MB |\n\nMedian time on minimaps: hbacs list 295 ms and stats 316 ms, against 13 ms for hbacli; verify 2353 ms against 2163 ms. The Workbench builds on Hba.Core, so its open path likely pays the same memory cost (not measured).\n\n**Done when:** hbacs list, stats and inspect read only the directory, and verify streams entries one at a time; peaks stay well below the archive size, measured in Debug and Release.\n\nSource: test agent report, 2026-09-30.\n"
+}

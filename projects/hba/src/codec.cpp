@@ -1,5 +1,8 @@
 #include "hba/codec.h"
 
+// ZSTD_findDecompressedSize / ZSTD_decompressBound (static-linking-only API) size a blob's output
+// before we allocate it. zstd is vendored and linked statically, so that API is available here.
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zdict.h>
 #include <zstd.h>
 
@@ -125,6 +128,32 @@ std::vector<std::uint8_t> zstd_decompress(std::span<const std::uint8_t> compress
                                           std::size_t raw_size,
                                           std::span<const std::uint8_t> dictionary)
 {
+	// raw_size comes from the index record, so it is checked before it sizes a buffer (spec sect.
+	// 10): the declared content size, when the frames carry one, must equal it; when they do not,
+	// it must not exceed what the frames can produce. The declared size is summed over every
+	// frame in the blob (one frame, for both toolkit writers).
+	const unsigned long long declared = ZSTD_findDecompressedSize(compressed.data(), compressed.size());
+	if (declared == ZSTD_CONTENTSIZE_ERROR)
+	{
+		throw std::runtime_error("hba: zstd decompress: not a valid zstd frame (corrupt entry)");
+	}
+	if (declared != ZSTD_CONTENTSIZE_UNKNOWN)
+	{
+		if (declared != raw_size)
+		{
+			throw std::runtime_error(std::format(
+				"hba: zstd decompress: declared content size {} != raw_size {} (corrupt entry)", declared, raw_size));
+		}
+	}
+	else
+	{
+		const unsigned long long bound = ZSTD_decompressBound(compressed.data(), compressed.size());
+		if (bound == ZSTD_CONTENTSIZE_ERROR || raw_size > bound)
+		{
+			throw std::runtime_error(std::format(
+				"hba: zstd decompress: raw_size {} exceeds what the frame can produce (corrupt entry)", raw_size));
+		}
+	}
 	std::vector<std::uint8_t> out(raw_size);
 	std::size_t written = 0;
 	if (dictionary.empty())

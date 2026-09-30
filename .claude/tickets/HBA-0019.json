@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0019",
+  "summary": "Metadata commands accept a wrong key on encrypted archives (no dictionary): decide and align both CLIs",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "crypto",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:00:05Z",
+  "updated": "2026-09-30T19:00:05Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0012"
+    ]
+  },
+  "body": "After HBA-0012, `hbacli list`, `tree`, `inspect` and `stats` on an encrypted archive with no dictionary succeed with a WRONG key: they no longer decode payloads, and paths and sizes are plaintext per the spec, so nothing leaks. A missing key is still refused. It is not known whether hbacs behaves the same, or whether a wrong key should be detected at open (for example with a key-check value, which would be a format change). Found by the native agent, 2026-09-30.\n\n**Done when:** the intended behaviour for metadata commands with a wrong key is decided and written down (spec or toolkit.md), both CLIs behave the same, and the harness checks it.\n\nSource: native agent report on HBA-0012, 2026-09-30.\n"
+}

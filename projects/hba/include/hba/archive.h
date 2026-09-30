@@ -13,11 +13,16 @@
 #include <variant>
 #include <vector>
 
-// In-memory model of a .hba archive plus load/save/mutation. Phase 1 scope: the full
-// format on disk (header, data region, meta region, path blob, index, hash table, footer)
-// but WITHOUT the compression or encryption transforms - every payload is stored raw.
-// save() always writes a clean file with no dead space (it is effectively a compact);
-// in-place append + dead-space reclamation arrive with the mutation work in a later phase.
+// In-memory model of a .hba archive (docs/hba/spec.md) plus load/save/mutation. The whole
+// format is implemented: header, data region, meta region, path blob, index, hash table and
+// footer; per-entry zstd compression (optionally against a shared, trained dictionary);
+// per-entry AES-256-GCM authenticated encryption; and spanned sets (a primary .hba plus
+// .hbapN data sidecars). Two ways in: open() decodes and verifies every payload into memory
+// and is the one to modify and save; mount() reads only the directory and decodes single
+// entries on demand (materialize), and is read-only. Every read checks the header against
+// the footer (spec sect. 10) and each entry's content_hash (spec sect. 4). save() always
+// writes a clean file with no dead space (it is effectively a compact); there is no in-place
+// append.
 
 namespace hb::hba
 {
@@ -39,6 +44,10 @@ struct entry
 	std::uint64_t stored_size = 0;
 	std::uint16_t on_disk_flags = 0;
 
+	// Decoded (pre-transform) payload length in bytes. Set on add/put and on load, so it is
+	// valid on a mount()ed archive too, where .raw stays empty until materialize().
+	std::uint64_t raw_size = 0;
+
 	[[nodiscard]] entry_type type() const
 	{
 		return static_cast<entry_type>(meta.index());
@@ -51,15 +60,17 @@ public:
 	// A fresh, empty archive with a newly generated random uuid.
 	archive();
 
-	// Loads an existing .hba file. Throws std::runtime_error on a bad magic, a failed
-	// footer/trailer hash, any truncation, or any entry whose decoded bytes do not match its
-	// content_hash (spec sect. 4 read-side check; one bad entry fails the whole open). key
-	// (32 bytes) is required to open an encrypted archive and ignored otherwise.
+	// Loads an existing .hba file. Throws std::runtime_error on a bad magic, a header that is
+	// inconsistent with the footer (spec sect. 10), a failed trailer hash, any truncation, or
+	// any entry whose decoded bytes do not match its content_hash (spec sect. 4 read-side check;
+	// one bad entry fails the whole open). key (32 bytes) is required to open an encrypted
+	// archive and ignored otherwise.
 	[[nodiscard]] static archive open(const std::filesystem::path& path,
 	                                  std::span<const std::uint8_t> key = {});
 
 	// Writes a clean .hba file (no dead space). key (32 bytes) is required when encryption
-	// is set (see set_encryption) and ignored otherwise. Throws on IO failure.
+	// is set (see set_encryption) and ignored otherwise. Throws on IO failure, and on a
+	// mounted() archive (read-only: its payloads are not in memory).
 	void save(const std::filesystem::path& path, std::span<const std::uint8_t> key = {}) const;
 
 	// Writes the archive across as many files as needed so no single file exceeds
@@ -68,7 +79,7 @@ public:
 	// data volume; overflow data spills into sidecar files <path> + "p1", "p2", ... All parts
 	// are required to reopen the archive. When the whole archive fits, this writes a single
 	// ordinary .hba (byte-identical to save) and deletes any stale sidecars. Returns the files
-	// written (primary first). See spec section 11.
+	// written (primary first). Throws on a mounted() archive. See spec section 11.
 	std::vector<std::filesystem::path> save_split(const std::filesystem::path& path,
 	                                              std::uint64_t part_max_bytes,
 	                                              std::span<const std::uint8_t> key = {}) const;
@@ -84,7 +95,11 @@ public:
 	// Entry payloads are read + decoded from disk on demand via materialize(); each entry's
 	// path and meta are populated but its .raw stays empty. Spanned sets are handled (the
 	// sidecar files are located and size-checked, but their bytes are read only on materialize).
-	// Throws on a bad magic / failed trailer hash / a missing or wrong-size sidecar.
+	// Entry metadata (path, meta, content_hash, raw_size, stored_size, on_disk_flags) is
+	// available without decoding any payload. Throws on a bad magic / a header inconsistent
+	// with the footer (spec sect. 10) / failed trailer hash / a missing or wrong-size sidecar.
+	// A mounted archive is read-only: save, save_split, train_dictionary, set_dictionary,
+	// set_encryption, add, put, remove and move throw std::runtime_error.
 	[[nodiscard]] static archive mount(const std::filesystem::path& path,
 	                                   std::span<const std::uint8_t> key = {});
 
@@ -100,10 +115,10 @@ public:
 
 	// Turns on per-entry authenticated encryption for subsequent saves. The key is never
 	// stored in the archive; it is supplied to save()/open().
-	void set_encryption(encryption_algo algo) { m_encryption = algo; }
+	void set_encryption(encryption_algo algo);
 
 	// Replaces the shared zstd dictionary (empty clears it).
-	void set_dictionary(std::vector<std::uint8_t> dictionary) { m_dictionary = std::move(dictionary); }
+	void set_dictionary(std::vector<std::uint8_t> dictionary);
 
 	// Trains a shared zstd dictionary from the current compressible payloads and adopts it.
 	// Returns the resulting dictionary size in bytes (0 if the corpus was too small to train).

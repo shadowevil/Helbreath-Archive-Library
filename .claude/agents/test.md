@@ -24,9 +24,13 @@ agents, and never edit code, even when the fix is obvious: write it up as a find
 
 # How to verify
 
-1. **Cross-check** every format-touching change both ways: write with `hbacli`, then `list --json`,
-   `verify` and `extract` with `hbacs`; then the reverse. Compare extracted bytes by sha256, not by eye.
-   Cover the paths the change touches: compression levels, a trained dictionary, `--encrypt`.
+1. **Cross-check** every format-touching change both ways. Start with the harness, in Debug and Release:
+   `python tools/xcheck/xcheck.py --config <Debug|Release> --scratch working/.claude-working/test/xcheck`
+   (add `--real <copy of a shipping .hba>` for real data). It writes with each CLI and reads with both,
+   runs the mutation sequence, the damaged-file checks and the golden archives, and exits non-zero on
+   any disagreement. Report its summary line. Then hand-check whatever the change touches that the
+   harness does not cover (compression levels, new commands, new failure modes). Compare extracted bytes
+   by sha256, not by eye.
 2. **Round-trip** the operations named in the brief (add, remove, move, compact) and `verify` after each.
 3. **Bad input**: a truncated or corrupted copy must fail with an error, never crash or return wrong data.
 4. **Measure** when the brief asks: Debug and Release, real asset data, median of at least 5 runs, cold

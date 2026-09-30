@@ -1,7 +1,7 @@
 {
   "id": "HBA-0013",
   "summary": "archive.h header comment still says Phase 1 without compression or encryption",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T18:07:47Z",
-  "updated": "2026-09-30T18:07:47Z",
+  "updated": "2026-09-30T18:27:09Z",
   "links": {
     "commits": [],
     "files": [
