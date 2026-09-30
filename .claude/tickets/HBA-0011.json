@@ -1,7 +1,7 @@
 {
   "id": "HBA-0011",
   "summary": "Saving a mounted hb::hba archive may write empty payloads (save/save_split/train_dictionary use unloaded raw)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,9 +11,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T18:07:47Z",
-  "updated": "2026-09-30T18:27:09Z",
+  "updated": "2026-09-30T19:16:24Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "0d4549e"
+    ],
     "files": [
       "projects/hba/src/archive.cpp"
     ],
@@ -21,5 +23,5 @@
       "HBA-0009"
     ]
   },
-  "body": "Saving a mounted archive may silently empty it. `archive::save()`, `save_split()` and `train_dictionary()` build from `m_entries[i].raw`, which is always empty on an archive opened with `mount()`. The result would be an archive of empty payloads with valid-looking hashes, and `train_dictionary` would also clear the dictionary (projects/hba/src/archive.cpp, as of 2026-09-30).\n\nFound by the native agent reading the code during HBA-0009. **Not reproduced (unverified).** Not known whether any caller (hbacli, the game) ever saves a mounted archive.\n\n**Done when:** a save, save_split or train_dictionary on a mounted archive is either refused with an error or works correctly; a reproduction confirms the before and after behaviour; and the build is clean.\n\nSource: native agent report on HBA-0009, 2026-09-30.\n"
+  "body": "Saving a mounted archive may silently empty it. `archive::save()`, `save_split()` and `train_dictionary()` build from `m_entries[i].raw`, which is always empty on an archive opened with `mount()`. The result would be an archive of empty payloads with valid-looking hashes, and `train_dictionary` would also clear the dictionary (projects/hba/src/archive.cpp, as of 2026-09-30).\n\nFound by the native agent reading the code during HBA-0009. **Not reproduced (unverified).** Not known whether any caller (hbacli, the game) ever saves a mounted archive.\n\n**Done when:** a save, save_split or train_dictionary on a mounted archive is either refused with an error or works correctly; a reproduction confirms the before and after behaviour; and the build is clean.\n\nSource: native agent report on HBA-0009, 2026-09-30.\n\n**Closed, 2026-09-30:** committed in 0d4549e. C++ refuses every save and mutation on a mounted archive. The reproduction (empty payloads, a cleared dictionary, and a neighbouring entry's bytes served under a passing hash check) was fixed and confirmed by hbacli selftest PASS in Debug. C# was checked and needed no change.\n"
 }

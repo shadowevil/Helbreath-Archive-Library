@@ -1,7 +1,7 @@
 {
   "id": "HBA-0003",
   "summary": "toolkit.md cites hba.slnx, an xcheck command and golden fixtures that do not exist",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "backlog",
@@ -11,14 +11,16 @@
   ],
   "author": "pm",
   "created": "2026-09-30T14:21:09Z",
-  "updated": "2026-09-30T18:27:09Z",
+  "updated": "2026-09-30T19:16:24Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "0d4549e"
+    ],
     "files": [
       "docs/hba/toolkit.md",
       "README.md"
     ],
     "tickets": []
   },
-  "body": "`docs/hba/toolkit.md` describes tooling that does not exist in the repo (checked 2026-09-30 against `hbacli` / `hbacs` usage output and `git ls-files`):\n\n- `hba.slnx` (a C++-only CI solution) is cited at lines 9 and 120. Only `hba_full.slnx` exists, and it is not in git history either.\n- An `xcheck <archive>` command (line 97) and \"xcheck passes against C++ goldens\" (lines 109, 114, 124). Neither CLI has `xcheck`, and there are no golden `.hba` fixtures in the repo.\n\nThe README had the same stale `hba.slnx` and `hbacli selftest` references; those were fixed on `hba-02-workflow`.\n\n**Done when:** toolkit.md describes the solution and the verification that actually exist, or points at HBA-0004 for the harness that is planned.\n"
+  "body": "`docs/hba/toolkit.md` describes tooling that does not exist in the repo (checked 2026-09-30 against `hbacli` / `hbacs` usage output and `git ls-files`):\n\n- `hba.slnx` (a C++-only CI solution) is cited at lines 9 and 120. Only `hba_full.slnx` exists, and it is not in git history either.\n- An `xcheck <archive>` command (line 97) and \"xcheck passes against C++ goldens\" (lines 109, 114, 124). Neither CLI has `xcheck`, and there are no golden `.hba` fixtures in the repo.\n\nThe README had the same stale `hba.slnx` and `hbacli selftest` references; those were fixed on `hba-02-workflow`.\n\n**Done when:** toolkit.md describes the solution and the verification that actually exist, or points at HBA-0004 for the harness that is planned.\n\n**Closed, 2026-09-30:** committed in 0d4549e. toolkit.md lists the commands both CLIs actually have, the layout and solution references are corrected, and it points at the harness. test verified the command list against both usage outputs.\n"
 }

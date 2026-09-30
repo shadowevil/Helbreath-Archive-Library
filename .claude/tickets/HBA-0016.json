@@ -1,7 +1,7 @@
 {
   "id": "HBA-0016",
   "summary": "hbacs zstd decode errors show the raw ZstdSharp message without the entry path",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "next",
@@ -11,13 +11,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T18:21:01Z",
-  "updated": "2026-09-30T18:27:09Z",
+  "updated": "2026-09-30T19:16:23Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "0d4549e"
+    ],
     "files": [],
     "tickets": [
       "HBA-0014"
     ]
   },
-  "body": "When a zstd frame is corrupt, `hbacs` reports ZstdSharp's own message, `Decompressed content size cannot be determined ...`, with no entry path and no \"zstd decode failed\". Seen in `hbacs verify` output by the dotnet agent, 2026-09-30, after HBA-0014. `Codec.ZstdDecompress` could wrap the error with the entry path.\n\n**Done when:** a zstd decode failure in hbacs names the entry and says it is a zstd decode failure.\n\nSource: dotnet agent report on HBA-0014, 2026-09-30.\n"
+  "body": "When a zstd frame is corrupt, `hbacs` reports ZstdSharp's own message, `Decompressed content size cannot be determined ...`, with no entry path and no \"zstd decode failed\". Seen in `hbacs verify` output by the dotnet agent, 2026-09-30, after HBA-0014. `Codec.ZstdDecompress` could wrap the error with the entry path.\n\n**Done when:** a zstd decode failure in hbacs names the entry and says it is a zstd decode failure.\n\nSource: dotnet agent report on HBA-0014, 2026-09-30.\n\n**Closed, 2026-09-30:** committed in 0d4549e. hbacs zstd and AEAD errors name the entry in verify and extract; test verified. Wording parity with hbacli is HBA-0024.\n"
 }

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0015",
   "summary": "Spec silent on header offsets vs footer: hbacli rejects a flipped index_offset, hbacs reads through",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,9 +12,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T18:19:26Z",
-  "updated": "2026-09-30T18:52:30Z",
+  "updated": "2026-09-30T19:16:23Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "0d4549e"
+    ],
     "files": [
       "docs/hba/spec.md"
     ],
@@ -22,5 +24,5 @@
       "HBA-0009"
     ]
   },
-  "body": "The two readers disagree on a corrupted header offset. With byte 100 of a general.hba copy flipped (inside `index_offset`), hbacli fails with `byte_reader::seek past end of buffer` (exit 1). hbacs opens it, verifies all 43 content hashes and extracts correct bytes, apparently because it locates sections through the footer. The header is not covered by any hash, and the spec does not say whether a reader must check the header's section offsets against the footer. No wrong data is returned by either tool.\n\n**Done when:** the spec states whether header offsets must agree with the footer (and what a reader does if they differ), and both implementations match that text.\n\nSource: test agent report on HBA-0009, 2026-09-30 (Debug and Release, measured).\n\n**Decision, 2026-09-30 (PM, user: \"Go ahead and fix the issues\"):** spec.md sect. 10 now has a \"Header validation\" MUST: the header is checked against the footer before any trailer section is read (data_offset, data_used, index_size, hashtable_slots, the dictionary flag and size, each section's range). After native and dotnet reported that an offset moved but still inside the trailer passes those checks, the spec also requires the non-empty sections to tile the trailer range exactly, in any order. A reader never allocates from an unchecked size: the blob must lie inside its volume, and a zstd frame's declared size must equal raw_size. The xcheck trial found why this matters: `index_offset += 16` made the pre-fix hbacli allocate about 52 GB (the process was stopped). native and dotnet are implementing it; the harness checks 6 header-damage cases.\n"
+  "body": "The two readers disagree on a corrupted header offset. With byte 100 of a general.hba copy flipped (inside `index_offset`), hbacli fails with `byte_reader::seek past end of buffer` (exit 1). hbacs opens it, verifies all 43 content hashes and extracts correct bytes, apparently because it locates sections through the footer. The header is not covered by any hash, and the spec does not say whether a reader must check the header's section offsets against the footer. No wrong data is returned by either tool.\n\n**Done when:** the spec states whether header offsets must agree with the footer (and what a reader does if they differ), and both implementations match that text.\n\nSource: test agent report on HBA-0009, 2026-09-30 (Debug and Release, measured).\n\n**Decision, 2026-09-30 (PM, user: \"Go ahead and fix the issues\"):** spec.md sect. 10 now has a \"Header validation\" MUST: the header is checked against the footer before any trailer section is read (data_offset, data_used, index_size, hashtable_slots, the dictionary flag and size, each section's range). After native and dotnet reported that an offset moved but still inside the trailer passes those checks, the spec also requires the non-empty sections to tile the trailer range exactly, in any order. A reader never allocates from an unchecked size: the blob must lie inside its volume, and a zstd frame's declared size must equal raw_size. The xcheck trial found why this matters: `index_offset += 16` made the pre-fix hbacli allocate about 52 GB (the process was stopped). native and dotnet are implementing it; the harness checks 6 header-damage cases.\n\n**Closed, 2026-09-30:** committed in 0d4549e. Spec sect. 10 header validation, with tiling and allocation guards, is implemented in both readers. It rejects 26 header cases x 4 variants and 16 truncation/footer cases at 2-30 MB peak in both CLIs, and the harness has 6 header cases. The hbacs zstd declared-size guard is unverified (the forged frames were rejected, but it could not be told which check fired). Follow-ups: HBA-0018, HBA-0021.\n"
 }
