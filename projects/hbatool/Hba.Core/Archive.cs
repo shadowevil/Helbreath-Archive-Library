@@ -1,5 +1,5 @@
-using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Hba.Core;
 
@@ -17,11 +17,11 @@ public sealed class Entry
     public ulong StoredSize;
     public ushort OnDiskFlags;
 
-    // Lazy payload: an archive opened from disk attaches a decoder here instead of eagerly
-    // decompressing every entry (which blew a 400MB archive up to 2GB in RAM). The decoded
-    // bytes are materialized on first Raw access and can be dropped again with Unload().
+    // Lazy payload: an entry opened from disk keeps only where its blob lives (_blob); the payload
+    // is read from the file, decoded and hash-checked on first Raw access, and can be dropped again
+    // with Unload(). Nothing of the data region is held in memory until then.
     private byte[]? _raw;
-    private Func<byte[]>? _loader;
+    private Blob? _blob;
     private ulong _rawSize;
 
     public byte[] Raw
@@ -29,17 +29,23 @@ public sealed class Entry
         get
         {
             if (_raw != null) return _raw;
-            if (_loader != null)
+            var blob = _blob;
+            if (blob == null) return Array.Empty<byte>();
+            try
             {
-                _raw = _loader();
-                return _raw;
+                _raw = Payload.Decode(blob, Path, null).Array!;
             }
-            return Array.Empty<byte>();
+            catch (ObjectDisposedException) when (_blob is { } rebound && !ReferenceEquals(rebound, blob))
+            {
+                // A save rebound this entry to its new file and closed the old one mid-read.
+                _raw = Payload.Decode(rebound, Path, null).Array!;
+            }
+            return _raw;
         }
         set
         {
             _raw = value;
-            _loader = null;
+            _blob = null;
             _rawSize = (ulong)value.Length;
         }
     }
@@ -51,26 +57,38 @@ public sealed class Entry
     // True once the payload is decoded and resident in memory.
     public bool IsMaterialized => _raw != null;
 
-    // Attaches a deferred decoder; the payload stays on disk until first accessed.
-    internal void SetLazy(Func<byte[]> loader, ulong rawSize)
+    // The on-disk blob this entry reads from; null for an entry added or edited in memory.
+    internal Blob? Blob => _blob;
+
+    // Attaches the on-disk blob; the payload stays on disk until first accessed.
+    internal void SetBlob(Blob blob, ulong rawSize)
     {
-        _loader = loader;
+        _blob = blob;
         _rawSize = rawSize;
         _raw = null;
     }
 
+    // Points the entry at the same content in a newly saved file. A resident payload is kept: it
+    // holds the same, already verified bytes.
+    internal void Rebind(Blob blob) => _blob = blob;
+
     // Frees the decoded bytes when they can be reloaded on demand (a lazy, unedited entry).
-    // A materialized-only entry (freshly added / edited, no loader) is left untouched.
+    // A materialized-only entry (freshly added / edited, not on disk) is left untouched.
     public void Unload()
     {
-        if (_loader != null) _raw = null;
+        if (_blob != null) _raw = null;
     }
 }
 
 // In-memory model of a .hba archive plus load/save/mutation - the C# peer of hb::hba::archive,
 // implementing the same on-disk spec (docs/hba/spec.md). save() writes a clean, dead-space-free
 // file; the transform pipeline is raw -> zstd (optional shared dictionary) -> optional AES-GCM.
-public sealed class Archive
+//
+// Open reads only the header, footer and trailer (dictionary, meta, paths, index); payloads stay in
+// the file(s) and are read per entry on demand. An opened archive therefore holds a handle to each of
+// its files until Dispose (or finalization): the handles share read, write and delete, so they block
+// neither other readers nor a replacing save of the same files.
+public sealed class Archive : IDisposable
 {
     private const uint EmptySlot = 0xFFFFFFFFu;
     private static readonly byte[] DictAad = Encoding.ASCII.GetBytes("hba:dictionary:v1");
@@ -81,6 +99,7 @@ public sealed class Archive
     private byte[] _uuid;
     private bool _spanned;
     private long _partSizeBytes;
+    private VolumeSet? _source; // the files lazy entries read from; null for an archive never opened or saved
 
     public EncryptionAlgo Encryption { get; set; } = EncryptionAlgo.None;
     public IReadOnlyList<byte> Uuid => _uuid;
@@ -207,15 +226,6 @@ public sealed class Archive
         return (uint)slots;
     }
 
-    private static byte[] BuildEntryAad(string path, byte[] contentHash)
-    {
-        var pathBytes = Encoding.UTF8.GetBytes(path);
-        var aad = new byte[pathBytes.Length + contentHash.Length];
-        Buffer.BlockCopy(pathBytes, 0, aad, 0, pathBytes.Length);
-        Buffer.BlockCopy(contentHash, 0, aad, pathBytes.Length, contentHash.Length);
-        return aad;
-    }
-
     private static void SerializeMeta(ByteWriter w, Entry e)
     {
         switch (e.Type)
@@ -292,14 +302,16 @@ public sealed class Archive
         for (int i = 0; i < count; i++)
         {
             var e = _entries[i];
-            rawSizes[i] = (ulong)e.Raw.Length;
-            hashes[i] = Hashing.HashContent(e.Raw);
-            byte[] stage = e.Raw;
-            if (e.Compress && e.Raw.Length > 0)
+            bool wasResident = e.IsMaterialized;
+            byte[] raw = e.Raw;
+            rawSizes[i] = (ulong)raw.Length;
+            hashes[i] = Hashing.HashContent(raw);
+            byte[] stage = raw;
+            if (e.Compress && raw.Length > 0)
             {
                 byte[]? dict = _dictionary.Length > 0 ? _dictionary : null;
-                byte[] compressed = Codec.ZstdCompress(e.Raw, compressionLevel, dict);
-                if (compressed.Length < e.Raw.Length)
+                byte[] compressed = Codec.ZstdCompress(raw, compressionLevel, dict);
+                if (compressed.Length < raw.Length)
                 {
                     stage = compressed;
                     flags[i] |= Format.EntryFlagZstd;
@@ -310,11 +322,12 @@ public sealed class Archive
             if (encrypting)
             {
                 nonce = Codec.RandomBytes(Format.AeadNonceSize);
-                stage = Codec.AeadEncrypt(keyArr!, nonce, stage, BuildEntryAad(e.Path, hashes[i]));
+                stage = Codec.AeadEncrypt(keyArr!, nonce, stage, Payload.BuildEntryAad(e.Path, hashes[i]));
                 flags[i] |= Format.EntryFlagEncrypted;
             }
             nonces[i] = nonce;
             blobs[i] = stage;
+            if (!wasResident) e.Unload(); // read for this save only: leave residency as it was
             progress?.Report((i + 1) / (double)count); // compression is the bulk of save time
         }
         return (blobs, flags, nonces, rawSizes, hashes);
@@ -542,8 +555,8 @@ public sealed class Archive
         //   swap itself across a hard power cut.
         // - It is PER FILE. A spanned archive commits its volumes one rename at a time, so a kill
         //   mid-sequence can leave a mixed set. That is detected, not silently served: every volume
-        //   is written with a fresh index, and the per-entry content hash is verified on decode in
-        //   Open's lazy loader, so a stale part fails loudly. A mixed set whose part lengths differ
+        //   is written with a fresh index, and the per-entry content hash is verified on every
+        //   payload read, so a stale part fails loudly. A mixed set whose part lengths differ
         //   is rejected outright at open time by the parts-table length check.
         //
         // Failure handling follows the same line. Before the first swap nothing final has changed,
@@ -577,9 +590,20 @@ public sealed class Archive
                 sidecarStart = ends[v];
             }
 
+            // Every payload was read by Transform above, so the files this archive was opened from
+            // may be the ones replaced here. Its own handles share delete, which the replacing rename
+            // needs; only on a file system without that rename (DurableFile.Swap's MoveFileEx
+            // fallback) do they block it, and then they are let go and the swap tried once more.
             foreach (var (final, tmp) in swaps)
             {
-                DurableFile.Swap(tmp, final);
+                try
+                {
+                    DurableFile.Swap(tmp, final);
+                }
+                catch (IOException) when (_source != null && _source.Release())
+                {
+                    DurableFile.Swap(tmp, final);
+                }
                 swapped++;
             }
         }
@@ -602,6 +626,47 @@ public sealed class Archive
                 $"({ex.Message}). The remaining new volumes were kept: rename each .tmp over its final name to complete the new set. " +
                 $"Still waiting: {string.Join("; ", waiting)}",
                 ex);
+        }
+
+        // The new files hold every entry now, so the entries that read from disk are pointed at their
+        // blobs there and the old files are let go (before the sweep below, which may delete some).
+        if (_source != null)
+        {
+            var paths = written.ToArray();
+            var fileLengths = new long[volumeCount];
+            var starts = new long[volumeCount];
+            var bases = new long[volumeCount];
+            var lens = new long[volumeCount];
+            fileLengths[0] = (long)footerAbs + Format.FooterSize;
+            starts[0] = bases[0] = (long)Format.FirstDataOffset;
+            lens[0] = (long)c0;
+            for (int v = 1; v < volumeCount; v++)
+            {
+                starts[v] = (long)ends[v - 1];
+                lens[v] = fileLengths[v] = (long)(ends[v] - ends[v - 1]);
+            }
+            var handles = new SafeFileHandle?[volumeCount];
+            for (int v = 0; v < volumeCount; v++)
+            {
+                try { handles[v] = VolumeSet.OpenRead(paths[v]); } catch (IOException) { /* opened on first read instead */ }
+            }
+            var saved = new VolumeSet(paths, fileLengths, starts, bases, lens, handles);
+            for (int i = 0; i < count; i++)
+            {
+                var e = _entries[i];
+                if (e.Blob == null) continue;
+                e.Rebind(new Blob
+                {
+                    Volumes = saved, Offset = dataOffsets[i], Stored = (ulong)blobs[i].Length, Raw = rawSizes[i],
+                    Flags = flags[i], Nonce = nonces[i], Hash = hashes[i], StoredPath = e.Path,
+                    Dictionary = (flags[i] & Format.EntryFlagDict) != 0 ? _dictionary : null,
+                    Key = encrypting ? keyArr : null, Spanned = sidecarCount > 0,
+                });
+                e.StoredSize = (ulong)blobs[i].Length;
+                e.OnDiskFlags = flags[i];
+            }
+            _source.Dispose();
+            _source = saved;
         }
 
         // Sweep away any sidecars left by a previous, larger split of this archive, plus any ".tmp"
@@ -643,15 +708,39 @@ public sealed class Archive
         }
     }
 
+    // Opens an archive by reading only its header, footer and trailer (dictionary, meta, path blob,
+    // index, parts table); no payload is read here. Each entry reads, decodes and hash-checks its
+    // own blob on first Raw access (or through Verify), from handles to the archive's files that
+    // the returned archive holds until Dispose.
     public static Archive Open(string path, ReadOnlySpan<byte> key = default)
     {
-        byte[] bytes = File.ReadAllBytes(path);
-        if (bytes.Length < Format.HeaderSize + Format.FooterSize)
+        var handles = new List<SafeFileHandle>();
+        try
+        {
+            return OpenFrom(path, key, handles);
+        }
+        catch
+        {
+            foreach (var handle in handles) handle.Dispose();
+            throw;
+        }
+    }
+
+    private static Archive OpenFrom(string path, ReadOnlySpan<byte> key, List<SafeFileHandle> handles)
+    {
+        SafeFileHandle primary = VolumeSet.OpenRead(path);
+        handles.Add(primary);
+        long fileLength = RandomAccess.GetLength(primary);
+        if (fileLength < Format.HeaderSize + Format.FooterSize)
         {
             throw new InvalidDataException("file too small to be an archive");
         }
+        var head = new byte[Format.HeaderSize];
+        var foot = new byte[Format.FooterSize];
+        VolumeSet.ReadExactly(primary, head, 0, path);
+        VolumeSet.ReadExactly(primary, foot, fileLength - Format.FooterSize, path);
 
-        var r = new ByteReader(bytes);
+        var r = new ByteReader(head);
         foreach (byte expected in Format.Magic)
         {
             if (r.U8() != expected) throw new InvalidDataException("bad magic (not an HBA1 archive)");
@@ -693,8 +782,7 @@ public sealed class Archive
         }
 
         // Footer / trailer hash validation.
-        var footer = new ByteReader(bytes);
-        footer.Seek(bytes.Length - Format.FooterSize);
+        var footer = new ByteReader(foot);
         ulong trailerOffset = footer.U64();
         byte[] storedTrailerHash = footer.Bytes(16).ToArray();
         uint spannedLen = footer.U32(); // 0 = single file; else the spanned parts-table byte length
@@ -709,7 +797,7 @@ public sealed class Archive
         {
             throw HeaderBad($"data_offset {dataOffset} is below {Format.FirstDataOffset}");
         }
-        ulong footerStart = (ulong)(bytes.Length - Format.FooterSize);
+        ulong footerStart = (ulong)(fileLength - Format.FooterSize);
         if ((ulong)spannedLen > footerStart || trailerOffset > footerStart - spannedLen)
         {
             throw HeaderBad($"trailer_offset {trailerOffset} lies outside the file (footer at {footerStart}, parts_len {spannedLen})");
@@ -772,17 +860,26 @@ public sealed class Archive
             throw HeaderBad($"sections end at {expectStart} but the trailer range ends at {trailerEnd} (sections must tile the trailer range exactly)");
         }
 
-        byte[] actualTrailerHash = Hashing.HashContent(
-            bytes.AsSpan((int)trailerOffset, (bytes.Length - Format.FooterSize) - (int)trailerOffset));
-        if (!actualTrailerHash.AsSpan().SequenceEqual(storedTrailerHash))
+        // Only now is anything sized from the header: the hashed range [trailer_offset, footer) -
+        // trailer sections plus the parts table - is read in one piece and checked. Every section
+        // was validated inside it above, so each is addressed below relative to trailer_offset.
+        ulong hashedLen = footerStart - trailerOffset;
+        if (hashedLen > (ulong)Array.MaxLength)
+        {
+            throw new InvalidDataException($"the archive directory ({hashedLen} bytes) is too large to read");
+        }
+        var trailer = new byte[hashedLen];
+        VolumeSet.ReadExactly(primary, trailer, (long)trailerOffset, path);
+        if (!Hashing.HashContent(trailer).AsSpan().SequenceEqual(storedTrailerHash))
         {
             throw new InvalidDataException("trailer hash mismatch (corrupt archive)");
         }
+        int Rel(ulong absolute) => (int)(absolute - trailerOffset);
 
         // Dictionary decode.
         if (dictOffset != 0 && dictSize != 0)
         {
-            var dictBytes = bytes.AsSpan((int)dictOffset, (int)dictSize);
+            var dictBytes = trailer.AsSpan(Rel(dictOffset), (int)dictSize);
             if (encrypted)
             {
                 if (dictBytes.Length < Format.AeadNonceSize + Format.AeadTagSize)
@@ -799,34 +896,24 @@ public sealed class Archive
             }
         }
 
-        // Physical resolver: maps an entry's LOGICAL data offset to the byte source + offset that
-        // holds it. A single-file archive is trivially (bytes, offset). A spanned archive keeps
-        // only its first data volume in the primary .hba; the remainder live in sidecar files
-        // (path + "p1", "p2", ...) which MUST all be present, or the archive is incomplete.
-        // locate(lo, stored) also checks that [lo, lo + stored) lies inside one volume, so a damaged
-        // index record can never size a buffer or slice a span out of range (spec sect. 10).
-        Func<ulong, ulong, (byte[] Source, int Offset)> locate;
-        if (spannedLen == 0)
+        // The data volumes. A single-file archive has one: [data_offset, trailer_offset) of the
+        // primary. A spanned archive keeps only its first data volume in the primary .hba; the rest
+        // live in sidecar files (path + "p1", "p2", ...) which MUST all be present at the length
+        // the parts table records (spec sect. 11). Their payloads are not read here.
+        long c0 = (long)(trailerOffset - dataOffset); // primary (volume 0) data byte length
+        var volPaths = new List<string> { path };
+        var volFileLengths = new List<long> { fileLength };
+        var volStarts = new List<long> { (long)dataOffset }; // logical start of the volume
+        var volBases = new List<long> { (long)dataOffset };  // physical base within its file
+        var volLens = new List<long> { c0 };
+        if (spannedLen != 0)
         {
-            ulong dataEnd = trailerOffset; // == data_offset + data_used, checked above
-            locate = (lo, stored) =>
-            {
-                if (lo < dataOffset || lo > dataEnd || stored > dataEnd - lo)
-                {
-                    throw new InvalidDataException($"data [{lo}, +{stored}) lies outside the data region [{dataOffset}, {dataEnd})");
-                }
-                return (bytes, (int)lo);
-            };
-        }
-        else
-        {
-            int partsAbs = (int)trailerEnd; // the parts table starts where the trailer range ends
             if (spannedLen < 8)
             {
                 throw new InvalidDataException("spanned parts table is out of range (corrupt archive)");
             }
-            var pr = new ByteReader(bytes);
-            pr.Seek(partsAbs);
+            var pr = new ByteReader(trailer);
+            pr.Seek(Rel(trailerEnd)); // the parts table starts where the trailer range ends
             ushort ptVersion = pr.U16();
             if (ptVersion != 1)
             {
@@ -845,63 +932,47 @@ public sealed class Archive
                 sidecarLens[k] = (long)pr.U64();
             }
 
-            long c0 = (long)(trailerOffset - dataOffset); // primary (volume 0) data byte length
-
-            var volSources = new List<byte[]> { bytes };
-            var volStart = new List<long> { (long)dataOffset }; // logical start of the volume
-            var volBase = new List<long> { (long)dataOffset };  // physical base within its source
             long logical = (long)dataOffset + c0;
             for (int k = 0; k < sidecarCount; k++)
             {
                 string sidecar = path + "p" + (k + 1);
-                if (!File.Exists(sidecar))
+                SafeFileHandle part;
+                try
+                {
+                    part = VolumeSet.OpenRead(sidecar);
+                }
+                catch (FileNotFoundException ex)
                 {
                     throw new InvalidDataException(
-                        $"archive is split but data part '{Path.GetFileName(sidecar)}' is missing - all .hbapN parts must sit alongside the .hba");
+                        $"archive is split but data part '{Path.GetFileName(sidecar)}' is missing - all .hbapN parts must sit alongside the .hba", ex);
                 }
-                byte[] sbytes = File.ReadAllBytes(sidecar);
-                if (sbytes.LongLength != sidecarLens[k])
+                handles.Add(part);
+                long partLength = RandomAccess.GetLength(part);
+                if (partLength != sidecarLens[k])
                 {
                     throw new InvalidDataException(
-                        $"data part '{Path.GetFileName(sidecar)}' is the wrong size (expected {sidecarLens[k]}, found {sbytes.LongLength}) - the archive is corrupt or incomplete");
+                        $"data part '{Path.GetFileName(sidecar)}' is the wrong size (expected {sidecarLens[k]}, found {partLength}) - the archive is corrupt or incomplete");
                 }
-                volSources.Add(sbytes);
-                volStart.Add(logical);
-                volBase.Add(0);
+                volPaths.Add(sidecar);
+                volFileLengths.Add(partLength);
+                volStarts.Add(logical);
+                volBases.Add(0);
+                volLens.Add(sidecarLens[k]);
                 logical += sidecarLens[k];
             }
             if (logical != (long)dataOffset + (long)dataUsed)
             {
                 throw new InvalidDataException("spanned data length does not match the header (corrupt or incomplete archive)");
             }
-
-            var starts = volStart.ToArray();
-            var sources = volSources.ToArray();
-            var bases = volBase.ToArray();
-            var lens = new long[starts.Length]; // byte length of each volume's data
-            lens[0] = c0;
-            for (int v = 1; v < lens.Length; v++) lens[v] = sidecarLens[v - 1];
-            locate = (lo, stored) =>
-            {
-                if (lo > (ulong)long.MaxValue || (long)lo < starts[0])
-                {
-                    throw new InvalidDataException($"data offset {lo} lies outside the data region");
-                }
-                int v = starts.Length - 1;
-                while (v > 0 && (long)lo < starts[v]) v--;
-                long inVolume = (long)lo - starts[v];
-                if (inVolume > lens[v] || stored > (ulong)(lens[v] - inVolume))
-                {
-                    throw new InvalidDataException($"data [{lo}, +{stored}) lies outside its volume {v} ({lens[v]} bytes)");
-                }
-                return (sources[v], (int)(bases[v] + inVolume));
-            };
         }
+        var volumes = new VolumeSet(volPaths.ToArray(), volFileLengths.ToArray(), volStarts.ToArray(),
+            volBases.ToArray(), volLens.ToArray(), handles.ToArray());
 
-        // Index records.
-        var records = new (byte[] hash, ulong dataOffset, ulong stored, ulong raw, uint pathOff,
-            ushort pathLen, ushort type, ushort flags, uint metaOff, uint metaSz, byte[] nonce)[entryCount];
-        r.Seek((int)indexAbs);
+        // Index records. Each entry gets its path and meta from the trailer now, and a Blob naming
+        // where its payload lives; a path or meta record reaching outside its own section is refused.
+        int pathRel = Rel(pathAbs), metaRel = Rel(metaAbs);
+        r = new ByteReader(trailer);
+        r.Seek(Rel(indexAbs));
         for (uint i = 0; i < entryCount; i++)
         {
             byte[] hash = r.Bytes(16).ToArray();
@@ -917,107 +988,79 @@ public sealed class Archive
             uint metaSz = r.U32();
             byte[] nonce = r.Bytes(Format.AeadNonceSize).ToArray();
             r.Skip(2); // reserved
-            records[i] = (hash, entryOffset, stored, raw, pathOff, pathLen, type, flags, metaOff, metaSz, nonce);
-        }
 
-        foreach (var rec in records)
-        {
             var e = new Entry
             {
-                Type = (EntryType)rec.type,
-                ContentHash = rec.hash,
-                StoredSize = rec.stored,
-                OnDiskFlags = rec.flags,
+                Type = (EntryType)type,
+                ContentHash = hash,
+                StoredSize = stored,
+                OnDiskFlags = flags,
             };
-            e.Path = Encoding.UTF8.GetString(bytes.AsSpan((int)(pathAbs + rec.pathOff), rec.pathLen));
-
-            if (rec.metaSz > 0 && e.Type != EntryType.Data)
+            if ((ulong)pathOff + pathLen > pathSize)
             {
-                var metaReader = new ByteReader(bytes);
-                metaReader.Seek((int)(metaAbs + rec.metaOff));
+                throw new InvalidDataException($"entry {i}: path [{pathOff}, +{pathLen}) lies outside the path blob ({pathSize} bytes)");
+            }
+            e.Path = Encoding.UTF8.GetString(trailer, pathRel + (int)pathOff, pathLen);
+
+            if (metaSz > 0 && e.Type != EntryType.Data)
+            {
+                if ((ulong)metaOff + metaSz > metaSize)
+                {
+                    throw new InvalidDataException($"entry '{e.Path}': meta [{metaOff}, +{metaSz}) lies outside the meta region ({metaSize} bytes)");
+                }
+                var metaReader = new ByteReader(trailer.AsSpan(metaRel, (int)metaSize));
+                metaReader.Seek((int)metaOff);
                 ParseMeta(ref metaReader, e);
             }
 
-            // Defer the decode: capture the (immutable) file snapshot and this record. The
-            // payload is only decompressed when Raw is read, and can be dropped again. Reading
-            // from the retained snapshot (rather than re-reading the file) keeps an in-place
-            // Save safe even after the on-disk layout changes.
-            var capturedRec = rec;
-            bool encEntry = (rec.flags & Format.EntryFlagEncrypted) != 0;
-            bool zstdEntry = (rec.flags & Format.EntryFlagZstd) != 0;
-            byte[]? entryDict = (rec.flags & Format.EntryFlagDict) != 0 ? arc._dictionary : null;
-            var self = e;
-            e.SetLazy(() =>
+            e.SetBlob(new Blob
             {
-                // Every failure below names the entry. Nothing is sized from stored_size or
-                // raw_size until it has been checked (spec sect. 10).
-                byte[] stage;
-                try
-                {
-                    var (source, physOffset) = locate(capturedRec.dataOffset, capturedRec.stored);
-                    stage = source.AsSpan(physOffset, (int)capturedRec.stored).ToArray();
-                }
-                catch (InvalidDataException ex)
-                {
-                    throw new InvalidDataException($"bad data range for '{self.Path}': {ex.Message}", ex);
-                }
-                if (encEntry)
-                {
-                    try
-                    {
-                        stage = Codec.AeadDecrypt(keyArr!, capturedRec.nonce, stage, BuildEntryAad(self.Path, capturedRec.hash));
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new InvalidDataException($"decrypt failed for '{self.Path}': {ex.Message}", ex);
-                    }
-                }
-                if (zstdEntry)
-                {
-                    try
-                    {
-                        // The frame header's declared content size must equal raw_size, and raw_size
-                        // must be plausible for the frame's length (a zstd block of up to 128 KiB needs
-                        // at least 3 bytes) before an output buffer is sized from it.
-                        if (capturedRec.raw > int.MaxValue ||
-                            capturedRec.raw > ((ulong)stage.Length / 3 + 1) * 131072UL)
-                        {
-                            throw new InvalidDataException($"raw_size {capturedRec.raw} is not plausible for a {stage.Length}-byte frame");
-                        }
-                        ulong declared = ZstdSharp.Decompressor.GetDecompressedSize(stage);
-                        if (declared != capturedRec.raw)
-                        {
-                            throw new InvalidDataException($"frame declares {declared} bytes but the index says raw_size {capturedRec.raw}");
-                        }
-                        stage = Codec.ZstdDecompress(stage, (int)capturedRec.raw, entryDict);
-                    }
-                    catch (Exception ex)
-                    {
-                        // ZstdSharp's own message names neither the entry nor the stage.
-                        throw new InvalidDataException($"zstd decode failed for '{self.Path}': {ex.Message}", ex);
-                    }
-                }
-                // Verify the decoded payload against the index's content hash (XXH3-128 over the raw
-                // bytes, so this costs far less than the decompression above). Without it a data blob
-                // that does not match its index entry reads back as valid content: the trailer hash
-                // covers only the primary's directory, and sidecars are checked by length alone, so a
-                // spanned archive whose volumes come from different saves (a kill between the per-file
-                // swaps in SaveSplit) would silently serve stale bytes under a fresh index.
-                if (!Hashing.HashContent(stage).AsSpan().SequenceEqual(capturedRec.hash))
-                {
-                    throw new InvalidDataException(
-                        $"content hash mismatch for '{self.Path}' (stale or corrupt data" +
-                        (spannedLen != 0 ? "; a spanned part may be from a different save)" : ")"));
-                }
-                return stage;
-            }, capturedRec.raw);
+                Volumes = volumes, Offset = entryOffset, Stored = stored, Raw = raw, Flags = flags,
+                Nonce = nonce, Hash = hash, StoredPath = e.Path,
+                Dictionary = (flags & Format.EntryFlagDict) != 0 ? arc._dictionary : null,
+                Key = keyArr, Spanned = spannedLen != 0,
+            }, raw);
             e.Compress = e.Type != EntryType.Audio;
 
             arc._entries.Add(e);
         }
 
+        arc._source = volumes;
         arc.RebuildIndex();
         return arc;
+    }
+
+    // Re-reads every entry that lives on disk through the whole read pipeline (range check, AEAD
+    // tag, zstd frame, content hash; spec sect. 4) and returns one failure per bad entry, sorted by
+    // path, so a scan reports every bad entry rather than stopping at the first. Entries are read one
+    // at a time, in data order, into buffers reused across entries: memory stays at the largest
+    // entry, and nothing is kept on the entries. Entries added or edited in memory since the open (or
+    // the last save) have nothing on disk and are skipped.
+    public IReadOnlyList<(string Path, string Error)> Verify()
+    {
+        var failures = new List<(string Path, string Error)>();
+        using var scratch = new DecodeScratch();
+        foreach (var e in _entries.Where(e => e.Blob != null).OrderBy(e => e.Blob!.Offset))
+        {
+            try
+            {
+                Payload.Decode(e.Blob!, e.Path, scratch);
+            }
+            catch (Exception ex)
+            {
+                failures.Add((e.Path, ex.Message));
+            }
+        }
+        failures.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
+        return failures;
+    }
+
+    // Closes the archive's file handles. Entries already resident keep their bytes; reading a
+    // payload that is not resident afterwards throws ObjectDisposedException. Saving still works
+    // for entries that are resident or added in memory.
+    public void Dispose()
+    {
+        _source?.Dispose();
     }
 
     // Drops every reloadable entry's decoded payload, returning to the just-opened memory

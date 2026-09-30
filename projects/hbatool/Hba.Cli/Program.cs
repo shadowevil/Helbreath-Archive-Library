@@ -64,7 +64,7 @@ try
 
         case "add" when args.Length >= 4:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var type = ParseType(OptionValue(args, "--type") ?? "data");
             var e = new Entry { Path = args[2], Raw = File.ReadAllBytes(args[3]), Type = type };
             switch (type)
@@ -82,12 +82,13 @@ try
             return 0;
         }
 
-        // list, inspect and stats (and tree) read only the directory: RawSize, StoredSize and the
-        // flags come from the index records, so no payload is decoded and one corrupt entry cannot
-        // abort them. verify and extract are the commands that decode.
+        // list, inspect and stats (and tree) read only the directory: Archive.Open reads the header,
+        // footer and trailer, and RawSize, StoredSize and the flags come from the index records, so
+        // no payload is read or decoded and one corrupt entry cannot abort them. verify and extract
+        // are the commands that read payloads.
         case "list" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             if (json)
             {
                 var rows = arc.Entries().Select(e => new
@@ -107,7 +108,7 @@ try
 
         case "tree" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             Console.WriteLine(Path.GetFileName(args[1]));
             PrintTree(arc);
             return 0;
@@ -115,7 +116,7 @@ try
 
         case "inspect" when args.Length >= 3:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             if (json)
@@ -146,7 +147,7 @@ try
 
         case "extract" when args.Length >= 4:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             var dir = Path.GetDirectoryName(Path.GetFullPath(args[3]));
@@ -158,7 +159,7 @@ try
 
         case "remove" when args.Length >= 3:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             if (!arc.Remove(args[2])) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             arc.Save(args[1], key);
             Console.WriteLine($"removed {args[2]}");
@@ -167,7 +168,7 @@ try
 
         case "train-dict" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             int capacity = int.TryParse(OptionValue(args, "--capacity"), out int c) ? c : DefaultDictionaryCapacity;
             int size = arc.TrainDictionary(capacity);
             arc.Save(args[1], key);
@@ -179,7 +180,7 @@ try
 
         case "stats" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             long raw = 0, stored = 0; int compressed = 0, encrypted = 0;
             foreach (var e in arc.Entries())
             {
@@ -210,41 +211,25 @@ try
 
         case "verify" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
-            // Open validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
-            // then decoded on its own: the lazy loader checks the AEAD tag, the zstd frame and the
-            // content hash and throws on a failure, which is recorded against that entry so the
-            // scan reports every bad entry instead of stopping at the first (spec sect. 4).
-            var bad = new List<string>();
-            var failures = new List<(string path, string error)>();
-            foreach (var e in arc.Entries())
-            {
-                try
-                {
-                    _ = e.Raw;
-                }
-                catch (Exception ex)
-                {
-                    bad.Add(e.Path);
-                    failures.Add((e.Path, ex.Message));
-                }
-                finally
-                {
-                    e.Unload(); // keep the scan's memory at one entry, not the whole archive
-                }
-            }
+            using var arc = Archive.Open(args[1], key);
+            // Open validates the header, the trailer hash and the dictionary's AEAD tag. Verify then
+            // streams the entries one at a time (range, AEAD tag, zstd frame, content hash) and
+            // records each failure against its entry, so the scan reports every bad entry instead
+            // of stopping at the first (spec sect. 4).
+            var failures = arc.Verify();
+            var bad = failures.Select(f => f.Path).ToList();
             if (json)
             {
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     entries = arc.Count, ok = bad.Count == 0, mismatched = bad,
-                    failures = failures.Select(f => new { path = f.path, error = f.error })
+                    failures = failures.Select(f => new { path = f.Path, error = f.Error })
                 }, jsonOpts));
                 return bad.Count == 0 ? 0 : 1;
             }
             if (bad.Count == 0) { Console.WriteLine($"OK - {arc.Count} entries, trailer + all content hashes valid"); return 0; }
             Console.WriteLine($"FAIL - {bad.Count} of {arc.Count} entries failed verification:");
-            foreach (var f in failures) Console.WriteLine($"  {f.path}: {f.error}");
+            foreach (var f in failures) Console.WriteLine($"  {f.Path}: {f.Error}");
             return 1;
         }
 
@@ -424,7 +409,7 @@ try
                 else Console.WriteLine($"  {Path.GetFileName(f),-14} {sz,12:N0} bytes");
             }
 
-            var re = Archive.Open(basePath);
+            using var re = Archive.Open(basePath);
             int bad = 0;
             foreach (var (p, data) in expected)
             {
@@ -437,8 +422,9 @@ try
 
             if (files.Count > 1)
             {
+                re.Dispose();
                 File.Delete(files[^1]);
-                try { Archive.Open(basePath); Console.WriteLine("FAIL: a missing part was not detected"); }
+                try { Archive.Open(basePath).Dispose(); Console.WriteLine("FAIL: a missing part was not detected"); }
                 catch (Exception ex) { Console.WriteLine($"missing-part detected OK: {ex.Message}"); }
             }
             return bad == 0 && !over ? 0 : 1;
@@ -462,7 +448,7 @@ try
 
         case "splitread" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1]);
+            using var arc = Archive.Open(args[1]);
             int bad = 0;
             for (int i = 0; i < 250; i++)
             {

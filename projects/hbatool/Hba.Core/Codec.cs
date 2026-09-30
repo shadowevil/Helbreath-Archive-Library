@@ -61,24 +61,31 @@ public static class Codec
 
     public static byte[] AeadDecrypt(byte[] key, byte[] nonce, byte[] cipherWithTag, byte[] aad)
     {
+        var plaintext = new byte[Math.Max(0, cipherWithTag.Length - Format.AeadTagSize)];
+        using var gcm = new AesGcm(key, Format.AeadTagSize);
+        AeadDecrypt(gcm, nonce, cipherWithTag, plaintext, aad);
+        return plaintext;
+    }
+
+    // Decrypts cipherWithTag (ciphertext || 16-byte tag) into plaintext, which must be exactly the
+    // ciphertext's length. Lets a caller reuse one AesGcm and its own buffers across many entries.
+    internal static void AeadDecrypt(AesGcm gcm, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> cipherWithTag,
+        Span<byte> plaintext, ReadOnlySpan<byte> aad)
+    {
         if (cipherWithTag.Length < Format.AeadTagSize)
         {
             throw new InvalidDataException("hba crypto: ciphertext too short for a tag");
         }
         int cipherLen = cipherWithTag.Length - Format.AeadTagSize;
-        var cipher = cipherWithTag.AsSpan(0, cipherLen);
-        var tag = cipherWithTag.AsSpan(cipherLen, Format.AeadTagSize);
-        var plaintext = new byte[cipherLen];
-        using var gcm = new AesGcm(key, Format.AeadTagSize);
         try
         {
-            gcm.Decrypt(nonce, cipher, tag, plaintext, aad);
+            gcm.Decrypt(nonce, cipherWithTag.Slice(0, cipherLen), cipherWithTag.Slice(cipherLen, Format.AeadTagSize),
+                plaintext, aad);
         }
         catch (AuthenticationTagMismatchException)
         {
             throw new InvalidDataException("hba crypto: decrypt/authentication failed (wrong key or tampered)");
         }
-        return plaintext;
     }
 
     public static byte[] RandomBytes(int count)
