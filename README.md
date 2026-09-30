@@ -25,13 +25,12 @@ Two independent implementations of the same spec, cross-validated on golden file
   the C# side of the cross-validation harness; also converts a client asset tree into the
   shipping `.hba` set (`hbacs convert-client`).
 
-The Avalonia GUI (Hba.Workbench) lives in a separate repository and consumes `Hba.Core`
-from this repo as a git submodule.
+The Avalonia GUI (Hba.Workbench) lives in a separate repository (hba-workshop) and builds
+`Hba.Core` from this repo's source through a local junction.
 
 ## Layout
 
-    hba.slnx                       C++ CI solution (zstd + hb::hba + hbacli)
-    hba_full.slnx                  C++ solution plus the C# Core + Cli projects
+    hba_full.slnx                  the solution: zstd + hb::hba + hbacli and the C# Core + Cli
     projects/hba/                  C++ static library hb::hba (+ cli/ for hbacli)
     projects/hbatool/Hba.Core/     C# library
     projects/hbatool/Hba.Cli/      C# CLI (hbacs)
@@ -40,6 +39,8 @@ from this repo as a git submodule.
     external/xxhash/               vendored xxHash single header (BSD-2)
     external/nlohmann_json/        vendored nlohmann/json (MIT), used by hbacli
     docs/hba/                      format spec + toolkit + conversion docs
+    tools/                         ticket CLI + viewer, backup script (team workflow)
+    CLAUDE.md, .claude/            team workflow for Claude Code sessions
 
 ## Build
 
@@ -49,13 +50,15 @@ the .NET 8 SDK (for the C# side).
 C++ (from the repo root; `$(SolutionDir)` resolves the vendored `external/` and
 `projects/props/`):
 
-    MSBuild hba.slnx /p:Configuration=Debug /p:Platform=x64 /m
+    MSBuild hba_full.slnx /p:Configuration=Debug /p:Platform=x64 /m
 
-Outputs land in `build/bin/x64/debug/` (`hba.lib`, `zstd.lib`, `hbacli.exe`). Verify:
+This builds the C# projects too. Outputs land in `build/bin/x64/debug/` (`hba.lib`,
+`zstd.lib`, `hbacli.exe`). zstd is built optimized in Debug as well, since unoptimized
+zstd decodes about 17x slower. Check an archive:
 
-    build\bin\x64\debug\hbacli.exe selftest
+    build\bin\x64\debug\hbacli.exe verify <archive.hba>
 
-C# :
+C# only:
 
     dotnet build projects/hbatool/Hba.Core/Hba.Core.csproj -c Debug
     dotnet build projects/hbatool/Hba.Cli/Hba.Cli.csproj  -c Debug

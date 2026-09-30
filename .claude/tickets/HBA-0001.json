@@ -1,0 +1,29 @@
+{
+  "id": "HBA-0001",
+  "summary": "Debug zstd.lib is unoptimized: 71 MB/s decode dominates Debug client map loads",
+  "status": "done",
+  "severity": "high",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "codec",
+    "perf",
+    "build",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T14:18:00Z",
+  "updated": "2026-09-30T14:18:00Z",
+  "links": {
+    "commits": [
+      "0a50039"
+    ],
+    "files": [
+      "external/zstd/zstd.vcxproj",
+      "external/zstd/common/portability_macros.h:103-137"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by the Helbreath SDL3 session (their ticket HB-0162) on 2026-09-30. The vendored Debug `zstd.lib` was compiled unoptimized with runtime checks (`/RTC1`) and debugger hooks (`/JMC`), so zstd was about 94% of the Helbreath Debug client's atlas and minimap load profile.\n\n**Fix** (`external/zstd/zstd.vcxproj`, Debug only): `/O2 /Ob2 /Oi`, basic runtime checks off, Just My Code off, `/Zi` instead of `/ZI` (Edit-and-Continue is incompatible with optimization). `/MDd` kept so it links into Debug consumers. Release unchanged.\n\n**Measured** (raw zstd decode, 135 MB of real `entities.hba` sprites re-compressed at level 19, one frame per file, median of 7, 2026-09-30):\n\n| build | median | throughput |\n|---|---|---|\n| old Debug flags | 1893 ms | 71 MB/s |\n| new Debug | 113 ms | 1197 MB/s |\n| Release | 101 ms | 1344 MB/s |\n\n**Assembly question** (answered from source): `ZSTD_DISABLE_ASM` is a no-op under MSVC. `common/portability_macros.h` sets `ZSTD_ASM_SUPPORTED 0` for any non-GNUC compiler (the decoder asm is GAS syntax, Linux/macOS only), so re-enabling it gains Release nothing.\n\n**Delivered:** `build/bin/x64/debug/zstd.lib`. Helbreath SDL3 checked it (MSVCRTD, 0 `_RTC_` symbols vs 138 before, 0 JMC symbols) and staged it for re-vendoring. The Debug atlas/minimap re-measurement in the client is theirs (HB-0162).\n\n**Done when:** the Debug lib is optimized and delivered. Verified by the benchmark above and the consumer's symbol check.\n"
+}

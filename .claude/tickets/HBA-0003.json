@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0003",
+  "summary": "toolkit.md cites hba.slnx, an xcheck command and golden fixtures that do not exist",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    "docs",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T14:21:09Z",
+  "updated": "2026-09-30T14:21:09Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/toolkit.md",
+      "README.md"
+    ],
+    "tickets": []
+  },
+  "body": "`docs/hba/toolkit.md` describes tooling that does not exist in the repo (checked 2026-09-30 against `hbacli` / `hbacs` usage output and `git ls-files`):\n\n- `hba.slnx` (a C++-only CI solution) is cited at lines 9 and 120. Only `hba_full.slnx` exists, and it is not in git history either.\n- An `xcheck <archive>` command (line 97) and \"xcheck passes against C++ goldens\" (lines 109, 114, 124). Neither CLI has `xcheck`, and there are no golden `.hba` fixtures in the repo.\n\nThe README had the same stale `hba.slnx` and `hbacli selftest` references; those were fixed on `hba-02-workflow`.\n\n**Done when:** toolkit.md describes the solution and the verification that actually exist, or points at HBA-0004 for the harness that is planned.\n"
+}

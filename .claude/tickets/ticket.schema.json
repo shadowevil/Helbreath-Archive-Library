@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ticket.schema.json",
+  "title": "hba-lib ticket",
+  "description": "One ticket per file, .claude/tickets/HBA-NNNN.json. Edit with tools/tickets/tickets.py; rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags defined in tags.json, ticket links resolve).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "summary",
+    "body",
+    "tags",
+    "status",
+    "severity",
+    "owner_area",
+    "target_patch",
+    "created",
+    "updated",
+    "author",
+    "links"
+  ],
+  "properties": {
+    "id": {
+      "description": "HBA- plus at least four digits. Never reused; the file is named after it.",
+      "type": "string",
+      "pattern": "^HBA-[0-9]{4,}$"
+    },
+    "summary": {
+      "description": "One line that says what is wrong or wanted.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "body": {
+      "description": "GitHub-flavoured markdown: the finding, the facts measured, the ask, and when it is done.",
+      "type": "string"
+    },
+    "tags": {
+      "description": "Names defined in .claude/tickets/tags.json.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9_]+$"
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "open",
+        "in_progress",
+        "blocked",
+        "done",
+        "wont_do"
+      ]
+    },
+    "severity": {
+      "type": "string",
+      "enum": [
+        "critical",
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "owner_area": {
+      "description": "The team area that writes the fix: native (C++ hb::hba, hbacli, vendored C/C++ deps), dotnet (C# Hba.Core, hbacs), test (verifier), project (PM-owned: docs incl. the spec, tooling, solutions, props).",
+      "type": "string",
+      "enum": [
+        "native",
+        "dotnet",
+        "test",
+        "project"
+      ]
+    },
+    "target_patch": {
+      "description": "Free text: 'next', a version such as '0.2.0', or 'backlog'.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "created": {
+      "$ref": "#/$defs/utc_timestamp"
+    },
+    "updated": {
+      "$ref": "#/$defs/utc_timestamp"
+    },
+    "author": {
+      "description": "Who filed it.",
+      "type": "string",
+      "enum": [
+        "user",
+        "pm",
+        "native",
+        "dotnet",
+        "test"
+      ]
+    },
+    "links": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commits",
+        "files",
+        "tickets"
+      ],
+      "properties": {
+        "commits": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{7,40}$"
+          }
+        },
+        "files": {
+          "description": "Repo-relative paths, optionally path:line or path:line-line.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s:]+(:[0-9]+(-[0-9]+)?)?$"
+          }
+        },
+        "tickets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^HBA-[0-9]{4,}$"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "utc_timestamp": {
+      "description": "ISO 8601 UTC to the second, e.g. 2026-09-29T21:40:00Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}

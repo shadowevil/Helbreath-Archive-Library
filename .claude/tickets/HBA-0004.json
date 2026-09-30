@@ -1,0 +1,27 @@
+{
+  "id": "HBA-0004",
+  "summary": "No cross-validation harness: nothing checks that hbacli and hbacs agree on the bytes",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    "xcheck",
+    "tooling",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T14:21:09Z",
+  "updated": "2026-09-30T14:21:09Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/spec.md"
+    ],
+    "tickets": [
+      "HBA-0003"
+    ]
+  },
+  "body": "The toolkit's core guarantee is that the C++ and C# implementations are independent and agree byte for byte on `docs/hba/spec.md` (README, toolkit.md). Nothing in the repo checks that today (2026-09-30): no `xcheck` command in either CLI, no `selftest`, and no golden archives. The `test` verifier has to hand-roll the cross-check (write with one CLI, read and extract with the other, compare sha256) on every run.\n\n**Ask:** a repeatable cross-validation harness. For example, a script under `tools/` (PM) that drives both built CLIs over a fixed matrix (compression levels, trained dictionary, encryption, add/remove/move/compact), plus a small set of committed golden archives. Whether any part belongs in the CLIs themselves (`xcheck`) is a design call for the user and PM.\n\n**Done when:** one command runs the matrix against Debug or Release output and exits non-zero on any disagreement; `test` uses it.\n"
+}

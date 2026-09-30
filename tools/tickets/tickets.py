@@ -1,0 +1,451 @@
+"""Ticket store CLI: the one way the PM and the agents create and edit tickets.
+
+Tickets are JSON files in .claude/tickets/ (one per ticket, HBA-NNNN.json), validated against
+.claude/tickets/ticket.schema.json; tag colours live in .claude/tickets/tags.json. The viewer
+(serve.py) only reads them. Rules and field meanings: .claude/docs/tickets.md.
+
+    python tools/tickets/tickets.py new --summary "..." --severity medium --owner native --author pm \
+        --tags native,bug --body-file working/.claude-working/pm/body.md
+    python tools/tickets/tickets.py set HBA-0001 --status in_progress --add-tag native
+    python tools/tickets/tickets.py list --active --owner native
+    python tools/tickets/tickets.py show HBA-0001
+    python tools/tickets/tickets.py validate
+
+Stdlib only. Console output is ASCII (show re-encodes a body with errors replaced); files are read
+and written as UTF-8 with LF line endings.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+
+repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+tickets_dir = os.path.join(repo_root, ".claude", "tickets")
+schema_path = os.path.join(tickets_dir, "ticket.schema.json")
+tags_path = os.path.join(tickets_dir, "tags.json")
+
+id_prefix = "HBA-"
+# Four digits keep the file names sorting; the schema accepts more once past 9999.
+id_digits = 4
+first_ticket_number = 1
+ticket_file_pattern = re.compile(r"^HBA-([0-9]{4,})\.json$")
+colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
+# Canonical field order on disk, so every file diffs the same way.
+field_order = ["id", "summary", "status", "severity", "owner_area", "target_patch", "tags",
+	"author", "created", "updated", "links", "body"]
+link_kinds = ["commits", "files", "tickets"]
+active_statuses = ["open", "in_progress", "blocked"]
+default_target_patch = "next"
+# Column widths for `list`; the summary takes what is left of a 120-column console.
+list_summary_width = 64
+
+
+class ticket_error(Exception):
+	pass
+
+
+def utc_now():
+	return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_json(path):
+	with open(path, "r", encoding="utf-8") as handle:
+		return json.load(handle)
+
+
+def ordered(ticket):
+	result = {name: ticket[name] for name in field_order if name in ticket}
+	for name in ticket:
+		if name not in result:
+			result[name] = ticket[name]
+	return result
+
+
+def write_ticket(ticket):
+	path = ticket_path(ticket["id"])
+	text = json.dumps(ordered(ticket), indent=2, ensure_ascii=False) + "\n"
+	with open(path, "w", encoding="utf-8", newline="\n") as handle:
+		handle.write(text)
+	return path
+
+
+def ticket_path(ticket_id):
+	return os.path.join(tickets_dir, ticket_id + ".json")
+
+
+def normalize_id(text):
+	value = text.strip().upper()
+	if value.isdigit():
+		value = id_prefix + value.zfill(id_digits)
+	if not re.match(r"^HBA-[0-9]{4,}$", value):
+		raise ticket_error("not a ticket id: " + text)
+	return value
+
+
+def ticket_files():
+	if not os.path.isdir(tickets_dir):
+		return []
+	names = [name for name in os.listdir(tickets_dir) if ticket_file_pattern.match(name)]
+	return sorted(names, key=lambda name: int(ticket_file_pattern.match(name).group(1)))
+
+
+def load_tags():
+	return read_json(tags_path)
+
+
+def load_all():
+	"""Every ticket that parses, plus one problem string per file that does not."""
+	tickets = []
+	problems = []
+	for name in ticket_files():
+		path = os.path.join(tickets_dir, name)
+		try:
+			tickets.append(read_json(path))
+		except (OSError, ValueError) as error:
+			problems.append("{}: unreadable JSON ({})".format(name, error))
+	return tickets, problems
+
+
+def load_ticket(ticket_id):
+	path = ticket_path(ticket_id)
+	if not os.path.isfile(path):
+		raise ticket_error("no such ticket: " + ticket_id)
+	return read_json(path)
+
+
+def next_id():
+	numbers = [int(ticket_file_pattern.match(name).group(1)) for name in ticket_files()]
+	number = max(numbers + [first_ticket_number - 1]) + 1
+	return id_prefix + str(number).zfill(id_digits)
+
+
+# --- validation: the subset of JSON Schema that ticket.schema.json uses -------------------------
+
+def resolve_ref(schema_root, node):
+	while "$ref" in node:
+		reference = node["$ref"]
+		if not reference.startswith("#/"):
+			raise ticket_error("unsupported $ref: " + reference)
+		target = schema_root
+		for part in reference[2:].split("/"):
+			target = target[part]
+		node = target
+	return node
+
+
+def type_matches(value, expected):
+	checks = {
+		"object": lambda v: isinstance(v, dict),
+		"array": lambda v: isinstance(v, list),
+		"string": lambda v: isinstance(v, str),
+		"integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+		"boolean": lambda v: isinstance(v, bool),
+	}
+	if expected not in checks:
+		raise ticket_error("unsupported schema type: " + expected)
+	return checks[expected](value)
+
+
+def schema_errors(schema_root, node, value, where):
+	node = resolve_ref(schema_root, node)
+	errors = []
+	expected = node.get("type")
+	if expected and not type_matches(value, expected):
+		return ["{}: expected {}".format(where, expected)]
+	if "enum" in node and value not in node["enum"]:
+		errors.append("{}: '{}' is not one of {}".format(where, value, ", ".join(node["enum"])))
+	if isinstance(value, str):
+		if "minLength" in node and len(value) < node["minLength"]:
+			errors.append("{}: shorter than {}".format(where, node["minLength"]))
+		if "maxLength" in node and len(value) > node["maxLength"]:
+			errors.append("{}: longer than {}".format(where, node["maxLength"]))
+		if "pattern" in node and not re.search(node["pattern"], value):
+			errors.append("{}: '{}' does not match {}".format(where, value, node["pattern"]))
+	if isinstance(value, list):
+		if node.get("uniqueItems") and len(set(json.dumps(item) for item in value)) != len(value):
+			errors.append("{}: duplicate entries".format(where))
+		if "items" in node:
+			for index, item in enumerate(value):
+				errors += schema_errors(schema_root, node["items"], item, "{}[{}]".format(where, index))
+	if isinstance(value, dict):
+		for name in node.get("required", []):
+			if name not in value:
+				errors.append("{}: missing '{}'".format(where, name))
+		properties = node.get("properties", {})
+		for name, item in value.items():
+			if name in properties:
+				errors += schema_errors(schema_root, properties[name], item, where + "." + name)
+			elif node.get("additionalProperties") is False:
+				errors.append("{}: unknown field '{}'".format(where, name))
+	return errors
+
+
+def tag_errors(tags):
+	errors = []
+	if not isinstance(tags, dict):
+		return ["tags.json: expected an object of tag name -> {color, description}"]
+	for name, entry in tags.items():
+		if not re.match(r"^[a-z0-9_]+$", name):
+			errors.append("tags.json: bad tag name '{}'".format(name))
+		if not isinstance(entry, dict) or not colour_pattern.match(str(entry.get("color", ""))):
+			errors.append("tags.json: '{}' needs a #rrggbb color".format(name))
+	return errors
+
+
+def ticket_errors(ticket, schema, tags, known_ids, file_name=None):
+	where = file_name or ticket.get("id", "?")
+	errors = schema_errors(schema, schema, ticket, where)
+	if errors:
+		return errors
+	if file_name and file_name != ticket["id"] + ".json":
+		errors.append("{}: file name does not match id {}".format(where, ticket["id"]))
+	for tag in ticket["tags"]:
+		if tag not in tags:
+			errors.append("{}: unknown tag '{}' (define it in tags.json)".format(where, tag))
+	for linked in ticket["links"]["tickets"]:
+		if linked == ticket["id"]:
+			errors.append("{}: links to itself".format(where))
+		elif linked not in known_ids:
+			errors.append("{}: dangling ticket link {}".format(where, linked))
+	if ticket["updated"] < ticket["created"]:
+		errors.append("{}: updated is earlier than created".format(where))
+	return errors
+
+
+def validate_all():
+	schema = read_json(schema_path)
+	tags = load_tags()
+	errors = tag_errors(tags)
+	tickets, problems = load_all()
+	errors += problems
+	known_ids = set()
+	for ticket in tickets:
+		ticket_id = ticket.get("id") if isinstance(ticket, dict) else None
+		if ticket_id in known_ids:
+			errors.append("duplicate id " + str(ticket_id))
+		known_ids.add(ticket_id)
+	for name in ticket_files():
+		path = os.path.join(tickets_dir, name)
+		try:
+			ticket = read_json(path)
+		except (OSError, ValueError):
+			continue
+		if not isinstance(ticket, dict):
+			errors.append(name + ": not a JSON object")
+			continue
+		errors += ticket_errors(ticket, schema, tags, known_ids, name)
+	return len(tickets), errors
+
+
+def check_before_write(ticket):
+	schema = read_json(schema_path)
+	tags = load_tags()
+	tickets, _ = load_all()
+	known_ids = {item.get("id") for item in tickets if isinstance(item, dict)} | {ticket["id"]}
+	errors = ticket_errors(ticket, schema, tags, known_ids)
+	if errors:
+		raise ticket_error("refusing to write an invalid ticket:\n  " + "\n  ".join(errors))
+
+
+# --- commands -----------------------------------------------------------------------------------
+
+def split_list(text):
+	if not text:
+		return []
+	return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def read_body(path):
+	if path == "-":
+		data = sys.stdin.buffer.read()
+		return data.decode("utf-8-sig").replace("\r\n", "\n")
+	with open(path, "r", encoding="utf-8-sig") as handle:
+		return handle.read().replace("\r\n", "\n")
+
+
+def add_unique(items, additions):
+	for item in additions:
+		if item not in items:
+			items.append(item)
+
+
+def apply_link_arguments(ticket, args):
+	add_unique(ticket["links"]["tickets"], [normalize_id(item) for item in args.link_ticket or []])
+	add_unique(ticket["links"]["files"], args.link_file or [])
+	add_unique(ticket["links"]["commits"], args.link_commit or [])
+
+
+def command_new(args):
+	now = utc_now()
+	ticket = {
+		"id": next_id(),
+		"summary": args.summary,
+		"status": args.status,
+		"severity": args.severity,
+		"owner_area": args.owner,
+		"target_patch": args.target,
+		"tags": split_list(args.tags),
+		"author": args.author,
+		"created": now,
+		"updated": now,
+		"links": {kind: [] for kind in link_kinds},
+		"body": read_body(args.body_file) if args.body_file else "",
+	}
+	apply_link_arguments(ticket, args)
+	check_before_write(ticket)
+	write_ticket(ticket)
+	print("created {} - {}".format(ticket["id"], ascii_text(ticket["summary"])))
+
+
+def command_set(args):
+	ticket = load_ticket(normalize_id(args.id))
+	for field, value in [("summary", args.summary), ("status", args.status), ("severity", args.severity),
+			("owner_area", args.owner), ("target_patch", args.target), ("author", args.author)]:
+		if value is not None:
+			ticket[field] = value
+	if args.tags is not None:
+		ticket["tags"] = split_list(args.tags)
+	add_unique(ticket["tags"], split_list(args.add_tag))
+	ticket["tags"] = [tag for tag in ticket["tags"] if tag not in split_list(args.remove_tag)]
+	if args.body_file:
+		ticket["body"] = read_body(args.body_file)
+	apply_link_arguments(ticket, args)
+	ticket["updated"] = utc_now()
+	check_before_write(ticket)
+	write_ticket(ticket)
+	print("updated {} ({} {} {})".format(ticket["id"], ticket["status"], ticket["severity"], ticket["owner_area"]))
+
+
+def ascii_text(text):
+	return text.encode("ascii", "replace").decode("ascii")
+
+
+def matches(ticket, args):
+	statuses = split_list(args.status) or (active_statuses if args.active else [])
+	checks = [
+		not statuses or ticket.get("status") in statuses,
+		not args.severity or ticket.get("severity") in split_list(args.severity),
+		not args.owner or ticket.get("owner_area") in split_list(args.owner),
+		not args.target or ticket.get("target_patch") == args.target,
+		not args.tag or all(tag in ticket.get("tags", []) for tag in split_list(args.tag)),
+	]
+	if args.text:
+		needle = args.text.lower()
+		checks.append(needle in (ticket.get("summary", "") + "\n" + ticket.get("body", "")).lower())
+	return all(checks)
+
+
+def command_list(args):
+	tickets, problems = load_all()
+	shown = [ticket for ticket in tickets if isinstance(ticket, dict) and matches(ticket, args)]
+	for ticket in shown:
+		summary = ascii_text(ticket.get("summary", ""))
+		if len(summary) > list_summary_width:
+			summary = summary[:list_summary_width - 3] + "..."
+		print("{:<8} {:<11} {:<8} {:<7} {}".format(ticket.get("id", "?"), ticket.get("status", "?"),
+			ticket.get("severity", "?"), ticket.get("owner_area", "?"), summary))
+	print("{} of {} tickets".format(len(shown), len(tickets)))
+	for problem in problems:
+		print("WARNING " + problem)
+
+
+def command_show(args):
+	ticket = load_ticket(normalize_id(args.id))
+	for field in field_order:
+		if field in ("body", "links"):
+			continue
+		value = ticket.get(field)
+		if isinstance(value, list):
+			value = ", ".join(value)
+		print("{:<15} {}".format(field + ":", ascii_text(str(value))))
+	for kind in link_kinds:
+		items = ticket.get("links", {}).get(kind, [])
+		if items:
+			print("{:<15} {}".format("links." + kind + ":", ", ".join(items)))
+	print("")
+	print(ascii_text(ticket.get("body", "")))
+
+
+def command_validate(args):
+	count, errors = validate_all()
+	for error in errors:
+		print("FAIL " + ascii_text(error))
+	if errors:
+		print("{} problem(s) in {} ticket(s)".format(len(errors), count))
+		return 1
+	print("OK: {} tickets valid against the schema, tags and links".format(count))
+	return 0
+
+
+def build_parser():
+	schema = read_json(schema_path)
+	enum_of = lambda field: schema["properties"][field]["enum"]
+	parser = argparse.ArgumentParser(description="hba-lib ticket store (.claude/tickets).")
+	commands = parser.add_subparsers(dest="command", required=True)
+
+	def add_links(sub):
+		sub.add_argument("--link-ticket", action="append", help="another ticket id (repeatable)")
+		sub.add_argument("--link-file", action="append", help="repo path or path:line (repeatable)")
+		sub.add_argument("--link-commit", action="append", help="commit hash (repeatable)")
+
+	new = commands.add_parser("new", help="create a ticket with the next id")
+	new.add_argument("--summary", required=True)
+	new.add_argument("--severity", required=True, choices=enum_of("severity"))
+	new.add_argument("--owner", required=True, choices=enum_of("owner_area"))
+	new.add_argument("--author", required=True, choices=enum_of("author"))
+	new.add_argument("--status", default="open", choices=enum_of("status"))
+	new.add_argument("--target", default=default_target_patch)
+	new.add_argument("--tags", help="comma-separated tag names from tags.json")
+	new.add_argument("--body-file", help="markdown file for the body, or - for stdin")
+	add_links(new)
+	new.set_defaults(handler=command_new)
+
+	change = commands.add_parser("set", help="change fields of a ticket (bumps updated)")
+	change.add_argument("id")
+	change.add_argument("--summary")
+	change.add_argument("--status", choices=enum_of("status"))
+	change.add_argument("--severity", choices=enum_of("severity"))
+	change.add_argument("--owner", choices=enum_of("owner_area"))
+	change.add_argument("--author", choices=enum_of("author"))
+	change.add_argument("--target")
+	change.add_argument("--tags", help="replace all tags (comma-separated)")
+	change.add_argument("--add-tag", help="comma-separated tags to add")
+	change.add_argument("--remove-tag", help="comma-separated tags to remove")
+	change.add_argument("--body-file", help="replace the body from a markdown file, or - for stdin")
+	add_links(change)
+	change.set_defaults(handler=command_set)
+
+	listing = commands.add_parser("list", help="list tickets, filtered")
+	listing.add_argument("--status", help="comma-separated statuses")
+	listing.add_argument("--active", action="store_true", help="open, in_progress and blocked only")
+	listing.add_argument("--severity", help="comma-separated severities")
+	listing.add_argument("--owner", help="comma-separated owner areas")
+	listing.add_argument("--target", help="target patch")
+	listing.add_argument("--tag", help="comma-separated tags; a ticket must carry all of them")
+	listing.add_argument("--text", help="substring of summary or body")
+	listing.set_defaults(handler=command_list)
+
+	show = commands.add_parser("show", help="print one ticket")
+	show.add_argument("id")
+	show.set_defaults(handler=command_show)
+
+	validate = commands.add_parser("validate", help="check every ticket; non-zero exit on a problem")
+	validate.set_defaults(handler=command_validate)
+	return parser
+
+
+def main():
+	args = build_parser().parse_args()
+	try:
+		result = args.handler(args)
+	except ticket_error as error:
+		print("ERROR " + ascii_text(str(error)))
+		return 1
+	return result or 0
+
+
+if __name__ == "__main__":
+	sys.exit(main())
