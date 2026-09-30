@@ -29,9 +29,15 @@ from datetime import datetime, timezone
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 config_relative_path = os.path.join(".claude", "tickets", "config.json")
+# Every pattern below is checked with fullmatch, never match: Python's "$" also matches before a final newline,
+# so a value such as "XY-" plus a newline would pass a $-anchored match.
 # id_prefix: a capital letter, then capitals or digits, then a hyphen (e.g. XY- or AB2-).
 id_prefix_pattern = re.compile(r"^[A-Z][A-Z0-9]*-$")
+# A colour written #rrggbb, either case: tag colours and icon_color.
+colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
 default_first_ticket_number = 1
+# The background make_icons.py paints: Visual Studio blue, the colour 1.1.0 always baked.
+default_icon_color = "#007acc"
 
 
 class ticket_error(Exception):
@@ -61,8 +67,9 @@ def load_config(path):
 
 	Required: id_prefix, store_name. Optional: first_ticket_number (1), short_name (store_name),
 	viewer_service (from store_name), theme_key (viewer_service + '-theme'), server_version
-	(viewer_service), icon_text (id_prefix without the hyphen, at most 3 characters). viewer_port is
-	read by serve.py only. Unknown keys are kept and ignored.
+	(viewer_service), icon_text (id_prefix without the hyphen, at most 3 characters), icon_color (the
+	icons' background as #rrggbb, either case, kept as written; #007acc). viewer_port is read by
+	serve.py only. Unknown keys are kept and ignored.
 	"""
 	name = ".claude/tickets/config.json"
 	try:
@@ -77,7 +84,7 @@ def load_config(path):
 	for key in ("id_prefix", "store_name"):
 		if key not in config:
 			raise ticket_error("{}: missing required key '{}'".format(name, key))
-	if not isinstance(config["id_prefix"], str) or not id_prefix_pattern.match(config["id_prefix"]):
+	if not isinstance(config["id_prefix"], str) or not id_prefix_pattern.fullmatch(config["id_prefix"]):
 		raise ticket_error("{}: id_prefix must be a capital letter, then capitals or digits, then '-' "
 			"(e.g. XY-), not {}".format(name, json.dumps(config["id_prefix"])))
 	if not isinstance(config["store_name"], str) or not config["store_name"].strip():
@@ -92,6 +99,10 @@ def load_config(path):
 		config.setdefault("theme_key", config["viewer_service"] + "-theme")
 		config.setdefault("server_version", config["viewer_service"])
 	config.setdefault("icon_text", config["id_prefix"].rstrip("-")[:3])
+	config.setdefault("icon_color", default_icon_color)
+	if not isinstance(config["icon_color"], str) or not colour_pattern.fullmatch(config["icon_color"]):
+		raise ticket_error("{}: icon_color must be a colour written #rrggbb (e.g. {}), not {}".format(
+			name, default_icon_color, json.dumps(config["icon_color"])))
 	return config
 
 
@@ -121,7 +132,6 @@ id_digits = 4
 first_ticket_number = config["first_ticket_number"]
 id_pattern = re.compile("^" + re.escape(id_prefix) + r"[0-9]{4,}$")
 ticket_file_pattern = re.compile("^" + re.escape(id_prefix) + r"([0-9]{4,})\.json$")
-colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
 # Canonical field order on disk, so every file diffs the same way.
 field_order = ["id", "summary", "status", "severity", "owner_area", "target_patch", "tags",
 	"author", "created", "updated", "links", "body"]
@@ -165,7 +175,7 @@ def normalize_id(text):
 	value = text.strip().upper()
 	if value.isdigit():
 		value = id_prefix + value.zfill(id_digits)
-	if not id_pattern.match(value):
+	if not id_pattern.fullmatch(value):
 		raise ticket_error("not a ticket id: " + text)
 	return value
 
@@ -173,8 +183,8 @@ def normalize_id(text):
 def ticket_files():
 	if not os.path.isdir(tickets_dir):
 		return []
-	names = [name for name in os.listdir(tickets_dir) if ticket_file_pattern.match(name)]
-	return sorted(names, key=lambda name: int(ticket_file_pattern.match(name).group(1)))
+	names = [name for name in os.listdir(tickets_dir) if ticket_file_pattern.fullmatch(name)]
+	return sorted(names, key=lambda name: int(ticket_file_pattern.fullmatch(name).group(1)))
 
 
 def load_tags():
@@ -202,7 +212,7 @@ def load_ticket(ticket_id):
 
 
 def next_id():
-	numbers = [int(ticket_file_pattern.match(name).group(1)) for name in ticket_files()]
+	numbers = [int(ticket_file_pattern.fullmatch(name).group(1)) for name in ticket_files()]
 	number = max(numbers + [first_ticket_number - 1]) + 1
 	return id_prefix + str(number).zfill(id_digits)
 
@@ -234,6 +244,16 @@ def type_matches(value, expected):
 	return checks[expected](value)
 
 
+def pattern_found(pattern, value):
+	"""JSON Schema's pattern test: a search, where a closing "$" ends the value, never before a final newline."""
+	if pattern.endswith("$"):
+		body = pattern[:-1]
+		# An odd run of backslashes before the "$" escapes it: a literal dollar sign, not an anchor.
+		if (len(body) - len(body.rstrip("\\"))) % 2 == 0:
+			pattern = body + r"\Z"
+	return re.search(pattern, value) is not None
+
+
 def schema_errors(schema_root, node, value, where):
 	node = resolve_ref(schema_root, node)
 	errors = []
@@ -241,14 +261,14 @@ def schema_errors(schema_root, node, value, where):
 	if expected and not type_matches(value, expected):
 		return ["{}: expected {}".format(where, expected)]
 	if "enum" in node and value not in node["enum"]:
-		errors.append("{}: '{}' is not one of {}".format(where, value, ", ".join(node["enum"])))
+		errors.append("{}: '{}' is not one of {}".format(where, one_line(value), ", ".join(node["enum"])))
 	if isinstance(value, str):
 		if "minLength" in node and len(value) < node["minLength"]:
 			errors.append("{}: shorter than {}".format(where, node["minLength"]))
 		if "maxLength" in node and len(value) > node["maxLength"]:
 			errors.append("{}: longer than {}".format(where, node["maxLength"]))
-		if "pattern" in node and not re.search(node["pattern"], value):
-			errors.append("{}: '{}' does not match {}".format(where, value, node["pattern"]))
+		if "pattern" in node and not pattern_found(node["pattern"], value):
+			errors.append("{}: '{}' does not match {}".format(where, one_line(value), node["pattern"]))
 	if isinstance(value, list):
 		if node.get("uniqueItems") and len(set(json.dumps(item) for item in value)) != len(value):
 			errors.append("{}: duplicate entries".format(where))
@@ -264,7 +284,7 @@ def schema_errors(schema_root, node, value, where):
 			if name in properties:
 				errors += schema_errors(schema_root, properties[name], item, where + "." + name)
 			elif node.get("additionalProperties") is False:
-				errors.append("{}: unknown field '{}'".format(where, name))
+				errors.append("{}: unknown field '{}'".format(where, one_line(name)))
 	return errors
 
 
@@ -273,10 +293,10 @@ def tag_errors(tags):
 	if not isinstance(tags, dict):
 		return ["tags.json: expected an object of tag name -> {color, description}"]
 	for name, entry in tags.items():
-		if not re.match(r"^[a-z0-9_]+$", name):
-			errors.append("tags.json: bad tag name '{}'".format(name))
-		if not isinstance(entry, dict) or not colour_pattern.match(str(entry.get("color", ""))):
-			errors.append("tags.json: '{}' needs a #rrggbb color".format(name))
+		if not re.fullmatch(r"^[a-z0-9_]+$", name):
+			errors.append("tags.json: bad tag name '{}'".format(one_line(name)))
+		if not isinstance(entry, dict) or not colour_pattern.fullmatch(str(entry.get("color", ""))):
+			errors.append("tags.json: '{}' needs a #rrggbb color".format(one_line(name)))
 	return errors
 
 
@@ -286,16 +306,16 @@ def ticket_errors(ticket, schema, tags, known_ids, file_name=None):
 	if errors:
 		return errors
 	# The schema accepts any prefix (it is shared by every project); the store takes only its own.
-	if not id_pattern.match(ticket["id"]):
+	if not id_pattern.fullmatch(ticket["id"]):
 		errors.append("{}: id {} does not start with this store's prefix {} (config.json id_prefix)".format(
 			where, ticket["id"], id_prefix))
 	if file_name and file_name != ticket["id"] + ".json":
 		errors.append("{}: file name does not match id {}".format(where, ticket["id"]))
 	for tag in ticket["tags"]:
 		if tag not in tags:
-			errors.append("{}: unknown tag '{}' (define it in tags.json)".format(where, tag))
+			errors.append("{}: unknown tag '{}' (define it in tags.json)".format(where, one_line(tag)))
 	for linked in ticket["links"]["tickets"]:
-		if not id_pattern.match(linked):
+		if not id_pattern.fullmatch(linked):
 			errors.append("{}: ticket link {} does not start with this store's prefix {} (config.json id_prefix)".format(
 				where, linked, id_prefix))
 		elif linked == ticket["id"]:
@@ -416,6 +436,11 @@ def command_set(args):
 
 def ascii_text(text):
 	return text.encode("ascii", "replace").decode("ascii")
+
+
+def one_line(value):
+	"""A value echoed in a problem message, with line breaks written out so the message stays one line."""
+	return str(value).replace("\r", "\\r").replace("\n", "\\n")
 
 
 def matches(ticket, args):

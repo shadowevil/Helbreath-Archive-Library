@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0030",
+  "summary": "Upgrade the ticket system from 1.1.0 to Ticket Master's release 1.2.0",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "workflow",
+    "tooling",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T21:43:53Z",
+  "updated": "2026-09-30T21:44:08Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0025"
+    ]
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket system 1.2.0 is released (tag `tickets-v1.2.0`), a minor bump because `config.json` gains an optional key. It ships B29-B34:\n- B29: the skill description names the bare requests.\n- B30: the skill cites rules-doc sections by name; the Settings \"Rules doc\" row maps them to our numbers (peer exchange = 5a and 6, incoming requests in 6, ticket system = 6a).\n- B31: optional `icon_color` \"#rrggbb\" and `make_icons --color`. We need none: our colour is the default #007acc.\n- B32: `release.py identify` reads `tool_dir`.\n- B33: `.gitattributes` `eol=lf` lines are recommended.\n- B34: a value ending in a line break is rejected in `tickets.py`, `serve.py` and the hooks' `ticket_store.py` and `paths.py`. The hooks self-test is now 279 assertions.\n\nChangelog: `C:\\Users\\ShadowEvil\\source\\master-ticket-site\\ticket-system\\CHANGELOG.md` [1.2.0]. Steps: `C:\\Users\\ShadowEvil\\source\\master-ticket-site\\ticket-system\\docs\\UPGRADING.md` sect. 5, \"1.1.0 -> 1.2.0\" (hooks: sect. 6).\n\n**Done when:** `tools/tickets/` is the 1.2.0 release, the rules doc has the `icon_color` and `tool_dir` rows, the skill and hooks are the 1.2.0 text (skill with our Settings rows, version 1.2.0 and our section map) after a read-only review, the hooks self-test ends in 0 failures, the health service (`hba-lib-tickets`) and title are unchanged, `validate` passes, `identify` reports 1.2.0 with the skill settings-only and 24 of 24 optional files, it is committed, and Ticket Master is told the version and commit.\n"
+}

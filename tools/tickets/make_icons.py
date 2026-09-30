@@ -1,15 +1,21 @@
-"""Bake the ticket viewer's app icons: a Visual Studio blue square with the project's initials in a pixel font.
+"""Bake the ticket viewer's app icons: a coloured square with the project's initials in a white pixel font.
 
-    python <CLI_DIR>/make_icons.py              the text from .claude/tickets/config.json
-    python <CLI_DIR>/make_icons.py --text XY    this text instead (no config needed)
+    python <CLI_DIR>/make_icons.py                    the text and colour from .claude/tickets/config.json
+    python <CLI_DIR>/make_icons.py --text XY          this text instead
+    python <CLI_DIR>/make_icons.py --color "#68217a"  this background colour instead (quote it: an unquoted
+                                                      # starts a comment in PowerShell and in bash)
 
 The text is config.json's icon_text, or by default its id_prefix without the hyphen (at most three
-characters): one to three of A-Z and 0-9. Writes <CLI_DIR>/icons/{icon-192,icon-512,apple-touch-icon}.png
-(stdlib only, no downloads) and reports what the bake cost (time and bytes), as every derived bake must.
+characters): one to three of A-Z and 0-9. The background is config.json's icon_color, #rrggbb in either
+case, by default #007acc (Visual Studio blue). With both --text and --color no config is needed; with
+--text alone the colour comes from config.json when there is one, else the default. Writes
+<CLI_DIR>/icons/{icon-192,icon-512,apple-touch-icon}.png (stdlib only, no downloads) and reports what the
+bake cost (time and bytes), as every derived bake must.
 """
 
 import argparse
 import os
+import re
 import struct
 import sys
 import time
@@ -19,7 +25,10 @@ tool_dir = os.path.dirname(os.path.abspath(__file__))
 icons_dir = os.path.join(tool_dir, "icons")
 # name -> edge in pixels: the two manifest sizes plus the 180 px iOS home-screen icon.
 icon_sizes = {"icon-192.png": 192, "icon-512.png": 512, "apple-touch-icon.png": 180}
-background = (0x00, 0x7a, 0xcc)
+config_relative_path = os.path.join(".claude", "tickets", "config.json")
+# The background without a config (tickets.py fills in the same default for config.json's icon_color).
+default_color = "#007acc"
+colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
 foreground = (0xff, 0xff, 0xff)
 # 5 x 7 glyphs; "#" is ink.
 glyphs = {
@@ -86,6 +95,14 @@ def check_text(text):
 	return text
 
 
+def check_color(text, source):
+	"""(r, g, b) from a #rrggbb colour; source names where it came from in the error."""
+	# fullmatch: a trailing newline would satisfy the pattern's "$".
+	if not isinstance(text, str) or not colour_pattern.fullmatch(text):
+		raise icon_error("{} must be a colour written #rrggbb (e.g. {}), not {}".format(source, default_color, ascii(text)))
+	return tuple(int(text[index:index + 2], 16) for index in (1, 3, 5))
+
+
 def ink_mask(size, text):
 	columns = len(text) * glyph_width + (len(text) - 1) * glyph_gap
 	cell = max(1, int(min(size * text_width_share[len(text)] / columns, size * text_height_share / glyph_height)))
@@ -108,7 +125,7 @@ def chunk(kind, data):
 	return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xffffffff)
 
 
-def png_bytes(size, text):
+def png_bytes(size, text, background):
 	mask = ink_mask(size, text)
 	rows = bytearray()
 	for y in range(size):
@@ -120,19 +137,40 @@ def png_bytes(size, text):
 		+ chunk(b"IEND", b""))
 
 
-def configured_text():
-	"""icon_text from .claude/tickets/config.json (tickets.py fills in the default)."""
+def configured(key):
+	"""icon_text or icon_color from .claude/tickets/config.json (tickets.py checks the file and fills in defaults)."""
 	sys.path.insert(0, tool_dir)
 	import tickets as ticket_store  # noqa: E402 - the sibling module; prints a clean ERROR without a config
-	return ticket_store.config["icon_text"]
+	return ticket_store.config[key]
+
+
+def config_found():
+	"""Whether tickets.py would find a config.json: at or above the tool folder, as its find_repo_root looks."""
+	folder = tool_dir
+	while True:
+		if os.path.isfile(os.path.join(folder, config_relative_path)):
+			return True
+		parent = os.path.dirname(folder)
+		if parent == folder:
+			return False
+		folder = parent
 
 
 def main():
 	parser = argparse.ArgumentParser(description="Bake the ticket viewer's icons into <CLI_DIR>/icons/.")
 	parser.add_argument("--text", help="1 to 3 characters of A-Z and 0-9 (default: config.json icon_text)")
+	parser.add_argument("--color", help="the background as #rrggbb, quoted in the shell (default: config.json "
+		"icon_color, else " + default_color + ")")
 	args = parser.parse_args()
 	try:
-		text = check_text(args.text if args.text is not None else configured_text())
+		text = check_text(args.text if args.text is not None else configured("icon_text"))
+		if args.color is not None:
+			color, source = args.color, "--color"
+		elif args.text is None or config_found():
+			color, source = configured("icon_color"), "icon_color"
+		else:
+			color, source = default_color, "the default colour"
+		background = check_color(color, source)
 	except icon_error as error:
 		print("ERROR " + str(error))
 		return 1
@@ -140,11 +178,11 @@ def main():
 	total_bytes = 0
 	started = time.perf_counter()
 	for name, size in icon_sizes.items():
-		data = png_bytes(size, text)
+		data = png_bytes(size, text, background)
 		with open(os.path.join(icons_dir, name), "wb") as handle:
 			handle.write(data)
 		total_bytes += len(data)
-		print("wrote icons/{} ({}x{}, {} bytes, text {})".format(name, size, size, len(data), text))
+		print("wrote icons/{} ({}x{}, {} bytes, text {}, colour {})".format(name, size, size, len(data), text, color))
 	elapsed_ms = (time.perf_counter() - started) * 1000.0
 	print("bake cost: {:.0f} ms, {} bytes for {} icons".format(elapsed_ms, total_bytes, len(icon_sizes)))
 	return 0

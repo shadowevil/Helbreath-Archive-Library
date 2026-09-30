@@ -129,7 +129,7 @@ log_cap_bytes = 512 * 1024
 detached_process = 0x00000008
 create_new_process_group = 0x00000200
 create_no_window = 0x08000000
-# An HTTP header token: visible ASCII, no spaces.
+# An HTTP header token: visible ASCII, no spaces (checked with fullmatch: "$" would let a final newline through).
 header_token_pattern = re.compile(r"^[!-~]+$")
 
 
@@ -163,7 +163,7 @@ def check_settings():
 	short_name = text_setting("short_name")
 	theme_key = text_setting("theme_key")
 	server_header = text_setting("server_version")
-	if not header_token_pattern.match(server_header):
+	if not header_token_pattern.fullmatch(server_header):
 		fail_config("server_version must be visible ASCII without spaces (it is the HTTP Server header)")
 	page_values.update({"store_name": store_name, "short_name": short_name, "theme_key": theme_key})
 	viewer_handler.server_version = server_header
