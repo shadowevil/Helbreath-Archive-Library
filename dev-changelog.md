@@ -1,12 +1,10 @@
-## Viewer re-check after a quiet spell, and Ticket Master maintains the ticket tool
+## Ticket system version 1.0.0 recorded
 
 ### Project
 
-**Added**
-- `CLAUDE.md` and `.claude/docs/tickets.md` sect. 4 record the rule: re-check the ticket viewer (`/api/health` on 18500) when work resumes after a long quiet gap (HBA-0006).
-- `.claude/docs/tickets.md` sect. 6a: the board (tickets, tags, our settings) stays ours; the Ticket Master session maintains the ticket tool's source, versions and hooks; its update requests are filed, then applied to the tool only.
-
 **Changed**
-- Hooks for the viewer re-check (T1) and for local edits to the ticket tool (T2) were staged log-only and passed a read-only review, then handed to Ticket Master to own and distribute instead of being installed here (HBA-0006, blocked on that distribution).
+- `.claude/skills/tickets/SKILL.md` Settings records `Ticket system version | 1.0.0`, as Ticket Master asked; staged byte-for-byte (CRLF kept), read-only review failed once on line endings, then passed (HBA-0007).
+- `release.py identify` on hba-lib: 6 match, 10 unverified, 1 local change (the skill), 0 missing. The unverified files, diffed against `tickets-v1.0.0`, carry only the adoption edits, except `wb-tickets` leftovers in `serve.py` (`server_version`) and `app.js` (`theme_key`) from the hba-workshop copy, and the libraries served from `tools/tickets/lib/`. These were reported to Ticket Master, not edited.
+- HBA-0006 records the hand-off of the T1/T2 hooks to Ticket Master (backlog B12, release 1.1.0) and the deletion of the staged copy after a 22/22 sha256 match.
 
-Summary: Project records two ticket-system rules and hands their reviewed hooks to Ticket Master. (2026-09-30)
+Summary: Project records that hba-lib runs ticket system 1.0.0 and reports its local differences to Ticket Master. (2026-09-30)
