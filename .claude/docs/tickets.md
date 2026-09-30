@@ -177,7 +177,7 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
 ## 5a. Filing on a peer project's board
 
 A fault in a tool or library a peer project owns is filed on **that project's** board, not ours. Peers with a
-board: Helbreath (session `Helbreath SDL3`) and the HBA Workbench (session `hba-workshop`). Send the request
+board: Helbreath (session `Helbreath SDL3`) and the HBA Workbench (session `hba-workbench`). Send the request
 to its session with `SendMessage`: one fault, what we saw against what we expected, recreation steps, a test
 that shows it, and the commit seen; no ticket number and no design proposals. It replies with its ticket
 number and JSON path, which we record on our linked ticket or in chat. Its board is its own: we never edit its
@@ -189,7 +189,7 @@ files. Procedure: the `tickets` skill, "File on a peer project's board".
 > should be filed as a new ticket, and your response should be the ticket number and the path to the ticket's
 > json path in question." (user rule, 2026-09-30)
 
-Other Claude sessions (in practice the downstream ones, `Helbreath SDL3` and `hba-workshop`) can send this project's PM a ticket
+Other Claude sessions (in practice the downstream ones, `Helbreath SDL3` and `hba-workbench`) can send this project's PM a ticket
 request with `SendMessage`. The user has authorized **filing** these, and nothing more.
 
 1. **File every request as a NEW ticket**, even when an existing ticket looks related. Link the related one

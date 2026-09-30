@@ -24,7 +24,7 @@ marked *(guidance)* are practice, not rules.
 | Viewer | `python tools/tickets/serve.py --stop`, then `python -u tools/tickets/serve.py --foreground` as a session background task (port 18500) |
 | Scratch for body files | `working/.claude-working/<role>/` |
 | Backup before editing an existing file (PM only) | from PowerShell: `& .\tools\scripts\backup.ps1 save -Label <task> -Files <ticket json paths>` |
-| Peer boards | Helbreath (session `Helbreath SDL3`), HBA Workbench (session `hba-workshop`) |
+| Peer boards | Helbreath (session `Helbreath SDL3`), HBA Workbench (session `hba-workbench`) |
 | Ticket system version | 1.0.0 |
 
 **Adopting it in another project.** Copy the skill, the CLI, the viewer files and a store, then set:

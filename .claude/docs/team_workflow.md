@@ -122,7 +122,7 @@ hba-lib is the upstream for two projects, each with its own Claude session:
 | Consumer | Session (ListAgents) | What it takes |
 | --- | --- | --- |
 | Helbreath (the game) | `Helbreath SDL3` | the built C++ libs (`hba.lib`, `zstd.lib`, Debug and Release), vendored into its `external/hba/` by its own PM |
-| HBA Workbench | `hba-workshop` | `Hba.Core` source, through a local junction `external/hba-lib` |
+| HBA Workbench | `hba-workbench` | `Hba.Core` source, through a local junction `external/hba-lib` |
 
 - **Their requests arrive as tickets.** A ticket request by cross-session message is filed as a new
   ticket and answered with only the ticket number and the JSON path (`tickets.md` sect. 6). Filing is not

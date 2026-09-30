@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0010",
+  "summary": "Rename the Workbench session to hba-workbench in CLAUDE.md, workflow docs and the tickets skill",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "workflow",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T17:58:37Z",
+  "updated": "2026-09-30T17:58:37Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "CLAUDE.md",
+      ".claude/skills/tickets/SKILL.md"
+    ],
+    "tickets": []
+  },
+  "body": "The HBA Workbench's Claude session is now listed as `hba-workbench` (ListAgents, 2026-09-30, same session `d359af`). A SendMessage to the old name `hba-workshop` failed with \"No agent named 'hba-workshop' is reachable\". CLAUDE.md, `.claude/docs/team_workflow.md`, `.claude/docs/tickets.md` (sect. 5a and 6) and the tickets skill's Settings table still named the session `hba-workshop`. The user approved the rename, 2026-09-30 (\"Yes please\"). References to the hba-workshop repo stay.\n\n**Done when:** every session reference says `hba-workbench`, repo references are unchanged, and the skill edit is installed after a read-only review.\n\n**Done, 2026-09-30:** 5 session references renamed. The skill edit was staged byte-exactly (CRLF, no BOM), and the read-only review gave PASS on all 4 checks. It was then installed.\n"
+}
