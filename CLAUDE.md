@@ -16,8 +16,9 @@ from the portable doc, they win.
 - `external/` - vendored zstd, xxHash, nlohmann/json (licences kept). `hba_full.slnx` - the solution (C++ and C#).
 - `docs/hba/` - the format spec (the contract), toolkit and conversion docs.
 - `tools/tickets/` - ticket CLI and viewer. `tools/scripts/backup.ps1` - pre-change backups.
-- `.claude/` - `agents/` (standing briefs), `docs/` (workflow docs), `tickets/` (the ticket store),
-  `.backups/` (gitignored backup sets).
+- `.claude/` - `agents/` (standing briefs), `docs/` (workflow docs), `skills/` (project skills: `tickets`),
+  `tickets/` (the ticket store), `.backups/` (gitignored backup sets). Skill and hook writes are staged and
+  reviewed by a separate read-only agent before install (global rule).
 - `working/.claude-working/<role>/` - gitignored per-role scratch, deleted before each report.
 - `build/` - gitignored build output (`build/bin/x64/<config>/`) and the viewer's runtime state.
 - `dev-changelog.md`, `user-changelog.md` - the two changelogs.
@@ -59,7 +60,9 @@ Findings and work are tickets: `.claude/tickets/HBA-NNNN.json`, edited only thro
 `python tools/tickets/tickets.py`. The read-only viewer (port 18500) runs as a visible background task of
 the session. **Start it at the start of any work request.** **Status tracks the work**: `in_progress` at
 dispatch, `blocked` with the reason, `done` with evidence, `wont_do` with the reason. How to file and
-update tickets: [.claude/docs/tickets.md](.claude/docs/tickets.md).
+update tickets: [.claude/docs/tickets.md](.claude/docs/tickets.md) (the rules) and the **`tickets` skill**
+([.claude/skills/tickets/SKILL.md](.claude/skills/tickets/SKILL.md), the procedure) - load the skill for any
+ticket read, write, update or close.
 
 **Ticket requests from other agents are accepted** (user rule, 2026-09-30: "any ticket requests passed to
 you should be filed as a new ticket, and your response should be the ticket number and the path to the

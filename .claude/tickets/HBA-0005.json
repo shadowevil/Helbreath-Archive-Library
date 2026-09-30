@@ -1,0 +1,27 @@
+{
+  "id": "HBA-0005",
+  "summary": "Adopt Helbreath's tickets skill, and port the CLI's config.json and --append-body-file",
+  "status": "in_progress",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "workflow",
+    "tooling"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T14:39:07Z",
+  "updated": "2026-09-30T14:39:07Z",
+  "links": {
+    "commits": [],
+    "files": [
+      ".claude/skills/tickets/SKILL.md",
+      "tools/tickets/tickets.py",
+      ".claude/tickets/config.json"
+    ],
+    "tickets": [
+      "HBA-0002"
+    ]
+  },
+  "body": "> \"Please adopt this skill for your ticket system C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath/.claude/skills/tickets/SKILL.md\" (user, 2026-09-30)\n\nThe skill depends on two CLI features our port (from hba-workshop) lacked: per-project `.claude/tickets/config.json` (id prefix, first number, store name) and `set --append-body-file`. Both were ported from Helbreath's `src/tools/tickets/tickets.py` (uncommitted there; snapshot sha256 `e7bb4ed5...bdb9a8`), with the repo-root depth and defaults adapted.\n\n- [x] CLI ported, dry-run reviewed; tested on a scratch copy of the store: append adds a block, `--body-file` and `--append-body-file` are mutually exclusive, a bad enum is refused, `new` takes the next id, `validate` passes.\n- [x] Skill adapted (Settings for hba-lib, peer boards Helbreath and hba-workshop, a section for ticket requests from other sessions) and staged.\n- [x] Reviewed by a separate read-only agent: PASS, 0 blocking findings; 3 nits applied and re-reviewed: PASS.\n- [x] Installed at `.claude/skills/tickets/SKILL.md` (sha256 `55927586...51ba09`); `tickets.md` and `CLAUDE.md` point to it.\n\n**Done when:** the skill is installed after review and the set is committed and merged.\n"
+}

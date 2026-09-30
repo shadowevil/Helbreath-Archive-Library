@@ -6,8 +6,12 @@ other (the fields, then the CLI that edits them, then the viewer that shows them
 Tickets are the project's queue of findings and asks: JSON files in the repo with a small hosted website so
 the user can see them. **Chat is still where a finding is reported; the ticket is where it is kept.**
 
+**The procedure is the `tickets` skill** (`.claude/skills/tickets/SKILL.md`, adopted from Helbreath, user
+2026-09-30): load it whenever a ticket is read, filed, updated or closed. This doc holds the rules; where the
+two differ, this doc wins.
+
 Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CLI) - 4. the viewer -
-5. rules - 6. what is not built
+5. rules - 5a. filing on a peer project's board - 6. ticket requests from other agents - 7. what is not built
 
 ## 1. Where tickets live
 
@@ -16,6 +20,8 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 | `.claude/tickets/HBA-NNNN.json` | one ticket per file, named after its id |
 | `.claude/tickets/tags.json` | every tag: name -> `{ "color": "#rrggbb", "description": "..." }` |
 | `.claude/tickets/ticket.schema.json` | the JSON Schema every ticket must satisfy - the one spec for the fields |
+| `.claude/tickets/config.json` | the CLI's per-project settings: `id_prefix` (`HBA-`), `first_ticket_number` (1), `store_name`. The schema's id and link patterns must match the prefix |
+| `.claude/skills/tickets/SKILL.md` | the procedure for reading, filing, updating and closing tickets |
 | `tools/tickets/tickets.py` | the CLI: the only way tickets are created and edited |
 | `tools/tickets/serve.py` | the read-only viewer service (section 4) |
 | `tools/tickets/{index.html,app.js,style.css,manifest.webmanifest,icons/}` | the viewer page; no build step |
@@ -68,6 +74,7 @@ python tools/tickets/tickets.py set HBA-0002 --status in_progress
 python tools/tickets/tickets.py set HBA-0002 --status done --link-commit 1a2b3c4
 python tools/tickets/tickets.py set 2 --add-tag codec --remove-tag native --severity low
 python tools/tickets/tickets.py set HBA-0002 --body-file working/.claude-working/<role>/body.md
+python tools/tickets/tickets.py set HBA-0002 --append-body-file working/.claude-working/<role>/more.md
 python tools/tickets/tickets.py list --active --owner native
 python tools/tickets/tickets.py list --tag codec --severity high,medium --text zstd
 python tools/tickets/tickets.py show HBA-0002
@@ -78,7 +85,10 @@ python tools/tickets/tickets.py validate
   `--target next`.
 - `set` changes only what is passed; `--tags` replaces the list, `--add-tag` / `--remove-tag` edit it,
   `--link-*` append. It refuses to write a ticket that would fail validation (unknown tag, dangling link,
-  bad value) and leaves the file untouched.
+  bad value) and leaves the file untouched. `--body-file` replaces the body; `--append-body-file` (a file, or
+  `-` for stdin) adds a paragraph block after it and never rewrites it. The two are mutually exclusive.
+  **Findings and results are appended**, opening with a bold dated lead (`**Investigation, 2026-09-30:**`).
+- `new --help` and `set --help` list the enum values the schema allows.
 - `list` filters: `--status` (comma list), `--active` (open, in_progress, blocked), `--severity`, `--owner`,
   `--target`, `--tag` (all must match), `--text` (summary or body).
 - `validate` checks every file against the schema, file name = id, duplicate ids, tags defined in
@@ -158,6 +168,15 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
   tickets the user filed, and anything the user must decide.
 - A ticket that becomes a design question moves its reasoning to a plan or decision doc and links it; the
   ticket keeps the ask.
+
+## 5a. Filing on a peer project's board
+
+A fault in a tool or library a peer project owns is filed on **that project's** board, not ours. Peers with a
+board: Helbreath (session `Helbreath SDL3`) and the HBA Workbench (session `hba-workshop`). Send the request
+to its session with `SendMessage`: one fault, what we saw against what we expected, recreation steps, a test
+that shows it, and the commit seen; no ticket number and no design proposals. It replies with its ticket
+number and JSON path, which we record on our linked ticket or in chat. Its board is its own: we never edit its
+files. Procedure: the `tickets` skill, "File on a peer project's board".
 
 ## 6. Ticket requests from other agents
 

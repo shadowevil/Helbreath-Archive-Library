@@ -27,11 +27,27 @@ tickets_dir = os.path.join(repo_root, ".claude", "tickets")
 schema_path = os.path.join(tickets_dir, "ticket.schema.json")
 tags_path = os.path.join(tickets_dir, "tags.json")
 
-id_prefix = "HBA-"
+config_path = os.path.join(tickets_dir, "config.json")
+# Per-project settings, so another repository can reuse this CLI unchanged: its own id prefix, first
+# number and store name in .claude/tickets/config.json. These defaults are hba-lib's.
+default_config = {"id_prefix": "HBA-", "first_ticket_number": 1, "store_name": "hba-lib"}
+
+
+def load_config():
+	config = dict(default_config)
+	if os.path.isfile(config_path):
+		with open(config_path, "r", encoding="utf-8") as handle:
+			config.update(json.load(handle))
+	return config
+
+
+config = load_config()
+id_prefix = config["id_prefix"]
 # Four digits keep the file names sorting; the schema accepts more once past 9999.
 id_digits = 4
-first_ticket_number = 1
-ticket_file_pattern = re.compile(r"^HBA-([0-9]{4,})\.json$")
+first_ticket_number = config["first_ticket_number"]
+id_pattern = re.compile("^" + re.escape(id_prefix) + r"[0-9]{4,}$")
+ticket_file_pattern = re.compile("^" + re.escape(id_prefix) + r"([0-9]{4,})\.json$")
 colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
 # Canonical field order on disk, so every file diffs the same way.
 field_order = ["id", "summary", "status", "severity", "owner_area", "target_patch", "tags",
@@ -80,7 +96,7 @@ def normalize_id(text):
 	value = text.strip().upper()
 	if value.isdigit():
 		value = id_prefix + value.zfill(id_digits)
-	if not re.match(r"^HBA-[0-9]{4,}$", value):
+	if not id_pattern.match(value):
 		raise ticket_error("not a ticket id: " + text)
 	return value
 
@@ -312,6 +328,9 @@ def command_set(args):
 	ticket["tags"] = [tag for tag in ticket["tags"] if tag not in split_list(args.remove_tag)]
 	if args.body_file:
 		ticket["body"] = read_body(args.body_file)
+	if args.append_body_file:
+		# Appended as its own paragraph block; the existing body is never rewritten.
+		ticket["body"] = ticket["body"].rstrip("\n") + "\n\n" + read_body(args.append_body_file).strip("\n") + "\n"
 	apply_link_arguments(ticket, args)
 	ticket["updated"] = utc_now()
 	check_before_write(ticket)
@@ -383,7 +402,7 @@ def command_validate(args):
 def build_parser():
 	schema = read_json(schema_path)
 	enum_of = lambda field: schema["properties"][field]["enum"]
-	parser = argparse.ArgumentParser(description="hba-lib ticket store (.claude/tickets).")
+	parser = argparse.ArgumentParser(description="{} ticket store (.claude/tickets).".format(config["store_name"]))
 	commands = parser.add_subparsers(dest="command", required=True)
 
 	def add_links(sub):
@@ -414,7 +433,9 @@ def build_parser():
 	change.add_argument("--tags", help="replace all tags (comma-separated)")
 	change.add_argument("--add-tag", help="comma-separated tags to add")
 	change.add_argument("--remove-tag", help="comma-separated tags to remove")
-	change.add_argument("--body-file", help="replace the body from a markdown file, or - for stdin")
+	body_source = change.add_mutually_exclusive_group()
+	body_source.add_argument("--body-file", help="replace the body from a markdown file, or - for stdin")
+	body_source.add_argument("--append-body-file", help="append a markdown file (or - for stdin) to the body")
 	add_links(change)
 	change.set_defaults(handler=command_set)
 
