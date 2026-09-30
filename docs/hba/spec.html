@@ -297,6 +297,11 @@ probe. <code>entry_flags</code> bits: <code>bit0 zstd</code>, <code>bit1 encrypt
 runtime path). AEAD additional-authenticated-data (AAD) is the entry's path bytes
 concatenated with its <code>content_hash</code>, binding a ciphertext to its identity so
 blobs cannot be swapped between entries.</p>
+<p><b>Read-side check</b> (must, every read path): after decrypting and decompressing, a reader
+recomputes the XXH3-128 of the raw bytes and compares it with <code>content_hash</code>. On a
+mismatch the read fails with an error and the bytes are not returned. This applies to clear and
+encrypted entries alike, and to a whole-archive open, a lazy or mounted per-entry read, and an
+extract. Verify reports every mismatching entry instead of stopping at the first.</p>
 
 <h2 id="meta">Meta region (uncompressed, type-specific)</h2>
 <p>Referenced by <code>entry.meta_offset</code> / <code>meta_size</code>. Never compressed

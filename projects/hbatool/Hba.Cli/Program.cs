@@ -208,20 +208,40 @@ try
         case "verify" when args.Length >= 2:
         {
             var arc = Archive.Open(args[1], key);
+            // Open validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
+            // then decoded on its own: the lazy loader checks the AEAD tag, the zstd frame and the
+            // content hash and throws on a failure, which is recorded against that entry so the
+            // scan reports every bad entry instead of stopping at the first (spec sect. 4).
             var bad = new List<string>();
+            var failures = new List<(string path, string error)>();
             foreach (var e in arc.Entries())
             {
-                if (!Hashing.HashContent(e.Raw).AsSpan().SequenceEqual(e.ContentHash))
+                try
+                {
+                    _ = e.Raw;
+                }
+                catch (Exception ex)
+                {
                     bad.Add(e.Path);
+                    failures.Add((e.Path, ex.Message));
+                }
+                finally
+                {
+                    e.Unload(); // keep the scan's memory at one entry, not the whole archive
+                }
             }
             if (json)
             {
-                Console.WriteLine(JsonSerializer.Serialize(new { entries = arc.Count, ok = bad.Count == 0, mismatched = bad }, jsonOpts));
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    entries = arc.Count, ok = bad.Count == 0, mismatched = bad,
+                    failures = failures.Select(f => new { path = f.path, error = f.error })
+                }, jsonOpts));
                 return bad.Count == 0 ? 0 : 1;
             }
             if (bad.Count == 0) { Console.WriteLine($"OK - {arc.Count} entries, trailer + all content hashes valid"); return 0; }
-            Console.WriteLine($"FAIL - {bad.Count} content hash mismatch(es):");
-            foreach (var p in bad) Console.WriteLine($"  {p}");
+            Console.WriteLine($"FAIL - {bad.Count} of {arc.Count} entries failed verification:");
+            foreach (var f in failures) Console.WriteLine($"  {f.path}: {f.error}");
             return 1;
         }
 

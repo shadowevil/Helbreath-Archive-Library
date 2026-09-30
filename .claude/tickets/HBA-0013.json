@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0013",
+  "summary": "archive.h header comment still says Phase 1 without compression or encryption",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "docs",
+    "native"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:07:47Z",
+  "updated": "2026-09-30T18:07:47Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/include/hba/archive.h"
+    ],
+    "tickets": []
+  },
+  "body": "`projects/hba/include/hba/archive.h` still describes the library as \"Phase 1 ... WITHOUT the compression or encryption transforms\", but zstd, dictionaries and AEAD are implemented. Found by the native agent, 2026-09-30.\n\n**Done when:** the header comment describes what the library does now.\n\nSource: native agent report on HBA-0009, 2026-09-30.\n"
+}

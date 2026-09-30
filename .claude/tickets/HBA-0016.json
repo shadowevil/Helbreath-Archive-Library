@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0016",
+  "summary": "hbacs zstd decode errors show the raw ZstdSharp message without the entry path",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    "dotnet",
+    "codec"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:21:01Z",
+  "updated": "2026-09-30T18:21:01Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0014"
+    ]
+  },
+  "body": "When a zstd frame is corrupt, `hbacs` reports ZstdSharp's own message, `Decompressed content size cannot be determined ...`, with no entry path and no \"zstd decode failed\". Seen in `hbacs verify` output by the dotnet agent, 2026-09-30, after HBA-0014. `Codec.ZstdDecompress` could wrap the error with the entry path.\n\n**Done when:** a zstd decode failure in hbacs names the entry and says it is a zstd decode failure.\n\nSource: dotnet agent report on HBA-0014, 2026-09-30.\n"
+}

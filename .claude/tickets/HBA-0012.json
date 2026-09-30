@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0012",
+  "summary": "hbacli list/tree/inspect/stats decode every payload via open(), so one corrupt entry makes them fail",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "perf",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:07:47Z",
+  "updated": "2026-09-30T18:21:01Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/cli/main.cpp"
+    ],
+    "tickets": [
+      "HBA-0009"
+    ]
+  },
+  "body": "`hbacli list`, `tree`, `inspect` and `stats` go through `archive::open()`, which decodes every payload just to print sizes and metadata. Since HBA-0009, `open()` throws on the first content-hash mismatch, so a single corrupt entry makes all four commands fail outright instead of listing the archive. `verify` and `extract` already use `mount()` and are unaffected.\n\nFixing it via `mount()` needs the public `entry` to expose `raw_size`, which is an addition to `include/hba/archive.h` (the game's API). Found by the native agent, 2026-09-30.\n\n**Done when:** list, tree, inspect and stats work on an archive with a corrupt entry without decoding payloads, and any public header change is announced to Helbreath SDL3.\n\nSource: native agent report on HBA-0009, 2026-09-30.\n\n**C# side, 2026-09-30:** `hbacs list`, `stats` and `inspect` also call `Archive.Open` and read every entry's raw bytes eagerly, so one corrupt entry aborts them too (test and dotnet agents). The fix should cover both CLIs.\n"
+}

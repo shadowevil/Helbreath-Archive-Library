@@ -54,6 +54,37 @@ constexpr std::uint32_t empty_slot = 0xFFFFFFFFu;
 	return aad;
 }
 
+// Reverses one entry's on-disk pipeline (decrypt, then decompress) and checks the result
+// against the record's content_hash (spec sect. 4, "Read-side check"). Throws on a mismatch, so
+// unverified bytes never leave the library. The AEAD tag does not replace this check. Shared by
+// open() and materialize() so the two read paths cannot drift.
+[[nodiscard]] std::vector<std::uint8_t> decode_entry(std::vector<std::uint8_t> stage,
+                                                     std::string_view path,
+                                                     std::uint16_t flags,
+                                                     std::span<const std::uint8_t> nonce,
+                                                     const content_digest& content_hash,
+                                                     std::uint64_t raw_size,
+                                                     std::span<const std::uint8_t> dictionary,
+                                                     std::span<const std::uint8_t> key)
+{
+	if ((flags & entry_flag_encrypted) != 0)
+	{
+		const std::vector<std::uint8_t> aad = build_entry_aad(path, content_hash);
+		stage = aead_decrypt(key, nonce, stage, aad);
+	}
+	if ((flags & entry_flag_zstd) != 0)
+	{
+		const std::span<const std::uint8_t> dict =
+			((flags & entry_flag_dict) != 0) ? dictionary : std::span<const std::uint8_t>{};
+		stage = zstd_decompress(stage, static_cast<std::size_t>(raw_size), dict);
+	}
+	if (hash_content(stage) != content_hash)
+	{
+		throw std::runtime_error(std::format("hba: content hash mismatch for {} (corrupt entry)", path));
+	}
+	return stage;
+}
+
 constexpr std::string_view dictionary_aad_text = "hba:dictionary:v1";
 
 [[nodiscard]] std::span<const std::uint8_t> dict_aad_span()
@@ -983,22 +1014,10 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 		data_reader.seek(data_physical_offset);
 		const auto payload = data_reader.get_bytes(static_cast<std::size_t>(record.stored_size));
 
-		// Reverse the on-disk pipeline: decrypt, then decompress.
-		std::vector<std::uint8_t> stage(payload.begin(), payload.end());
-		if ((record.entry_flags & entry_flag_encrypted) != 0)
-		{
-			const std::vector<std::uint8_t> aad = build_entry_aad(item.path, record.content_hash);
-			stage = aead_decrypt(key, record.nonce, stage, aad);
-		}
-		if ((record.entry_flags & entry_flag_zstd) != 0)
-		{
-			const std::span<const std::uint8_t> dict =
-				((record.entry_flags & entry_flag_dict) != 0)
-					? std::span<const std::uint8_t>(result.m_dictionary)
-					: std::span<const std::uint8_t>{};
-			stage = zstd_decompress(stage, static_cast<std::size_t>(record.raw_size), dict);
-		}
-		item.raw = std::move(stage);
+		// Reverse the on-disk pipeline (decrypt, then decompress) and verify content_hash.
+		item.raw = decode_entry(std::vector<std::uint8_t>(payload.begin(), payload.end()), item.path,
+		                        record.entry_flags, record.nonce, record.content_hash, record.raw_size,
+		                        result.m_dictionary, key);
 		item.content_hash = record.content_hash;
 		item.compress = (type != entry_type::audio);
 		item.stored_size = record.stored_size;
@@ -1295,19 +1314,8 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 		throw std::runtime_error(std::format("hba: read failed for {}", volume->file.string()));
 	}
 
-	if ((record.flags & entry_flag_encrypted) != 0)
-	{
-		const std::vector<std::uint8_t> aad = build_entry_aad(path, record.content_hash);
-		stage = aead_decrypt(m_key, record.nonce, stage, aad);
-	}
-	if ((record.flags & entry_flag_zstd) != 0)
-	{
-		const std::span<const std::uint8_t> dict =
-			((record.flags & entry_flag_dict) != 0) ? std::span<const std::uint8_t>(m_dictionary)
-			                                        : std::span<const std::uint8_t>{};
-		stage = zstd_decompress(stage, static_cast<std::size_t>(record.raw_size), dict);
-	}
-	return stage;
+	return decode_entry(std::move(stage), path, record.flags, record.nonce, record.content_hash,
+	                    record.raw_size, m_dictionary, m_key);
 }
 
 } // namespace hb::hba

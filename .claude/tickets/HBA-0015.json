@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0015",
+  "summary": "Spec silent on header offsets vs footer: hbacli rejects a flipped index_offset, hbacs reads through",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "xcheck",
+    "docs"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:19:26Z",
+  "updated": "2026-09-30T18:19:26Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/spec.md"
+    ],
+    "tickets": [
+      "HBA-0009"
+    ]
+  },
+  "body": "The two readers disagree on a corrupted header offset. With byte 100 of a general.hba copy flipped (inside `index_offset`), hbacli fails with `byte_reader::seek past end of buffer` (exit 1). hbacs opens it, verifies all 43 content hashes and extracts correct bytes, apparently because it locates sections through the footer. The header is not covered by any hash, and the spec does not say whether a reader must check the header's section offsets against the footer. No wrong data is returned by either tool.\n\n**Done when:** the spec states whether header offsets must agree with the footer (and what a reader does if they differ), and both implementations match that text.\n\nSource: test agent report on HBA-0009, 2026-09-30 (Debug and Release, measured).\n"
+}

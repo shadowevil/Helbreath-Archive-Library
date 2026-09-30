@@ -131,8 +131,12 @@ void write_file(const fs::path& path, std::span<const std::uint8_t> bytes)
 		throw std::runtime_error(std::format("cannot write {}", path.string()));
 	}
 	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	out.close();
 	if (out.fail())
 	{
+		// Never leave a partial file behind.
+		std::error_code ec;
+		fs::remove(path, ec);
 		throw std::runtime_error(std::format("write failed: {}", path.string()));
 	}
 }
@@ -382,20 +386,24 @@ int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, boo
 
 int cmd_extract(const fs::path& archive_path, const std::string& entry_path, const fs::path& out, key_span key)
 {
-	const archive arc = archive::open(archive_path, key);
-	const entry* item = arc.find(entry_path);
-	if (item == nullptr)
+	// Mount and decode only the requested entry. materialize() verifies content_hash and throws
+	// on a mismatch before any output file is created.
+	const archive arc = archive::mount(archive_path, key);
+	if (!arc.contains(entry_path))
 	{
 		std::cerr << std::format("not found: {}\n", entry_path);
 		return 1;
 	}
-	write_file(out, item->raw);
-	std::cout << std::format("extracted {} -> {} ({} bytes)\n", entry_path, out.string(), item->raw.size());
+	const std::vector<std::uint8_t> raw = arc.materialize(entry_path);
+	write_file(out, raw);
+	std::cout << std::format("extracted {} -> {} ({} bytes)\n", entry_path, out.string(), raw.size());
 	return 0;
 }
 
 int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_span key)
 {
+	// open() verifies every entry's content_hash before returning, so nothing is written unless
+	// the whole archive decodes clean.
 	const archive arc = archive::open(archive_path, key);
 	for (const entry* item : arc.entries())
 	{
@@ -492,20 +500,34 @@ int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 
 int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
 {
-	// open() validated the footer trailer hash and (for encrypted archives) every AEAD tag;
-	// here we re-hash each decoded payload and confirm it matches the stored content_hash.
-	const archive arc = archive::open(archive_path, key);
+	// mount() validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
+	// then decoded on its own: materialize() checks the AEAD tag and content_hash and throws on
+	// a failure, which is recorded against that entry so the scan reports every bad entry
+	// instead of stopping at the first (spec sect. 4). open() would fail the whole archive.
+	const archive arc = archive::mount(archive_path, key);
 	std::vector<std::string> bad;
+	std::vector<std::string> reasons;
 	for (const entry* item : arc.entries())
 	{
-		if (hb::hba::hash_content(item->raw) != item->content_hash)
+		try
+		{
+			(void)arc.materialize(item->path);
+		}
+		catch (const std::exception& error)
 		{
 			bad.push_back(item->path);
+			reasons.emplace_back(error.what());
 		}
 	}
 	if (as_json)
 	{
-		nlohmann::ordered_json out = {{"entries", arc.size()}, {"ok", bad.empty()}, {"mismatched", bad}};
+		nlohmann::ordered_json failures = nlohmann::ordered_json::array();
+		for (std::size_t i = 0; i < bad.size(); ++i)
+		{
+			failures.push_back({{"path", bad[i]}, {"error", reasons[i]}});
+		}
+		nlohmann::ordered_json out = {{"entries", arc.size()}, {"ok", bad.empty()}, {"mismatched", bad},
+		                              {"failures", failures}};
 		std::cout << out.dump(2) << '\n';
 		return bad.empty() ? 0 : 1;
 	}
@@ -514,10 +536,10 @@ int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
 		std::cout << std::format("OK - {} entries, trailer + all content hashes valid\n", arc.size());
 		return 0;
 	}
-	std::cout << std::format("FAIL - {} content hash mismatch(es):\n", bad.size());
-	for (const std::string& path : bad)
+	std::cout << std::format("FAIL - {} of {} entries failed verification:\n", bad.size(), arc.size());
+	for (std::size_t i = 0; i < bad.size(); ++i)
 	{
-		std::cout << std::format("  {}\n", path);
+		std::cout << std::format("  {}: {}\n", bad[i], reasons[i]);
 	}
 	return 1;
 }
@@ -820,6 +842,54 @@ int cmd_selftest()
 		ok = ok && span_ok && missing_detected;
 		std::cout << std::format("  spanned round trip: {} ({} parts), missing-part detected: {}\n",
 		                         span_ok ? "ok" : "FAIL", files.size(), missing_detected ? "ok" : "FAIL");
+	}
+
+	// 6) read-side content_hash check (spec sect. 4): flip one stored byte of a clear, uncompressed
+	// entry so every decode step still succeeds; open() and materialize() of that entry must throw,
+	// while its neighbours still materialize.
+	{
+		archive source;
+		entry victim = split_blob(1);
+		entry neighbour = split_blob(2);
+		const std::vector<std::uint8_t> victim_raw = victim.raw;
+		const std::vector<std::uint8_t> neighbour_raw = neighbour.raw;
+		source.add(std::move(victim));
+		source.add(std::move(neighbour));
+		source.save(temp, {});
+
+		std::vector<std::uint8_t> bytes = read_file(temp);
+		const auto marker = std::ranges::search(bytes, std::span<const std::uint8_t>(victim_raw.data(), 64));
+		bool corrupt_ok = !marker.empty();
+		if (corrupt_ok)
+		{
+			const auto at = static_cast<std::size_t>(marker.begin() - bytes.begin()) + 100;
+			bytes[at] ^= 0x01;
+			write_file(temp, bytes);
+
+			bool open_rejected = false;
+			try
+			{
+				(void)archive::open(temp, {});
+			}
+			catch (const std::exception& error)
+			{
+				open_rejected = std::string_view(error.what()).find("content hash mismatch") != std::string_view::npos;
+			}
+			const archive mounted = archive::mount(temp, {});
+			bool read_rejected = false;
+			try
+			{
+				(void)mounted.materialize(split_blob(1).path);
+			}
+			catch (const std::exception& error)
+			{
+				read_rejected = std::string_view(error.what()).find("content hash mismatch") != std::string_view::npos;
+			}
+			const bool neighbour_ok = mounted.materialize(split_blob(2).path) == neighbour_raw;
+			corrupt_ok = open_rejected && read_rejected && neighbour_ok;
+		}
+		ok = ok && corrupt_ok;
+		std::cout << std::format("  corrupt entry rejected on open + materialize: {}\n", corrupt_ok ? "ok" : "FAIL");
 	}
 
 	std::error_code ec;

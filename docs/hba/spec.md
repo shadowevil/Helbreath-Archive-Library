@@ -123,6 +123,13 @@ single blob (same data_offset/stored_size). AEAD additional-authenticated-data (
 is the entry's path bytes concatenated with content_hash, binding a ciphertext to its
 identity so blobs cannot be swapped between entries.
 
+Read-side check (MUST, every read path): after reversing the pipeline (decrypt, then
+decompress), a reader recomputes xxhash3-128 over the resulting raw bytes and compares it
+with content_hash. On a mismatch the read fails with an error and the bytes are NOT
+returned. This holds for clear and encrypted entries alike (the AEAD tag does not replace
+it), for a whole-archive open, a lazy or mounted per-entry read, and an extract. A verify
+operation reports every mismatching entry instead of stopping at the first.
+
 
 ## 5. Meta region (uncompressed, type-specific)
 

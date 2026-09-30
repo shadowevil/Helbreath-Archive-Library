@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0014",
+  "summary": "hbacs verify stops at the first bad entry and --json is not JSON (spec sect. 4 requires all mismatches)",
+  "status": "in_progress",
+  "severity": "medium",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    "bug",
+    "dotnet",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T18:19:25Z",
+  "updated": "2026-09-30T18:23:27Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hbatool/Hba.Cli/Program.cs"
+    ],
+    "tickets": [
+      "HBA-0009"
+    ]
+  },
+  "body": "`hbacs verify` stops at the first content-hash mismatch, and its `--json` output is not JSON. spec.md sect. 4 (Read-side check, added under HBA-0009) requires that \"A verify operation reports every mismatching entry instead of stopping at the first\".\n\nMeasured by the test agent, 2026-09-30, Debug and Release: on a copy of general.hba (43 entries) with two entries corrupted (`sprites/ui_screens/04`, `sprites/npc_portraits/00`), `hbacs verify bad.hba` prints only `error: content hash mismatch for 'sprites/npc_portraits/00' (stale or corrupt data)` and exits 1. `verify --json` prints the same text on stderr. The same happens with two tampered entries in an encrypted archive and two bad entries in a spanned set (minimaps.hba + .hbap1-4). hbacli, after HBA-0009, lists all of them: text `FAIL - N of M entries failed verification:` plus a `  <path>: <reason>` line each, and JSON `mismatched` plus `failures: [{path, error}]`.\n\n**Done when:** `hbacs verify` lists every failing entry (hash, AEAD or zstd failure) in text, and `--json` emits valid JSON with the same shape as hbacli's, verified on the three cases above in Debug and Release.\n\nSource: test agent report on HBA-0009, 2026-09-30.\n\n**Verified, 2026-09-30** (test agent, Debug and Release): hbacs verify lists every failing entry and `--json` parses with the same keys as hbacli, and its path lists equal hbacli's. Checked on a clear general.hba copy with 2 bad entries, an encrypted archive with 2 tampered entries, and the spanned minimaps set with a zstd failure and a hash failure. Intact archives give identical JSON in both tools. hbacs extract of a bad entry still exits 1 with no file.\n"
+}

@@ -52,8 +52,9 @@ public:
 	archive();
 
 	// Loads an existing .hba file. Throws std::runtime_error on a bad magic, a failed
-	// footer/trailer hash, or any truncation. key (32 bytes) is required to open an
-	// encrypted archive and ignored otherwise.
+	// footer/trailer hash, any truncation, or any entry whose decoded bytes do not match its
+	// content_hash (spec sect. 4 read-side check; one bad entry fails the whole open). key
+	// (32 bytes) is required to open an encrypted archive and ignored otherwise.
 	[[nodiscard]] static archive open(const std::filesystem::path& path,
 	                                  std::span<const std::uint8_t> key = {});
 
@@ -88,8 +89,10 @@ public:
 	                                   std::span<const std::uint8_t> key = {});
 
 	// Reads and decodes a single entry's payload from disk on demand. Returns empty if the path
-	// is absent. Only meaningful on a mounted() archive (a fully open()ed archive already holds
-	// every entry's .raw in memory).
+	// is absent. Throws std::runtime_error if the decoded bytes do not match the entry's
+	// content_hash (spec sect. 4 read-side check); unverified bytes are never returned. Only
+	// meaningful on a mounted() archive (a fully open()ed archive already holds every entry's
+	// .raw in memory).
 	[[nodiscard]] std::vector<std::uint8_t> materialize(std::string_view path) const;
 
 	// True when opened via mount() (lazy, file-backed) rather than open() (fully in memory).
