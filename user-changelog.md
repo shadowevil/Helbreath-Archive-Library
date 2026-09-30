@@ -1,6 +1,7 @@
-## Ticket system version 1.0.0 recorded
+## zstd level 9 is the writer default, and the level is no longer part of the format
 
 **Changed**
-- The project now records which version of the shared ticket system it runs.
+- Archives are saved at zstd level 9 by default instead of 19, so saves are 11-15x faster and archives about 8-10% larger.
+- The compression level is now documented as the writer's choice: an archive written at any level reads back in both libraries and both CLIs.
 
-Summary: The ticket board is on the first released version of the shared ticket system. (2026-09-30)
+Summary: Saving archives is much faster at a small cost in size, and existing archives read as before. (2026-09-30)

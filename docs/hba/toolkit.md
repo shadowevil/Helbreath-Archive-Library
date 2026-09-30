@@ -96,6 +96,10 @@ Human and JSON output modes (--json) for scripting and for me to parse. Commands
 - train-dict <archive>             (build/refresh the shared zstd dictionary)
 - xcheck <archive>                 (cross-impl: read with the other library, diff)
 
+zstd level: both writers default to **9** (`hb::hba::default_zstd_level`, `Format.ZstdLevel`).
+`hbacs` takes `--level N` on writing commands; `hbacli` always writes at the default. The level is
+not part of the format (spec.md sect. 3): any level reads back.
+
 "Extensive output" = per-entry sizes (raw / stored / ratio), dead-space accounting,
 dictionary hit stats, and structured verify results, so I can drive the whole format
 from the terminal and confirm both libraries agree.

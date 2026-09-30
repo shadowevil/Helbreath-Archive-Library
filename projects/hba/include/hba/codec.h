@@ -12,7 +12,7 @@
 namespace hb::hba
 {
 
-inline constexpr int default_zstd_level = 19; // assets are baked once; favour ratio
+inline constexpr int default_zstd_level = 9; // writer default; the level is not part of the format (spec.md sect. 3)
 
 // --- zstd ---------------------------------------------------------------------------
 

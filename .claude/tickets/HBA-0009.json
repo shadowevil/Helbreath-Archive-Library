@@ -1,0 +1,27 @@
+{
+  "id": "HBA-0009",
+  "summary": "C++ reader skips content_hash check on clear entries: hbacli extract writes corrupt bytes with exit 0",
+  "status": "open",
+  "severity": "high",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "bug",
+    "native",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T17:54:36Z",
+  "updated": "2026-09-30T17:54:41Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/src/archive.cpp:986",
+      "projects/hba/src/archive.cpp:1298"
+    ],
+    "tickets": [
+      "HBA-0008"
+    ]
+  },
+  "body": "The C++ reader does not verify `content_hash` on clear (unencrypted) entries. `archive::open` decrypts and decompresses each entry and copies `record.content_hash` without comparing it to `hash_content(item.raw)` (projects/hba/src/archive.cpp:986-1002, as of 2026-09-30). The mount read path does the same (archive.cpp:1298-1310). Only the `verify` command checks. Encrypted entries are covered by the AEAD tag, clear ones are not. This breaks the project rule \"content hashes are verified on read. Never weaken either.\" (CLAUDE.md). `Hba.Core` does check.\n\nReproduction (test agent, 2026-09-30, Debug and Release; measured). Take a copy of a clear level-9 archive (general.hba, 44 entries) and flip one data byte inside `sprites/ui_screens/04`'s blob, leaving a decodable zstd frame of the right raw size:\n\n| command | exit | result |\n|---|---|---|\n| `hbacli verify` | 1 | `FAIL - 1 content hash mismatch(es)` |\n| `hbacs extract <f> sprites/ui_screens/04 out.bin` | 1 | `content hash mismatch ... (stale or corrupt data)`, no file |\n| `hbacli extract <f> sprites/ui_screens/04 out.bin` | 0 | writes 8,294,400 wrong bytes (sha256 differs from the source) |\n| `hbacli extract-all` | 0 | `extracted 44 entries`, same corrupt file |\n\nSame on a level-19 archive, so it is not caused by HBA-0008. Not known: the cost of hashing each entry on the game's mount/load path (unmeasured), and whether the game wants that check there. That is a decision for the spec and the user.\n\n**Done when:** `hb::hba` open and the mount entry read compare the decoded bytes with the record's `content_hash` and raise an error on mismatch; `hbacli extract` / `extract-all` exit 1 and write no wrong bytes for the corrupted copy above; the per-read hash cost is measured in Debug and Release on the game's load path; and the spec states the read-side check.\n\nSource: test agent report on HBA-0008, 2026-09-30; code read by the PM, same day.\n"
+}

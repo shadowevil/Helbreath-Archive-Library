@@ -294,7 +294,7 @@ try
         {
             string client = args[1];
             string outRoot = args[2];
-            int level = int.TryParse(OptionValue(args, "--level"), out int lv) ? lv : 9;
+            int level = int.TryParse(OptionValue(args, "--level"), out int lv) ? lv : Format.ZstdLevel;
             int partMb = int.TryParse(OptionValue(args, "--part-mb"), out int pm) ? pm : 99;
             bool noSplit = args.Contains("--no-split");
             long partMax = noSplit ? long.MaxValue : (long)partMb * 1024 * 1024;

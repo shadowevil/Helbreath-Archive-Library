@@ -80,7 +80,7 @@ public static class Format
     public const ushort EntryFlagDict = 0x0004;
     public const ushort EntryFlagDead = 0x0008;
 
-    public const int ZstdLevel = 19; // must match hb::hba::default_zstd_level for cross-writes
+    public const int ZstdLevel = 9; // writer default; the level is not part of the format (spec.md sect. 3)
 
     public const int AeadKeySize = 32;
     public const int AeadNonceSize = 12;

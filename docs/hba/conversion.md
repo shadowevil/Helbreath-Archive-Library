@@ -15,8 +15,10 @@ toolkit"); companion docs are `spec.md` (byte layout, incl. spanning in section 
 - `<client-root>` - the client asset tree (`assets/client`), whose shipping payload is now
   the packed `.hba` set under `data/`.
 - `<out-root>` - archives are written to `<out-root>/data/`.
-- `--level N` - zstd compression level (default **9**). Level changes file size and pack
-  time only; it does NOT affect runtime decode speed.
+- `--level N` - zstd compression level (default **9**, `Format.ZstdLevel`). Level mostly trades
+  file size against pack time: on the client data, level 19 is 7.5-9.0% smaller than 9 but
+  packs 11-15x slower, and its archives decode slightly slower (Release verify 11-15% slower;
+  extract-to-disk shows no difference). Measured 2026-09-30 (HBA-0008).
 - `--part-mb N` - per-file size cap in MB (default **99**). Larger categories spill into
   sidecar parts (section 4).
 - `--no-split` - write each category as a single file regardless of size.

@@ -92,6 +92,9 @@ A sequence of blobs. Each blob is one entry's payload after the transform pipeli
          16-byte auth tag is APPENDED to the ciphertext
 
 stored_size in the entry record counts the on-disk bytes (compressed + tag if any).
+The zstd compression level is NOT part of the format: it is the writer's choice, is not
+recorded in the file, and a reader MUST decode a blob written at any level. (Non-normative:
+both toolkit writers, hb::hba and Hba.Core, default to level 9; the level may differ per save.)
 Blobs start on 16-byte boundaries; padding between blobs is undefined dead bytes.
 Dead space (superseded blobs after an update) is simply not referenced by any live
 entry and is reclaimed by compact (section 8).

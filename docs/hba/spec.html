@@ -183,7 +183,7 @@
     <tr><th>Entry record</th><td>80 bytes, fixed</td></tr>
     <tr><th>Footer</th><td>32 bytes at EOF</td></tr>
     <tr><th>Alignment</th><td>16-byte data blobs</td></tr>
-    <tr><th>Compression</th><td>zstd (level 19, optional shared dictionary)</td></tr>
+    <tr><th>Compression</th><td>zstd (any level, writer's choice; optional shared dictionary)</td></tr>
     <tr><th>Encryption</th><td>AES-256-GCM, optional, per entry</td></tr>
     <tr><th>Hashes</th><td>XXH3-64 (names), XXH3-128 (content)</td></tr>
     <tr><th>Reference impl</th><td class="mono">projects/hbatool/Hba.Core</td></tr>
@@ -268,7 +268,9 @@ in the footer points at its first byte.</p>
     <code>raw_size</code> is the original uncompressed, pre-encryption length.</li>
   <li>zstd is applied only when it actually shrinks the blob; if the compressed result is
     not smaller than the raw bytes, the raw bytes are stored and the <code>zstd</code> flag
-    is left clear. Compression level is <b>19</b> (must match the C++ default for cross-writes).</li>
+    is left clear. The compression level is <b>not</b> part of the format: it is the writer's
+    choice, is not recorded in the file, and a reader must decode a blob written at any level.
+    Both toolkit writers default to level 9 (non-normative).</li>
   <li>The <code>dict</code> flag is set only when a shared dictionary is present <i>and</i>
     the blob was zstd-compressed against it.</li>
   <li>Audio entries default to <i>no</i> compression (ogg is already entropy-coded); it can
@@ -486,7 +488,7 @@ returns wrong bytes.</p>
     <tr><td class="fn">FrameRecordSize</td><td class="fn">12</td></tr>
     <tr><td class="fn">DataAlignment</td><td class="fn">16</td></tr>
     <tr><td class="fn">FirstDataOffset</td><td class="fn">128</td></tr>
-    <tr><td class="fn">ZstdLevel</td><td class="fn">19</td></tr>
+    <tr><td class="fn">ZstdLevel</td><td class="fn">9 (writer default, not part of the format)</td></tr>
     <tr><td class="fn">AeadKeySize / NonceSize / TagSize</td><td class="fn">32 / 12 / 16</td></tr>
   </tbody>
 </table>
