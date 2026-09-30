@@ -44,6 +44,19 @@
            in-source pragmas (coding standards) -->
       <WarningLevel>Level1</WarningLevel>
       <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <!-- HBA-0029: Debug builds hash.cpp optimized anyway. The per-entry XXH3-128 content check
+           runs on every materialize, and unoptimized xxHash (/Od /RTC1 /JMC) hashed at ~1.9 GB/s
+           against ~15 GB/s in Release, which made Debug materialize 25-33% slower. Nobody steps
+           through xxHash; the debug CRT (/MDd) is kept so the lib still links into Debug
+           consumers, and the hash check itself is unchanged. Same settings as the zstd Debug
+           configuration (external\zstd\zstd.vcxproj); /Zi because /ZI (Edit-and-Continue) is
+           incompatible with /O2. -->
+      <Optimization Condition="'$(Configuration)'=='Debug'">MaxSpeed</Optimization>
+      <InlineFunctionExpansion Condition="'$(Configuration)'=='Debug'">AnySuitable</InlineFunctionExpansion>
+      <IntrinsicFunctions Condition="'$(Configuration)'=='Debug'">true</IntrinsicFunctions>
+      <BasicRuntimeChecks Condition="'$(Configuration)'=='Debug'">Default</BasicRuntimeChecks>
+      <SupportJustMyCode Condition="'$(Configuration)'=='Debug'">false</SupportJustMyCode>
+      <DebugInformationFormat Condition="'$(Configuration)'=='Debug'">ProgramDatabase</DebugInformationFormat>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
