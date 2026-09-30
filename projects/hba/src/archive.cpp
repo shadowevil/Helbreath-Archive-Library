@@ -4,17 +4,21 @@
 #include "hba/codec.h"
 
 #include "durable_file.h"
+#include "mounted_file.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -25,6 +29,19 @@ namespace
 {
 
 constexpr std::uint32_t empty_slot = 0xFFFFFFFFu;
+
+// mount() retries a set that changed under it this many times, this far apart (about 0.2 s in all).
+constexpr int mount_attempts = 5;
+constexpr std::chrono::milliseconds mount_retry_delay{50};
+
+// Thrown inside mount_once when the files it opened may not be one set: a volume's name no longer
+// holds the file it opened, or a sidecar is missing or of the wrong length. mount() retries these;
+// the last one reaches the caller as the std::runtime_error it is.
+class set_changed : public std::runtime_error
+{
+public:
+	using std::runtime_error::runtime_error;
+};
 
 [[nodiscard]] std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment)
 {
@@ -1318,32 +1335,45 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 
 archive archive::mount(const std::filesystem::path& path, std::span<const std::uint8_t> key)
 {
-	std::ifstream in(path, std::ios::binary | std::ios::ate);
-	if (!in)
+	// A save of a spanned set swaps its files one at a time (spec sect. 8, "Saving"), so a save
+	// that lands while this mount is opening the primary and then each sidecar can hand it old and
+	// new volumes. mount_once reports that as set_changed: a volume whose name no longer holds the
+	// file it opened, or a sidecar missing or of the wrong length. A save in progress settles within
+	// milliseconds, so those are retried; what persists is a genuinely incomplete set and fails with
+	// its own message. A mount never proceeds on a mixed set.
+	for (int attempt = 1;; ++attempt)
 	{
-		throw std::runtime_error(std::format("hba: cannot open {}", path.string()));
+		try
+		{
+			return mount_once(path, key);
+		}
+		catch (const set_changed&)
+		{
+			if (attempt >= mount_attempts)
+			{
+				throw;
+			}
+			std::this_thread::sleep_for(mount_retry_delay);
+		}
 	}
-	const std::streamoff end_pos = in.tellg();
-	if (end_pos < 0)
-	{
-		throw std::runtime_error(std::format("hba: cannot size {}", path.string()));
-	}
-	const std::uint64_t file_size = static_cast<std::uint64_t>(end_pos);
+}
+
+archive archive::mount_once(const std::filesystem::path& path, std::span<const std::uint8_t> key)
+{
+	// Every volume is opened once and held for the mount's lifetime, so the mount reads one
+	// snapshot even after the files are replaced by name (detail::mounted_file, HBA-0026).
+	auto primary = std::make_shared<const detail::mounted_file>(path);
+	const std::uint64_t file_size = primary->size();
 	if (file_size < header_size + footer_size)
 	{
 		throw std::runtime_error("hba: file too small to be an archive");
 	}
 
-	// Reads a byte range from the open primary file (structure only; never the bulk data).
+	// Reads a byte range from the primary (structure only; never the bulk data).
 	auto read_at = [&](std::uint64_t offset, std::size_t size) -> std::vector<std::uint8_t>
 	{
 		std::vector<std::uint8_t> buffer(size);
-		in.seekg(static_cast<std::streamoff>(offset));
-		in.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(size));
-		if (in.fail())
-		{
-			throw std::runtime_error(std::format("hba: read failed for {}", path.string()));
-		}
+		primary->read_at(offset, buffer);
 		return buffer;
 	};
 
@@ -1414,7 +1444,7 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 	const std::vector<raw_record> records = read_records(index_reader, entry_count);
 
 	// Volume map: volume 0 is the primary's data region [data_offset, trailer_offset).
-	result.m_volumes.push_back({path, h.data_offset, trailer_offset - h.data_offset, h.data_offset});
+	result.m_volumes.push_back({primary, h.data_offset, trailer_offset - h.data_offset, h.data_offset});
 	if (parts_len != 0)
 	{
 		const std::uint64_t parts_abs = trailer_end - parts_len;
@@ -1442,19 +1472,32 @@ archive archive::mount(const std::filesystem::path& path, std::span<const std::u
 			std::error_code ec;
 			if (!std::filesystem::exists(sidecar, ec))
 			{
-				throw std::runtime_error(std::format(
+				throw set_changed(std::format(
 					"hba: archive is split but data part '{}' is missing - all .hbapN parts must sit alongside the .hba",
 					sidecar.filename().string()));
 			}
-			const std::uint64_t actual = static_cast<std::uint64_t>(std::filesystem::file_size(sidecar, ec));
-			if (ec || actual != sidecar_len)
+			auto sidecar_file = std::make_shared<const detail::mounted_file>(sidecar);
+			if (sidecar_file->size() != sidecar_len)
 			{
-				throw std::runtime_error(std::format(
+				throw set_changed(std::format(
 					"hba: data part '{}' is the wrong size (expected {}, found {}) - the archive is corrupt or incomplete",
-					sidecar.filename().string(), sidecar_len, actual));
+					sidecar.filename().string(), sidecar_len, sidecar_file->size()));
 			}
-			result.m_volumes.push_back({sidecar, logical, sidecar_len, 0});
+			result.m_volumes.push_back({std::move(sidecar_file), logical, sidecar_len, 0});
 			logical += sidecar_len;
+		}
+
+		// Every volume is open. Each name must still hold the file opened under it, else a save
+		// swapped part of the set in between and these handles may mix two sets (see mount()).
+		for (const volume_ref& volume : result.m_volumes)
+		{
+			if (!volume.file->still_at_path())
+			{
+				throw set_changed(std::format(
+					"hba: {} was replaced while the set was being mounted (a save of it is in progress or was "
+					"interrupted); mount it again",
+					volume.file->path().string()));
+			}
 		}
 	}
 
@@ -1514,6 +1557,10 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 	{
 		return {};
 	}
+	if (!m_mounted)
+	{
+		return m_entries[it->second].raw; // open() verified it; there are no disk records to read
+	}
 	const lazy_record& record = m_records[it->second];
 
 	// Resolve the volume holding this logical offset (highest volume start <= the offset).
@@ -1529,18 +1576,10 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 	require_blob_in_volume(path, record.data_offset, record.stored_size, volume->logical_start, volume->byte_len);
 	const std::uint64_t physical = volume->phys_base + (record.data_offset - volume->logical_start);
 
-	std::ifstream in(volume->file, std::ios::binary);
-	if (!in)
-	{
-		throw std::runtime_error(std::format("hba: cannot open {}", volume->file.string()));
-	}
+	// Read through the handle the mount holds, not by name: the bytes come from the file this
+	// mount's index describes, even when the name has since been given to a newer save.
 	std::vector<std::uint8_t> stage(static_cast<std::size_t>(record.stored_size));
-	in.seekg(static_cast<std::streamoff>(physical));
-	in.read(reinterpret_cast<char*>(stage.data()), static_cast<std::streamsize>(record.stored_size));
-	if (in.fail())
-	{
-		throw std::runtime_error(std::format("hba: read failed for {}", volume->file.string()));
-	}
+	volume->file->read_at(physical, stage);
 
 	return decode_entry(std::move(stage), path, record.flags, record.nonce, record.content_hash,
 	                    record.raw_size, m_dictionary, m_key);

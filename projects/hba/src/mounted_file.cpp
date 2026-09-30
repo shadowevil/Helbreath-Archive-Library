@@ -1,0 +1,171 @@
+#include "mounted_file.h"
+
+#include <algorithm>
+#include <cstring>
+#include <format>
+#include <stdexcept>
+#include <string_view>
+
+// Win32 file IO for mounts: an overlapped read handle and positional reads. With codec.cpp and
+// durable_file.cpp, one of the Windows-only translation units in the library.
+#include <windows.h>
+
+namespace hb::hba::detail
+{
+
+namespace
+{
+
+constexpr std::size_t read_chunk = 1u << 30; // ReadFile takes a DWORD length
+
+// Which file a handle holds: the volume serial and the file id. FileIdInfo gives the 128-bit id
+// (unique on ReFS too); older or simpler file systems fall back to the 64-bit file index.
+struct file_identity
+{
+	std::uint64_t volume = 0;
+	std::array<std::uint8_t, 16> id{};
+};
+
+[[nodiscard]] bool identify(HANDLE handle, file_identity& out)
+{
+	FILE_ID_INFO info{};
+	if (GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info)))
+	{
+		out.volume = info.VolumeSerialNumber;
+		static_assert(sizeof(info.FileId.Identifier) == 16);
+		std::memcpy(out.id.data(), info.FileId.Identifier, out.id.size());
+		return true;
+	}
+	BY_HANDLE_FILE_INFORMATION basic{};
+	if (GetFileInformationByHandle(handle, &basic))
+	{
+		out.volume = basic.dwVolumeSerialNumber;
+		const std::uint64_t index = (static_cast<std::uint64_t>(basic.nFileIndexHigh) << 32) | basic.nFileIndexLow;
+		out.id.fill(0);
+		std::memcpy(out.id.data(), &index, sizeof(index));
+		return true;
+	}
+	return false;
+}
+
+// Owns a handle that is closed on scope exit (an event, or a short-lived file handle).
+class scoped_handle
+{
+public:
+	explicit scoped_handle(HANDLE handle) : m_handle(handle) {}
+	~scoped_handle()
+	{
+		if (m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(m_handle);
+		}
+	}
+	scoped_handle(const scoped_handle&) = delete;
+	scoped_handle& operator=(const scoped_handle&) = delete;
+
+	[[nodiscard]] HANDLE get() const { return m_handle; }
+
+private:
+	HANDLE m_handle;
+};
+
+[[noreturn]] void throw_read_failed(const std::filesystem::path& path, DWORD error)
+{
+	throw std::runtime_error(std::format("hba: read failed for {} (Win32 error {})", path.string(), error));
+}
+
+} // namespace
+
+mounted_file::mounted_file(const std::filesystem::path& path) : m_path(path), m_handle(INVALID_HANDLE_VALUE)
+{
+	// Read and delete sharing, no write sharing: see the header. Overlapped, so positional reads
+	// from several threads do not queue on the file object's lock the way a synchronous handle's do.
+	const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+	                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		const DWORD error = GetLastError();
+		throw std::runtime_error(std::format("hba: cannot open {} (Win32 error {}{})", path.string(), error,
+		                                     error == ERROR_SHARING_VIOLATION
+		                                         ? ", another process has it open for writing"
+		                                         : ""));
+	}
+	m_handle = handle;
+	LARGE_INTEGER size{};
+	if (!GetFileSizeEx(handle, &size))
+	{
+		const DWORD error = GetLastError();
+		CloseHandle(handle);
+		throw std::runtime_error(std::format("hba: cannot size {} (Win32 error {})", path.string(), error));
+	}
+	m_size = static_cast<std::uint64_t>(size.QuadPart);
+	file_identity identity;
+	m_identified = identify(handle, identity);
+	m_volume_serial = identity.volume;
+	m_file_id = identity.id;
+}
+
+mounted_file::~mounted_file()
+{
+	CloseHandle(static_cast<HANDLE>(m_handle));
+}
+
+void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) const
+{
+	if (out.empty())
+	{
+		return;
+	}
+	const HANDLE handle = static_cast<HANDLE>(m_handle);
+	// Each call waits on its own event: calls on other threads may be in flight on the same handle.
+	const scoped_handle done(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+	if (done.get() == nullptr)
+	{
+		throw_read_failed(m_path, GetLastError());
+	}
+	std::size_t total = 0;
+	while (total < out.size())
+	{
+		const DWORD want = static_cast<DWORD>(std::min(out.size() - total, read_chunk));
+		const std::uint64_t at = offset + total;
+		OVERLAPPED request{};
+		request.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+		request.OffsetHigh = static_cast<DWORD>(at >> 32);
+		request.hEvent = done.get();
+		if (!ReadFile(handle, out.data() + total, want, nullptr, &request) && GetLastError() != ERROR_IO_PENDING)
+		{
+			throw_read_failed(m_path, GetLastError());
+		}
+		DWORD got = 0;
+		if (!GetOverlappedResult(handle, &request, &got, TRUE))
+		{
+			throw_read_failed(m_path, GetLastError());
+		}
+		if (got != want)
+		{
+			throw std::runtime_error(std::format("hba: short read from {} ({} of {} bytes at offset {})",
+			                                     m_path.string(), got, want, at));
+		}
+		total += got;
+	}
+}
+
+bool mounted_file::still_at_path() const
+{
+	if (!m_identified)
+	{
+		return true; // no file id to compare: the callers' length checks still apply
+	}
+	// Attribute access only, which no sharing mode can refuse.
+	const scoped_handle probe(CreateFileW(m_path.c_str(), FILE_READ_ATTRIBUTES,
+	                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+	                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	if (probe.get() == INVALID_HANDLE_VALUE)
+	{
+		return false; // deleted, or replaced and not there yet
+	}
+	file_identity identity;
+	return identify(probe.get(), identity) && identity.volume == m_volume_serial && identity.id == m_file_id;
+}
+
+} // namespace hb::hba::detail

@@ -12,8 +12,8 @@
 #include <vector>
 
 // Win32 file IO for the atomic save: CreateFileW / WriteFile / FlushFileBuffers for the durable
-// write, and a replacing rename for the swap. With codec.cpp, one of the two Windows-only
-// translation units in the library.
+// write, and a replacing rename for the swap. With codec.cpp and mounted_file.cpp, one of the
+// Windows-only translation units in the library.
 #include <windows.h>
 
 namespace hb::hba::detail

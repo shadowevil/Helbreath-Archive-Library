@@ -11,9 +11,9 @@
 #include <format>
 #include <stdexcept>
 
-// Windows CNG (BCrypt) provides AES-256-GCM without a third-party crypto dependency. This and
-// durable_file.cpp (the atomic save's file IO) are the library's only Windows-only translation
-// units; everything else is portable.
+// Windows CNG (BCrypt) provides AES-256-GCM without a third-party crypto dependency. This,
+// durable_file.cpp (the atomic save's file IO) and mounted_file.cpp (a mount's held volumes) are
+// the library's only Windows-only translation units; everything else is portable.
 #include <windows.h>
 
 #include <bcrypt.h>

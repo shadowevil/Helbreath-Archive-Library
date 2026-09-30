@@ -1,7 +1,7 @@
 {
   "id": "HBA-0026",
   "summary": "A mounted archive is not a snapshot: after another process re-saves it, materialize reads the new file with the old index",
-  "status": "open",
+  "status": "in_progress",
   "severity": "medium",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T20:03:35Z",
-  "updated": "2026-09-30T20:03:35Z",
+  "updated": "2026-09-30T21:29:08Z",
   "links": {
     "commits": [],
     "files": [

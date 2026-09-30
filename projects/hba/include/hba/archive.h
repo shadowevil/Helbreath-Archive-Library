@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,6 +27,11 @@
 
 namespace hb::hba
 {
+
+namespace detail
+{
+class mounted_file; // a volume held open by a mount (src/mounted_file.h)
+}
 
 // Exactly one alternative is populated; its index maps 1:1 onto entry_type
 // (monostate = data, image_meta = image, spritesheet_meta = spritesheet, audio_meta = audio).
@@ -110,14 +116,30 @@ public:
 	// with the footer (spec sect. 10) / failed trailer hash / a missing or wrong-size sidecar.
 	// A mounted archive is read-only: save, save_split, train_dictionary, set_dictionary,
 	// set_encryption, add, put, remove and move throw std::runtime_error.
+	//
+	// A mount is a snapshot. It opens each file of the set once (the primary plus one handle per
+	// sidecar) and holds them until the last copy of the archive is destroyed; copies share the
+	// handles. The files are held with read and delete sharing but not write sharing, so:
+	// - a save of the same path, by another process or by this one, still replaces the files (the
+	//   toolkit writers' POSIX rename), and this mount keeps reading the files it opened, never
+	//   the new ones. Mount again to see the new contents. On a file system without POSIX rename
+	//   the save is refused instead, and the files stay as they are;
+	// - deleting the files by name succeeds, and the mount keeps reading them;
+	// - opening the files for writing in place (a copy over them, an editor) fails with a
+	//   sharing violation while they are mounted, and mount() fails if a file is already held
+	//   open for writing.
+	// A save that swaps the set's files while mount() is opening them is detected (each volume
+	// must still be the file its name holds once all are open) and mount() retries for about 0.2 s
+	// before failing with an error that says so.
 	[[nodiscard]] static archive mount(const std::filesystem::path& path,
 	                                   std::span<const std::uint8_t> key = {});
 
-	// Reads and decodes a single entry's payload from disk on demand. Returns empty if the path
-	// is absent. Throws std::runtime_error if the decoded bytes do not match the entry's
-	// content_hash (spec sect. 4 read-side check); unverified bytes are never returned. Only
-	// meaningful on a mounted() archive (a fully open()ed archive already holds every entry's
-	// .raw in memory).
+	// Reads and decodes a single entry's payload on demand, from the files the mount holds.
+	// Returns empty if the path is absent. Throws std::runtime_error if the decoded bytes do not
+	// match the entry's content_hash (spec sect. 4 read-side check); unverified bytes are never
+	// returned. Safe to call from several threads at once on one archive; their reads run in
+	// parallel. On a fully open()ed archive it returns a copy of the entry's .raw, which open()
+	// already verified.
 	[[nodiscard]] std::vector<std::uint8_t> materialize(std::string_view path) const;
 
 	// True when opened via mount() (lazy, file-backed) rather than open() (fully in memory).
@@ -163,10 +185,13 @@ public:
 private:
 	void rebuild_index();
 
+	// One attempt at mount(); mount() retries it when a save swaps the set's files meanwhile.
+	[[nodiscard]] static archive mount_once(const std::filesystem::path& path, std::span<const std::uint8_t> key);
+
 	// One physical volume of a (possibly spanned) archive, for logical->file resolution.
 	struct volume_ref
 	{
-		std::filesystem::path file;      // the primary .hba or a .hbapN sidecar
+		std::shared_ptr<const detail::mounted_file> file; // the primary .hba or a .hbapN sidecar, held open
 		std::uint64_t logical_start = 0; // where this volume begins in the logical data stream
 		std::uint64_t byte_len = 0;      // volume byte length
 		std::uint64_t phys_base = 0;     // physical offset of logical_start within `file`

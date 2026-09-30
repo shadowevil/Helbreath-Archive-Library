@@ -1241,6 +1241,81 @@ int cmd_selftest()
 		ok = ok && atomic_ok && sweep_ok && held_ok && midway_ok;
 	}
 
+	// 11) a mount is a snapshot (HBA-0026): it holds its volumes open with delete sharing, so a save
+	// over the same path (here by this process; another process meets the same sharing rules)
+	// replaces the files, and the mount keeps reading the set it opened, entry for entry. For a
+	// spanned set the new save first drops sidecars (the sweep deletes held ones), then a third save
+	// reuses those names. Writing into a mounted file in place is refused. A fresh mount sees the
+	// newest save. materialize() on an open()ed archive returns the verified in-memory payload.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_snapshot.hba";
+		const auto matches = [](const archive& reader, const archive& expected)
+		{
+			if (reader.size() != expected.size())
+			{
+				return false;
+			}
+			for (const entry* original : expected.entries())
+			{
+				if (reader.materialize(original->path) != original->raw)
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+		archive first;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			first.add(split_blob(i));
+		}
+		archive smaller; // every blob moves and the set shrinks to fewer sidecars
+		for (int i = 1; i < split_blob_count / 2; ++i)
+		{
+			entry changed = split_blob(i);
+			changed.raw.front() ^= 0xFF;
+			smaller.add(std::move(changed));
+		}
+		archive larger = first; // back to the first set's sidecar count, and one more entry
+		larger.put(split_blob(split_blob_count));
+
+		const auto first_files = first.save_split(base, 4ull * 1024 * 1024, {});
+		bool snapshot_ok = first_files.size() >= 3;
+		{
+			const archive mounted = archive::mount(base, {});
+			const archive copy = mounted; // shares the held files
+			const auto smaller_files = smaller.save_split(base, 4ull * 1024 * 1024, {});
+			std::error_code ec;
+			snapshot_ok = snapshot_ok && smaller_files.size() < first_files.size() &&
+			              !fs::exists(first_files.back(), ec); // the held last sidecar was swept
+			snapshot_ok = snapshot_ok && matches(mounted, first) && matches(archive::mount(base, {}), smaller);
+			const auto larger_files = larger.save_split(base, 4ull * 1024 * 1024, {});
+			snapshot_ok = snapshot_ok && larger_files.size() >= first_files.size() && matches(copy, first) &&
+			              matches(archive::mount(base, {}), larger);
+
+			std::ofstream in_place(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+			const bool fresh_refused = !in_place.is_open();
+			in_place.close();
+			const archive held = archive::mount(base, {});
+			std::ofstream held_in_place(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+			snapshot_ok = snapshot_ok && !fresh_refused && !held_in_place.is_open();
+		}
+		std::ofstream released(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+		snapshot_ok = snapshot_ok && released.is_open(); // the last mount is gone: its handles closed
+		released.close();
+
+		const archive full = archive::open(base, {});
+		snapshot_ok = snapshot_ok && matches(full, larger);
+		for (int v = 0; v < 16; ++v)
+		{
+			std::error_code ec;
+			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+		}
+		ok = ok && snapshot_ok;
+		std::cout << std::format("  mount is a snapshot across replacing saves, in-place writes refused: {}\n",
+		                         snapshot_ok ? "ok" : "FAIL");
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
