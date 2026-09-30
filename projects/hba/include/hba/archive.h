@@ -70,7 +70,8 @@ public:
 
 	// Writes a clean .hba file (no dead space). key (32 bytes) is required when encryption
 	// is set (see set_encryption) and ignored otherwise. Throws on IO failure, and on a
-	// mounted() archive (read-only: its payloads are not in memory).
+	// mounted() archive (read-only: its payloads are not in memory). Atomic per file; see
+	// save_split.
 	void save(const std::filesystem::path& path, std::span<const std::uint8_t> key = {}) const;
 
 	// Writes the archive across as many files as needed so no single file exceeds
@@ -80,6 +81,15 @@ public:
 	// are required to reopen the archive. When the whole archive fits, this writes a single
 	// ordinary .hba (byte-identical to save) and deletes any stale sidecars. Returns the files
 	// written (primary first). Throws on a mounted() archive. See spec section 11.
+	// save and save_split never write an existing file in place (spec sect. 8, "Saving"): each
+	// file is written to a sibling <file>.tmp, flushed and re-read, then renamed over its final
+	// name, so a crash or kill leaves each file complete-old or complete-new (per file: a spanned
+	// set can end up mixed, which reads detect, never misread). The rename fails, leaving the
+	// file untouched, while another process holds it open without FILE_SHARE_DELETE. A failure
+	// before the first swap deletes the .tmp files and changes nothing. A failure after a swap
+	// keeps the remaining .tmp files (they are the complete new volumes) and the exception message
+	// names each final file still waiting for its .tmp; renaming each over its final name finishes
+	// the new set.
 	std::vector<std::filesystem::path> save_split(const std::filesystem::path& path,
 	                                              std::uint64_t part_max_bytes,
 	                                              std::span<const std::uint8_t> key = {}) const;

@@ -529,10 +529,11 @@ public sealed class Archive
         file.PutU32((uint)partsLen); // footer reserved := parts-table length (0 => single file)
         file.PutBytes(Format.Magic);
 
-        // Two-phase commit: every volume is first written to a sibling ".tmp" and flushed to the
-        // device, then each tmp is atomically swapped over its final name. Each final path therefore
-        // holds either the complete old file or the complete new file - never a torn write, never a
-        // stale file with a touched mtime.
+        // Two-phase commit: every volume is first written to a sibling ".tmp", flushed to the device
+        // and read back, then each tmp is swapped over its final name in one replacing rename
+        // (DurableFile.Swap). Each final path therefore holds either the complete old file or the
+        // complete new file - never a torn write, never a stale file with a touched mtime, never
+        // (unlike File.Replace) a missing one.
         //
         // Scope of that guarantee, precisely:
         // - It covers process death (kill / crash), which is what the rename buys us. It is NOT a
@@ -544,11 +545,17 @@ public sealed class Archive
         //   is written with a fresh index, and the per-entry content hash is verified on decode in
         //   Open's lazy loader, so a stale part fails loudly. A mixed set whose part lengths differ
         //   is rejected outright at open time by the parts-table length check.
+        //
+        // Failure handling follows the same line. Before the first swap nothing final has changed,
+        // so every ".tmp" this save created is removed. Once a swap has happened the ".tmp" files
+        // still waiting are the only copy of the new volumes, so they are kept and the error names
+        // each final file they belong to (renaming each over its final name completes the set).
         var written = new List<string> { basePath };
         var swaps = new List<(string Final, string Tmp)> { (basePath, basePath + ".tmp") };
+        int swapped = 0;
         try
         {
-            WriteDurable(basePath + ".tmp", file.ToArray());
+            DurableFile.Write(basePath + ".tmp", file.ToArray());
 
             ulong sidecarStart = ends[0];
             for (int v = 1; v < volumeCount; v++)
@@ -562,26 +569,45 @@ public sealed class Archive
                 }
                 w.PadUntil(ends[v] - sidecarStart);
                 string sidecar = basePath + "p" + v;
-                WriteDurable(sidecar + ".tmp", w.ToArray());
+                // Registered for cleanup BEFORE it is written, so a write that fails part-way
+                // does not leave its ".tmp" behind.
                 swaps.Add((sidecar, sidecar + ".tmp"));
+                DurableFile.Write(sidecar + ".tmp", w.ToArray());
                 written.Add(sidecar);
                 sidecarStart = ends[v];
             }
 
-            foreach (var (final, tmp) in swaps) SwapDurable(tmp, final);
-        }
-        catch
-        {
-            foreach (var (_, tmp) in swaps)
+            foreach (var (final, tmp) in swaps)
             {
-                try { File.Delete(tmp); } catch { /* best effort; a leftover .tmp is inert */ }
+                DurableFile.Swap(tmp, final);
+                swapped++;
             }
-            throw;
+        }
+        catch (Exception ex)
+        {
+            if (swapped == 0)
+            {
+                foreach (var (_, tmp) in swaps)
+                {
+                    try { File.Delete(tmp); } catch { /* best effort; a leftover .tmp is inert */ }
+                }
+                throw;
+            }
+
+            // Mid-sequence: keep the remaining ".tmp" files and say which finals still wait for one.
+            var waiting = swaps.Skip(swapped).Where(s => File.Exists(s.Tmp))
+                .Select(s => $"{s.Final} (complete new contents in {s.Tmp})");
+            throw new IOException(
+                $"save of {basePath} failed after {swapped} of {swaps.Count} files were swapped, so the set on disk mixes old and new volumes " +
+                $"({ex.Message}). The remaining new volumes were kept: rename each .tmp over its final name to complete the new set. " +
+                $"Still waiting: {string.Join("; ", waiting)}",
+                ex);
         }
 
         // Sweep away any sidecars left by a previous, larger split of this archive, plus any ".tmp"
-        // volumes orphaned by an earlier save that was killed between writing and swapping (the
-        // in-flight cleanup below only runs for exceptions, never for a kill).
+        // siblings of it orphaned by an earlier save that was killed or failed after its first swap
+        // (the failure path keeps those on purpose). This save's own ".tmp" files are already
+        // swapped away, so what is found here belongs to no set.
         for (int v = volumeCount; ; v++)
         {
             string stale = basePath + "p" + v;
@@ -595,28 +621,6 @@ public sealed class Archive
         }
 
         return written;
-    }
-
-    // Writes bytes to path and does not return until they are physically flushed to the device
-    // (Flush(true) = FlushFileBuffers), so the subsequent swap can never expose a partial file.
-    private static void WriteDurable(string path, byte[] bytes)
-    {
-        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-        fs.Write(bytes, 0, bytes.Length);
-        fs.Flush(flushToDisk: true);
-    }
-
-    // Atomically replaces final with tmp: ReplaceFile when the target exists, else a plain rename.
-    private static void SwapDurable(string tmp, string final)
-    {
-        if (File.Exists(final))
-        {
-            File.Replace(tmp, final, destinationBackupFileName: null, ignoreMetadataErrors: true);
-        }
-        else
-        {
-            File.Move(tmp, final);
-        }
     }
 
     // Writes a single-file .hba. This is exactly SaveSplit with an unbounded part size (which

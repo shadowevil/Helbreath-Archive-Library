@@ -1080,6 +1080,167 @@ int cmd_selftest()
 		std::cout << std::format("  record sizes checked before allocating: {}\n", sizes_ok ? "ok" : "FAIL");
 	}
 
+	// 10) saves are atomic per file (spec sect. 8, "Saving"). A save that fails part-way (sidecar
+	// 2's temp name is blocked by a directory) leaves every volume byte-identical and no .tmp
+	// behind. A later save sweeps orphaned temps and stale sidecars. A reader holding the file
+	// without FILE_SHARE_DELETE (std::ifstream) makes the swap fail, and the file is unchanged.
+	// Such a failure before the first swap leaves no .tmp at all; one after it (a held sidecar)
+	// keeps the remaining .tmp files, names them in the error, and renaming them by hand finishes
+	// the new set.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_atomic.hba";
+		const auto temp_of = [](fs::path file) { return file += ".tmp"; };
+		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
+		archive source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		const auto files = source.save_split(base, 4ull * 1024 * 1024, {});
+		std::vector<std::vector<std::uint8_t>> before;
+		for (const auto& file : files)
+		{
+			before.push_back(read_file(file));
+		}
+
+		bool atomic_ok = files.size() >= 3;
+		std::error_code ec;
+		const fs::path blocker = temp_of(part_of(2));
+		fs::create_directory(blocker, ec);
+		archive changed = source;
+		changed.put(split_blob(split_blob_count)); // an extra entry: every volume would change
+		bool failed = false;
+		try
+		{
+			(void)changed.save_split(base, 4ull * 1024 * 1024, {});
+		}
+		catch (const std::exception&)
+		{
+			failed = true;
+		}
+		atomic_ok = atomic_ok && failed && fs::is_directory(blocker, ec); // not ours: left alone
+		for (std::size_t i = 0; i < files.size() && atomic_ok; ++i)
+		{
+			const fs::path file_temp = temp_of(files[i]);
+			atomic_ok = read_file(files[i]) == before[i] && (file_temp == blocker || !fs::exists(file_temp, ec));
+		}
+		fs::remove(blocker, ec);
+		std::cout << std::format("  failed save leaves the old set intact, no .tmp: {}\n", atomic_ok ? "ok" : "FAIL");
+
+		// Orphans a killed save would leave: the primary's and sidecar 1's temps, a temp past the
+		// last sidecar, and a stale sidecar past that. The next save removes all four.
+		const int next = static_cast<int>(files.size());
+		const std::vector<fs::path> orphans{temp_of(base), temp_of(part_of(1)), temp_of(part_of(next)), part_of(next + 1)};
+		for (const fs::path& orphan : orphans)
+		{
+			write_file(orphan, std::vector<std::uint8_t>{'j', 'u', 'n', 'k'});
+		}
+		const auto saved = source.save_split(base, 4ull * 1024 * 1024, {});
+		bool sweep_ok = saved.size() == files.size() && archive::open(base, {}).size() == source.size();
+		for (const fs::path& orphan : orphans)
+		{
+			sweep_ok = sweep_ok && !fs::exists(orphan, ec);
+		}
+		std::cout << std::format("  next save sweeps orphaned .tmp and stale sidecars: {}\n", sweep_ok ? "ok" : "FAIL");
+
+		// A reader without FILE_SHARE_DELETE blocks the swap: the save throws (after its retries),
+		// the file keeps its old bytes, and its .tmp is gone. Once the reader closes, it succeeds.
+		const std::vector<std::uint8_t> primary_before = read_file(base);
+		bool held_ok = false;
+		{
+			std::ifstream reader(base, std::ios::binary);
+			try
+			{
+				(void)changed.save_split(base, 4ull * 1024 * 1024, {});
+			}
+			catch (const std::exception& error)
+			{
+				held_ok = std::string_view(error.what()).find("cannot replace") != std::string_view::npos;
+			}
+		}
+		held_ok = held_ok && read_file(base) == primary_before;
+		for (const auto& file : files)
+		{
+			held_ok = held_ok && !fs::exists(temp_of(file), ec); // failed before the first swap: no .tmp
+		}
+		const auto after = changed.save_split(base, 4ull * 1024 * 1024, {});
+		held_ok = held_ok && archive::open(base, {}).size() == changed.size();
+		std::cout << std::format("  reader holding the file: save refused, file unchanged: {}\n", held_ok ? "ok" : "FAIL");
+
+		// A sidecar held open without FILE_SHARE_DELETE fails the save AFTER the primary's swap. The
+		// remaining .tmp files are then the only copy of the new set: they must survive, the error
+		// must name each file still waiting, and renaming each over its final name must give a set
+		// that opens, verifies and is byte-identical to what a clean save writes.
+		bool midway_ok = after.size() >= 3;
+		{
+			archive intended = changed;
+			intended.put(split_blob(split_blob_count + 1));
+			const fs::path reference = fs::temp_directory_path() / "hba_selftest_atomic_ref.hba";
+			const auto reference_files = intended.save_split(reference, 4ull * 1024 * 1024, {});
+			std::vector<std::vector<std::uint8_t>> expected;
+			for (const auto& file : reference_files)
+			{
+				expected.push_back(read_file(file));
+			}
+			midway_ok = midway_ok && reference_files.size() == after.size();
+
+			std::string message;
+			bool threw = false;
+			{
+				std::ifstream held_sidecar(part_of(1), std::ios::binary);
+				try
+				{
+					(void)intended.save_split(base, 4ull * 1024 * 1024, {});
+				}
+				catch (const std::exception& error)
+				{
+					threw = true;
+					message = error.what();
+				}
+			}
+			midway_ok = midway_ok && threw;
+			midway_ok = midway_ok && !fs::exists(temp_of(base), ec); // swapped: its .tmp is the file now
+			midway_ok = midway_ok && read_file(base) == expected[0]; // the primary is already the new one
+			for (std::size_t i = 1; i < after.size() && midway_ok; ++i)
+			{
+				const fs::path waiting = temp_of(after[i]);
+				midway_ok = fs::exists(waiting, ec) && message.find(waiting.string()) != std::string::npos &&
+				            message.find(after[i].string()) != std::string::npos;
+			}
+			bool mixed_refused = false;
+			try
+			{
+				(void)archive::open(base, {});
+			}
+			catch (const std::exception&)
+			{
+				mixed_refused = true; // new primary over an old sidecar: a reader rejects it
+			}
+			midway_ok = midway_ok && mixed_refused;
+			for (std::size_t i = 1; i < after.size(); ++i)
+			{
+				fs::rename(temp_of(after[i]), after[i], ec); // finish the set by hand
+			}
+			for (std::size_t i = 0; i < after.size() && midway_ok; ++i)
+			{
+				midway_ok = read_file(after[i]) == expected[i] && !fs::exists(temp_of(after[i]), ec);
+			}
+			midway_ok = midway_ok && archive::open(base, {}).size() == intended.size();
+			for (const auto& file : reference_files)
+			{
+				fs::remove(file, ec);
+			}
+		}
+		std::cout << std::format("  failed after the first swap: .tmp kept and named, rename finishes the set: {}\n",
+		                         midway_ok ? "ok" : "FAIL");
+
+		for (const auto& file : after)
+		{
+			fs::remove(file, ec);
+		}
+		ok = ok && atomic_ok && sweep_ok && held_ok && midway_ok;
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");

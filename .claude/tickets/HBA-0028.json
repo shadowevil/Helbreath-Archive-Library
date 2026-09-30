@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0028",
+  "summary": "An interrupted spanned save leaves a mixed set that no tool can open or finish; add a checked roll-forward",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T20:38:13Z",
+  "updated": "2026-09-30T21:04:04Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "docs/hba/spec.md"
+    ],
+    "tickets": [
+      "HBA-0017"
+    ]
+  },
+  "body": "A spanned save interrupted between its per-file swaps (a kill, or a swap failing because another process holds a sidecar without delete sharing) leaves a mixed set: every file is whole, but it is a mix of old and new volumes. Both readers reject such a set (section 11 lengths, content hashes) and neither can open it, so no tool can re-save it. Measured by the dotnet agent, 2026-09-30, Release: 43 mixed sets out of 75 spanned kills, all rejected, none torn. As of HBA-0017 the remaining complete `.tmp` files are kept and the error names them (spec.md sect. 8), and renaming them by hand completes the new set (done by hand in 14 cases). Neither library finishes the set automatically.\n\n**Done when:** a documented way to finish an interrupted set exists, for example a `repair`/`finish-save` command in both CLIs or a roll-forward at the next save, that swaps in the surviving `.tmp` files only after checking they form a complete, verifying set. The spec says who may do it (never a plain reader), and a kill-test reproduction shows it recovers.\n\nSource: dotnet agent report on HBA-0017, 2026-09-30.\n\n**Verification note, 2026-09-30 (test agent):** on a mixed set, `verify` in both CLIs says only \"data part 's.hbapK' is the wrong size ... corrupt or incomplete\", with no hint that `<file>.tmp` siblings can finish the set. The wording should point at them once roll-forward exists.\n"
+}

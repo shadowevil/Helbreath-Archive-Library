@@ -3,6 +3,8 @@
 #include "hba/byte_io.h"
 #include "hba/codec.h"
 
+#include "durable_file.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <format>
@@ -333,20 +335,6 @@ struct prepared_entry
 	std::filesystem::path result = base;
 	result += ("p" + std::to_string(index));
 	return result;
-}
-
-void write_file(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes)
-{
-	std::ofstream out(path, std::ios::binary | std::ios::trunc);
-	if (!out)
-	{
-		throw std::runtime_error(std::format("hba: cannot write {}", path.string()));
-	}
-	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-	if (out.fail())
-	{
-		throw std::runtime_error(std::format("hba: write failed for {}", path.string()));
-	}
 }
 
 // A mount()ed archive holds no payloads and keeps per-entry disk records parallel to its
@@ -1008,40 +996,110 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 	file.put_u32(static_cast<std::uint32_t>(parts_len)); // footer reserved := parts-table length
 	file.put_bytes(magic);
 
-	write_file(path, file.data());
+	// Two-phase save (spec sect. 8, "Saving"): every volume is first written in full to a sibling
+	// "<file>.tmp", flushed to the device and re-read against the bytes in memory
+	// (detail::write_durable). Only when all of them are proven is each swapped over its final
+	// name by one atomic rename (detail::swap_durable). An existing file is never written in
+	// place, so each final path holds either its complete old contents or its complete new ones.
+	//
+	// Scope of that guarantee, precisely:
+	// - It covers process death (crash, kill). It is not a power-loss guarantee: the contents are
+	//   flushed to the device, but the directory entry the rename changes is not, so a power cut
+	//   can still lose the last swap.
+	// - It is per file. A spanned set is swapped one volume at a time (primary first), so a kill
+	//   between two swaps can leave old and new volumes mixed. That is detected, never misread:
+	//   open() and mount() check every sidecar's length against the primary's parts table (spec
+	//   sect. 11), and every read checks each entry's content hash (spec sect. 4).
+	// - A failure BEFORE the first swap (a write or its re-read proof, or the first swap itself)
+	//   deletes the .tmp files this save created and leaves every final path as it was. A failure
+	//   AFTER a swap has happened must not delete the remaining .tmp files: they are complete and
+	//   flushed, and with the earlier volumes already replaced they are the only copy of the new
+	//   set, so deleting them would destroy both sets. They are kept, and the error names each
+	//   final file still waiting for its .tmp (renaming each over its final name completes the new
+	//   set). A kill leaves its .tmp files behind too; they are inert (readers ignore them), and
+	//   the next successful save of the set overwrites or sweeps them.
 	std::vector<std::filesystem::path> written{path};
-
-	// Sidecar data files: <path>p1, <path>p2, ...
-	std::uint64_t sidecar_start = ends[0];
-	for (std::size_t v = 1; v < volume_count; ++v)
+	std::vector<std::filesystem::path> temps{detail::temp_path_for(path)}; // parallel to written
+	std::size_t swapped = 0; // files already swapped into place
+	const auto discard_temps = [&temps]
 	{
-		byte_writer sidecar;
-		for (std::size_t i = 0; i < count; ++i)
+		for (const std::filesystem::path& temp : temps)
 		{
-			if (data_offsets[i] < sidecar_start || data_offsets[i] >= ends[v])
-			{
-				continue;
-			}
-			sidecar.pad_until(data_offsets[i] - sidecar_start);
-			sidecar.put_bytes(prep[i].blob);
+			detail::remove_file_quietly(temp);
 		}
-		sidecar.pad_until(ends[v] - sidecar_start);
-		const std::filesystem::path sidecar_file = sidecar_path(path, static_cast<int>(v));
-		write_file(sidecar_file, sidecar.data());
-		written.push_back(sidecar_file);
-		sidecar_start = ends[v];
+	};
+	try
+	{
+		detail::write_durable(temps.back(), file.data());
+
+		// Sidecar data files: <path>p1, <path>p2, ...
+		std::uint64_t sidecar_start = ends[0];
+		for (std::size_t v = 1; v < volume_count; ++v)
+		{
+			byte_writer sidecar;
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				if (data_offsets[i] < sidecar_start || data_offsets[i] >= ends[v])
+				{
+					continue;
+				}
+				sidecar.pad_until(data_offsets[i] - sidecar_start);
+				sidecar.put_bytes(prep[i].blob);
+			}
+			sidecar.pad_until(ends[v] - sidecar_start);
+			const std::filesystem::path sidecar_file = sidecar_path(path, static_cast<int>(v));
+			written.push_back(sidecar_file);
+			temps.push_back(detail::temp_path_for(sidecar_file));
+			detail::write_durable(temps.back(), sidecar.data());
+			sidecar_start = ends[v];
+		}
+
+		for (; swapped < written.size(); ++swapped)
+		{
+			detail::swap_durable(temps[swapped], written[swapped]);
+		}
+	}
+	catch (const std::exception& error)
+	{
+		if (swapped == 0)
+		{
+			discard_temps();
+			throw;
+		}
+		// The set is mixed and the remaining .tmp files are its new volumes: keep them, say where.
+		std::string waiting;
+		for (std::size_t i = swapped; i < written.size(); ++i)
+		{
+			waiting += std::format("\n  {} is waiting for {}", written[i].string(), temps[i].string());
+		}
+		throw std::runtime_error(std::format(
+			"{}\nhba: the save is incomplete: {} of {} files were replaced, so the set is mixed. The complete "
+			"new files were kept; rename each .tmp over its final name to finish the new set:{}",
+			error.what(), swapped, written.size(), waiting));
+	}
+	catch (...)
+	{
+		if (swapped == 0)
+		{
+			discard_temps();
+		}
+		throw;
 	}
 
-	// Sweep away any sidecars left by a previous, larger split of this archive.
+	// Sweep away sidecars left by a previous, larger split of this archive, plus the .tmp volumes
+	// an earlier save orphaned when it was killed between writing and swapping them (the cleanup
+	// above runs on a failure, never on a kill). Stops at the first index with neither.
 	for (int v = static_cast<int>(volume_count);; ++v)
 	{
 		const std::filesystem::path stale = sidecar_path(path, v);
+		const std::filesystem::path stale_temp = detail::temp_path_for(stale);
 		std::error_code ec;
-		if (!std::filesystem::exists(stale, ec))
+		if (!std::filesystem::exists(stale, ec) && !std::filesystem::exists(stale_temp, ec))
 		{
 			break;
 		}
-		std::filesystem::remove(stale, ec);
+		detail::remove_file_quietly(stale);
+		detail::remove_file_quietly(stale_temp);
 	}
 
 	return written;

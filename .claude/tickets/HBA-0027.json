@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0027",
+  "summary": "hbacli mutations on a spanned set rewrite it as one file and drop the sidecars",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "bug",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T20:03:36Z",
+  "updated": "2026-09-30T21:04:04Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/cli/main.cpp"
+    ],
+    "tickets": [
+      "HBA-0017"
+    ]
+  },
+  "body": "`hbacli add`, `remove`, `move`, `compact` and `train-dict` call `archive::save()`, which rewrites a spanned set as one file and deletes its sidecars. For example, a command on `minimaps.hba` (about 450 MB over a primary and 4 `.hbapK` sidecars, split at 99 MB) would produce one file of about 450 MB, breaking the size cap the set was split for. These commands should keep the set's `part_size_bytes` (from the parts table) through `save_split`. Found by the native agent reading main.cpp, 2026-09-30; not reproduced on a real set.\n\n**Done when:** a mutation on a spanned set keeps it spanned at its recorded part size, both CLIs agree (check whether hbacs add/remove do the same), and the harness or a hand check covers it.\n\nSource: native agent report on HBA-0017, 2026-09-30.\n\n**2026-09-30 (test agent, HBA-0017 pass):** confirmed on both CLIs: `add` on an 8-file spanned set writes one file and sweeps the sidecars (hbacs too, not only hbacli). 24 kills per CLI all verified.\n"
+}

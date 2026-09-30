@@ -212,6 +212,22 @@ name_hash is xxhash3-64 of the path bytes.
 Concurrency: many readers may mmap a file at once. A writer takes exclusive access
 (append + atomic trailer rewrite); readers open a consistent snapshot via the footer.
 
+Saving (writer practice, not part of the bytes; both toolkit writers do this): a save never
+writes into an existing archive file in place. Each output file (the primary, and each
+sidecar name.hbapK) is written in full to a sibling "<file>.tmp", flushed to the device,
+and only then swapped over its final name (replace when the target exists, else rename).
+Each final path therefore holds either its complete old contents or its complete new
+contents, whatever happens to the process. The guarantee is per file: a spanned set
+interrupted between swaps can mix old and new volumes, which a reader rejects (section 11
+lengths, content hashes), never misreads. Every ".tmp" is complete and flushed before the
+first swap, so it is the material to finish an interrupted set by hand. Readers ignore
+"*.tmp". A writer removes the ".tmp" files it created when it fails BEFORE its first swap;
+once any swap has happened it must NOT delete the remaining ".tmp" files, and its error
+names each final file still waiting for its ".tmp" (renaming each over its final name
+completes the new set). A later successful save may remove orphaned "<file>.tmp" siblings
+of the set it saves, plus sidecars beyond the new sidecar_count. Scope: process death (crash,
+kill); a power loss can still lose the directory entry of the last swap.
+
 
 ## 9. Encryption
 

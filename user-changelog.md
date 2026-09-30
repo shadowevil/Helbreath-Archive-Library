@@ -1,12 +1,12 @@
-## Damaged headers are rejected, listing never decodes payloads, and a cross-check harness exists
+## Saves are crash-safe in both libraries, and an interrupted split save can be finished
 
 **Fixed**
-- Both libraries now reject an archive whose header is damaged, instead of misreading it or, in one case, trying to allocate tens of gigabytes.
-- The C++ library refuses to save or modify an archive opened with `mount()`; before, doing so could write empty entries or serve one entry's bytes under another's name.
-- `list`, `tree`, `inspect` and `stats` in both CLIs work on an archive with a corrupt entry, and are much faster because they no longer decompress anything.
-- Decode errors in `hbacs` name the entry that failed.
+- A crash or kill in the middle of saving an archive with the C++ library or `hbacli` can no longer destroy it: the file on disk is always the complete old archive or the complete new one.
+- The C# library's save can no longer fail in a way that leaves no archive at its name.
+- If a split archive's save stops part-way, the new files are kept next to the old ones and the error says which to rename to finish it, instead of losing both versions.
 
-**Added**
-- The C++ `entry` gains a `raw_size` field; take the new headers and library together.
+**Changed**
+- Saving takes slightly longer (about 5% on a 36 MB archive) because each file is flushed and checked before it replaces the old one.
+- A save now fails cleanly, leaving the archive untouched, if another program holds the file open without allowing it to be replaced.
 
-Summary: Damaged archives are caught earlier and more safely, listing is fast, and both implementations are now checked against each other automatically. (2026-09-30)
+Summary: Archive saves are now crash-safe in both libraries, at a small cost in save time. (2026-09-30)

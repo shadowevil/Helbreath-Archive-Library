@@ -1,0 +1,230 @@
+#include "durable_file.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <format>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+// Win32 file IO for the atomic save: CreateFileW / WriteFile / FlushFileBuffers for the durable
+// write, and a replacing rename for the swap. With codec.cpp, one of the two Windows-only
+// translation units in the library.
+#include <windows.h>
+
+namespace hb::hba::detail
+{
+
+namespace
+{
+
+constexpr std::size_t write_chunk = 16u << 20; // WriteFile takes a DWORD length
+constexpr std::size_t proof_chunk = 1u << 20;  // re-read buffer
+constexpr int swap_attempts = 20;
+constexpr std::chrono::milliseconds swap_retry_delay{50};
+
+// Owns a Win32 file handle.
+class file_handle
+{
+public:
+	explicit file_handle(HANDLE handle) : m_handle(handle) {}
+	~file_handle() { close(); }
+	file_handle(const file_handle&) = delete;
+	file_handle& operator=(const file_handle&) = delete;
+
+	[[nodiscard]] bool valid() const { return m_handle != INVALID_HANDLE_VALUE; }
+	[[nodiscard]] HANDLE get() const { return m_handle; }
+	void close()
+	{
+		if (valid())
+		{
+			CloseHandle(m_handle);
+			m_handle = INVALID_HANDLE_VALUE;
+		}
+	}
+
+private:
+	HANDLE m_handle;
+};
+
+[[noreturn]] void throw_win32(std::string_view what, const std::filesystem::path& path, DWORD error)
+{
+	throw std::runtime_error(std::format("hba: {} failed for {} (Win32 error {})", what, path.string(), error));
+}
+
+// The re-read proof: the file at path holds exactly bytes. Read through a new handle after the
+// flush, so it checks what the file system accepted, not the writer's buffers.
+void prove_contents(const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
+{
+	file_handle in(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+	                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+	if (!in.valid())
+	{
+		throw_win32("re-open for the re-read proof", path, GetLastError());
+	}
+	LARGE_INTEGER size{};
+	if (!GetFileSizeEx(in.get(), &size))
+	{
+		throw_win32("size for the re-read proof", path, GetLastError());
+	}
+	if (static_cast<std::uint64_t>(size.QuadPart) != bytes.size())
+	{
+		throw std::runtime_error(std::format("hba: re-read proof failed for {}: {} bytes on disk, {} written",
+		                                     path.string(), size.QuadPart, bytes.size()));
+	}
+	std::vector<std::uint8_t> buffer(std::min(bytes.size(), proof_chunk));
+	std::size_t done = 0;
+	while (done < bytes.size())
+	{
+		const DWORD want = static_cast<DWORD>(std::min(bytes.size() - done, proof_chunk));
+		DWORD got = 0;
+		if (!ReadFile(in.get(), buffer.data(), want, &got, nullptr))
+		{
+			throw_win32("re-read", path, GetLastError());
+		}
+		if (got != want || std::memcmp(buffer.data(), bytes.data() + done, want) != 0)
+		{
+			throw std::runtime_error(std::format(
+				"hba: re-read proof failed for {}: the bytes on disk differ from those written near offset {}",
+				path.string(), done));
+		}
+		done += want;
+	}
+}
+
+// Another process holding a file for a moment (a reader mid-read, a virus scanner on a fresh
+// .tmp) shows up as one of these; it is worth waiting out.
+[[nodiscard]] bool is_transient(DWORD error)
+{
+	return error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED || error == ERROR_LOCK_VIOLATION;
+}
+
+// One rename attempt; returns ERROR_SUCCESS or the Win32 error.
+//
+// Why this call: SetFileInformationByHandle(FileRenameInfoEx) with REPLACE_IF_EXISTS |
+// POSIX_SEMANTICS is a single file-system rename, so a kill can only land before it (old file)
+// or after it (new file), and it also succeeds when readers hold the target open with
+// FILE_SHARE_DELETE, including a mapped view; those readers keep seeing the old bytes.
+// MoveFileExW(MOVEFILE_REPLACE_EXISTING) is atomic too, but fails whenever the target is open at
+// all. ReplaceFileW (what C# File.Replace calls) can fail with ERROR_UNABLE_TO_MOVE_REPLACEMENT
+// after moving the target away, leaving the final name empty. Measured on Windows 11 NTFS,
+// 2026-09-30 (HBA-0017). MoveFileExW remains the fallback for file systems or Windows versions
+// without FileRenameInfoEx.
+[[nodiscard]] DWORD rename_once(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
+                                std::vector<std::byte>& info_buffer)
+{
+	file_handle source(CreateFileW(tmp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+	                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	if (!source.valid())
+	{
+		return GetLastError();
+	}
+	if (SetFileInformationByHandle(source.get(), FileRenameInfoEx, info_buffer.data(),
+	                               static_cast<DWORD>(info_buffer.size())))
+	{
+		return ERROR_SUCCESS;
+	}
+	const DWORD error = GetLastError();
+	if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION)
+	{
+		return error;
+	}
+	source.close();
+	if (MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+	{
+		return ERROR_SUCCESS;
+	}
+	return GetLastError();
+}
+
+} // namespace
+
+std::filesystem::path temp_path_for(const std::filesystem::path& final_path)
+{
+	std::filesystem::path result = final_path;
+	result += ".tmp";
+	return result;
+}
+
+void write_durable(const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
+{
+	// No sharing while it is written: nothing else may read a half-written temp.
+	file_handle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+	                            nullptr));
+	if (!out.valid())
+	{
+		throw_win32("create", path, GetLastError());
+	}
+	try // from here the file is ours: any failure deletes it
+	{
+		std::size_t done = 0;
+		while (done < bytes.size())
+		{
+			const DWORD want = static_cast<DWORD>(std::min(bytes.size() - done, write_chunk));
+			DWORD wrote = 0;
+			if (!WriteFile(out.get(), bytes.data() + done, want, &wrote, nullptr))
+			{
+				throw_win32("write", path, GetLastError());
+			}
+			if (wrote != want)
+			{
+				throw std::runtime_error(std::format("hba: short write to {} ({} of {} bytes)", path.string(), wrote, want));
+			}
+			done += wrote;
+		}
+		if (!FlushFileBuffers(out.get()))
+		{
+			throw_win32("flush to device", path, GetLastError());
+		}
+		out.close();
+		prove_contents(path, bytes);
+	}
+	catch (...)
+	{
+		out.close();
+		remove_file_quietly(path);
+		throw;
+	}
+}
+
+void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path& final_path)
+{
+	// FILE_RENAME_INFO ends in the variable-length target name; it is given as a full path.
+	const std::wstring target = std::filesystem::absolute(final_path).native();
+	const std::size_t name_bytes = target.size() * sizeof(wchar_t);
+	std::vector<std::byte> info_buffer(offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t));
+	auto* info = reinterpret_cast<FILE_RENAME_INFO*>(info_buffer.data());
+	info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+	info->RootDirectory = nullptr;
+	info->FileNameLength = static_cast<DWORD>(name_bytes);
+	std::memcpy(info->FileName, target.c_str(), name_bytes + sizeof(wchar_t));
+
+	DWORD error = ERROR_SUCCESS;
+	for (int attempt = 1;; ++attempt)
+	{
+		error = rename_once(tmp, final_path, info_buffer);
+		if (error == ERROR_SUCCESS)
+		{
+			return;
+		}
+		if (!is_transient(error) || attempt >= swap_attempts)
+		{
+			break;
+		}
+		std::this_thread::sleep_for(swap_retry_delay);
+	}
+	throw std::runtime_error(std::format(
+		"hba: cannot replace {} (Win32 error {}{}); it is unchanged", final_path.string(), error,
+		error == ERROR_SHARING_VIOLATION ? ", another process has it open without FILE_SHARE_DELETE" : ""));
+}
+
+bool remove_file_quietly(const std::filesystem::path& path)
+{
+	return DeleteFileW(path.c_str()) != FALSE;
+}
+
+} // namespace hb::hba::detail

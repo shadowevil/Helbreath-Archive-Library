@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0025",
+  "summary": "Upgrade the ticket system to 1.1.0 (config-driven, in_review, hooks package, request rules)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    "workflow",
+    "tooling",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T19:21:25Z",
+  "updated": "2026-09-30T19:24:34Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0006",
+      "HBA-0007"
+    ]
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message. This is a ticket-system update, which the user has sanctioned (tickets.md sect. 6a).\n\nThe request: upgrade to ticket system 1.1.0 (tag `tickets-v1.1.0` in `C:\\Users\\ShadowEvil\\source\\master-ticket-site`). 1.1.0 is config-driven and drop-in, adds the `in_review` status, and ships our B12 (the T1/T2 hooks as an optional log-only package in `.claude/hooks/tickets/`), B16 (our request-from-another-session rules in the skill) and B1 (`server_version` and `theme_key` from config). Full steps: `ticket-system\\docs\\UPGRADING.md` sect. 4, and sect. 5 \"From hba-lib's original hooks\". Changelog: `ticket-system\\CHANGELOG.md` [1.1.0].\n\nSteps, in short:\n1. Export the release into scratch with `release.py export 1.1.0`.\n2. Back up. Note the viewer's `<title>` and its `/api/health` service, then stop the 1.0.0 viewer before copying anything.\n3. config.json pin line: prefix `HBA-`, first number 1, store_name `hba-lib`, short_name `HBA Tickets`, viewer_port 18500, theme_key, server_version. Ticket Master notes that `server_version` \"wb-tickets\" is an hba-workshop leftover and dropping it gives `hba-lib-tickets`. Keeping the `theme_key` value is our call.\n4. Replace `tools/tickets/` whole, lib/ included. Our `lib/README.md` is ours to keep.\n5. Run make_icons.py.\n6. Schema: add `in_review` to the status enum.\n7. Rules doc: take the in_review, config/lib, sect. 5a and ticket-system changes. Our sect. 6 and 6a are ours.\n8. Skill: take the 1.1.0 SKILL.md whole, keep only our Settings rows, and tag a peer's issue `downstream`. Install only after a read-only review passes.\n9. Verify: the health service and `<title>` are unchanged, `validate` passes, and `identify` shows 1.1.0 with the skill settings-only.\n10. Hooks (optional, log-only): every hook write is reviewed before install. Whether to install is the user's call (HBA-0006).\n11. Commit, then reply to Ticket Master \"running 1.1.0\".\n\n**Done when:** identify shows 1.1.0 with the skill settings-only, validate passes, the viewer's service and title are unchanged, the skill (and any hook) passed a read-only review before install, the set is committed, and Ticket Master is told.\n\nSource: Ticket Master cross-session message, 2026-09-30.\n\n**User decisions, 2026-09-30:** order: \"0017 first. Upgrade after\", so this upgrade follows HBA-0017. Hooks: install the 1.1.0 log-only hooks package as part of the upgrade, answered \"Yes\" to \"install the log-only package as part of the upgrade? It would go through a separate read-only review before install\". Every hook write is still reviewed before install (global rule).\n"
+}
