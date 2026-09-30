@@ -1,6 +1,3 @@
-## Debug hba.lib hashes at Release speed
+## Ticket system 1.2.0
 
-**Changed**
-- Debug builds of the C++ library read assets 16-24% faster: the content hash check on every read now runs at Release speed, and it is still enforced.
-
-Summary: Debug builds of the library no longer slow asset loading with unoptimized hashing. (2026-09-30)
+Summary: Internal project tooling only (the ticket board, its skill and hooks); nothing a library or CLI user would notice. (2026-09-30)

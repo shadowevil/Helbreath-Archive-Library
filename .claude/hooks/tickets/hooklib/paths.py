@@ -16,7 +16,7 @@ HOOKS_REL = os.path.join(".claude", "hooks", "tickets")
 RUNTIME_REL = os.path.join("build", "hooks", "tickets")
 HITS_NAME = "hits.jsonl"
 STATE_NAME = "prompt_clock.json"
-MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?$")
+MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?\Z")
 
 
 def msys_to_windows(p):

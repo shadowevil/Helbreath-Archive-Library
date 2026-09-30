@@ -285,6 +285,8 @@ def run_self_test():
 
 	root_w = "C:\\p\\proj"
 	ok(paths.resolve("/c/p/proj/tools/tickets/a.py", "") == "C:\\p\\proj\\tools\\tickets\\a.py", "MSYS path")
+	ok(paths.msys_to_windows("/c/p\n") == "/c/p\n" and paths.msys_to_windows("/c") == ("C:\\" if os.name == "nt" else "/c"),
+	   "an MSYS path with a trailing line feed was mapped, or a bare drive was not")
 	ok(paths.rel_to_root(paths.resolve("tickets\\a.py", root_w + "\\tools"), root_w) == "tools/tickets/a.py",
 	   "relative path joined to cwd")
 	ok(paths.rel_to_root(paths.resolve("..\\..\\x", root_w + "\\tools"), root_w) is None, "a '..' escape stayed inside")
@@ -348,6 +350,27 @@ def run_self_test():
 		   "an in_review Ticket Master ticket did not tie (past a deeply nested and a truncated ticket): %r" % (hits,))
 		ok([t.get("id") for t in ticket_store.tickets(root)] == ["TK-0007", "TK-0008", "TK-0009", "TK-0010"],
 		   "the store view did not skip exactly the unreadable tickets")
+
+		# a file name is a ticket file only as a whole: a trailing line feed ("$" would let it through) is not one
+		ids = {"with a prefix": "TK-", "without a prefix": None}
+		for label, prefix in ids.items():
+			with fixtures.scratch_root() as root2:
+				fixtures.write_config(root2, {"id_prefix": prefix} if prefix else {})
+				name = "TK-0042.json"
+				ok(ticket_store.is_ticket_file(root2, name), "a ticket file name was refused (%s)" % label)
+				ok(not any(ticket_store.is_ticket_file(root2, bad) for bad in (
+					name + "\n", name + "\r\n", "TK-0042.json ", "xTK-0042.json", "TK-42.json", "TK-0042.jsonl")),
+					"a name that is not a ticket file counted as one (%s)" % label)
+				real_listdir, real_load = os.listdir, ticket_store.jsonfile.load
+				os.listdir = lambda _p: ["TK-0042.json\n", "TK-0043.json", "TK-0044.json\r\n"]
+				# every name reads as a ticket, so only the name check decides; config.json still reads for real
+				ticket_store.jsonfile.load = lambda p, m=None: (real_load(p, m) if p.endswith("config.json")
+																else {"id": os.path.basename(p)})
+				try:
+					got = [t["id"] for t in ticket_store.tickets(root2)]
+				finally:
+					os.listdir, ticket_store.jsonfile.load = real_listdir, real_load
+				ok(got == ["TK-0043.json"], "tickets() read a name with a trailing line break (%s): %r" % (label, got))
 		fixtures.write_ticket(root, "TK-0010", "in_progress", "Requested by Ticket Master (uds:x) on 2026-10-01 via cross-session message.")
 		ok(verdicts(ev("Write", file_path=serve)) == [TIED], "an in_progress Ticket Master ticket did not tie")
 		write_config(root, {CONFIG_SESSION_KEY: "Ticket Hub"})

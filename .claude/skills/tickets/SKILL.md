@@ -1,6 +1,6 @@
 ---
 name: tickets
-description: Use to read, file, update, close or list tickets in this project's JSON ticket store - "file a ticket", a ticket id (the project's prefix and a number, such as "XY-0012"), "mark it done", "ticket status", "what's on the board" - whenever a finding needs writing down or a ticketed item starts, blocks or finishes. Also covers filing a ticket another session requests, asking a peer project's session to file on its own board, and reporting a ticket-system problem to Ticket Master. Works in any project carrying the ticket system (tickets.py + .claude/tickets/), set up through its Settings table.
+description: Use to read, file, update, close or list tickets in this project's JSON ticket store. Use it for bare requests such as "new ticket", "file a ticket", "open a ticket", "log a finding", "ticket list", "list tickets", "show a ticket", "show ticket 12", "mark it done", "set a status", "ticket status" or "what's on the board", for a ticket id (the project's prefix and a number), and whenever a finding needs writing down or a ticketed item starts, blocks, goes to review or finishes. Also covers filing a ticket another session requests, asking a peer project's session to file on its own board, and reporting a ticket-system problem to Ticket Master. Works in any project carrying the ticket system (tickets.py + .claude/tickets/), set up through its Settings table.
 ---
 
 # tickets
@@ -16,11 +16,11 @@ project owns its board: its tickets, `config.json`, tags and running viewer.
 
 | setting | this project |
 |---|---|
-| Ticket system version | 1.1.0 |
+| Ticket system version | 1.2.0 |
 | CLI | `python tools/tickets/tickets.py` |
 | Store | `.claude/tickets/` (`config.json` for the id prefix, first number, name and viewer port; `tags.json` for tags; `ticket.schema.json` for fields and enums) |
 | Store, absolute (for replies to a peer) | `C:\Users\ShadowEvil\source\Helbreath-SDL\hba-lib\.claude\tickets\` |
-| Rules doc | `.claude/docs/tickets.md` (the severity scale in sect. 2, rules in sect. 5, the peer exchange in sect. 5a, ticket requests from other sessions in sect. 6, the ticket system itself in sect. 6a) |
+| Rules doc | `.claude/docs/tickets.md`; its sections by the names this skill uses: the severity scale sect. 2, the rules section sect. 5, the peer exchange section sect. 5a and 6 (incoming requests in sect. 6), the ticket-system section sect. 6a |
 | Agent briefs | `.claude/agents/*.md` (`native`, `dotnet`, `test`) |
 | Viewer | `python tools/tickets/serve.py --stop`, then `python -u tools/tickets/serve.py --foreground` as a session background task (port 18500, `viewer_port` in `config.json`) |
 | Scratch for body files | `working/.claude-working/<role>/`; `--body-file -` (stdin) needs no file |
@@ -40,6 +40,10 @@ text:
 - any edit to this file, its rows included, is a skill write, reviewed by a separate read-only agent before
   install.
 
+The rules doc's section numbers are the project's own. This skill names the sections it relies on (the severity
+scale, the rules section, the peer exchange section, the ticket-system section), and the Rules doc row gives each
+one's number in this project's doc.
+
 The ticket system's hooks are optional. Where a project installed them, they live in `.claude/hooks/tickets/` and
 only log; they never block a tool call.
 
@@ -50,7 +54,7 @@ only log; they never block a tool call.
    agent does not take one; it relies on the PM's set.
 3. Values come from the store, not memory. Tags must exist in `tags.json`. `status`, `severity`, `owner_area`
    and `author` must be enum values in `ticket.schema.json`; `<CLI> new --help` lists them. Severity follows the
-   scale in the rules doc.
+   rules doc's severity scale.
 
 ## Read
 
@@ -88,7 +92,7 @@ only log; they never block a tool call.
 
 ## Update
 
-- **Status tracks the work** (rules doc sect. 5):
+- **Status tracks the work** (the rules doc's rules section):
   - `in_progress` when an agent is dispatched on it or the work starts;
   - `in_review` when the work is done and handed to a reviewer (or the user) for review; back to `in_progress`
     if the review sends it back;
@@ -101,9 +105,9 @@ only log; they never block a tool call.
 - *(guidance)* If a claim is disproved, append a dated line saying what was wrong and what is true; leave the
   earlier text as it is. Change `--summary` if it named the wrong cause.
 - *(guidance)* A ticket that turns into a design question moves its reasoning to the place Settings names for
-  design questions and links it; the ticket keeps the ask (rules doc sect. 5).
+  design questions and links it; the ticket keeps the ask (the rules doc's rules section).
 - Other fields: `--severity`, `--owner`, `--target`, `--tags` / `--add-tag` / `--remove-tag`, `--link-*`. Who
-  decides severity and target on user-filed tickets: rules doc sect. 5.
+  decides severity and target on user-filed tickets: the rules doc's rules section.
 - Run `<CLI> validate` after every batch of edits, and before any commit that touches the store.
 
 ## Close
@@ -191,4 +195,4 @@ system, reports it to the PM. Where Settings sets a rule for a peer (such as ask
 A dispatched agent files and updates tickets in its own area, or for the work it was given, and names every id it
 touched in its report. A reviewer edits nothing: it reports its findings and the PM files them. The agent briefs
 or dispatch prompt (Settings) say what else each role may do, and win where they restrict a role further; the
-rules doc sect. 5 says what the PM decides.
+rules doc's rules section says what the PM decides.

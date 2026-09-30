@@ -68,3 +68,12 @@
 *.hba    binary
 *.hbap*  binary
 *.key    binary
+
+###############################################################################
+# The ticket system keeps the release's LF bytes (ticket system 1.2.0, B33)
+###############################################################################
+tools/tickets/** text eol=lf
+tools/tickets/icons/*.png binary
+.claude/skills/tickets/** text eol=lf
+.claude/hooks/tickets/** text eol=lf
+.claude/tickets/*.json text eol=lf

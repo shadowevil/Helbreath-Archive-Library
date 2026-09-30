@@ -7,7 +7,7 @@ Tickets are the project's queue of findings and asks: JSON files in the repo wit
 the user can see them. **Chat is still where a finding is reported; the ticket is where it is kept.**
 
 **The procedure is the `tickets` skill** (`.claude/skills/tickets/SKILL.md`, from the ticket system release that
-Ticket Master maintains; hba-lib runs 1.1.0): load it whenever a ticket is read, filed, updated or closed. This
+Ticket Master maintains; hba-lib runs 1.2.0): load it whenever a ticket is read, filed, updated or closed. This
 doc holds the rules; where the two differ, this doc wins.
 
 Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CLI) - 4. the viewer -
@@ -26,7 +26,7 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 | `tools/tickets/tickets.py` | the CLI: the only way tickets are created and edited |
 | `tools/tickets/serve.py` | the read-only viewer service (section 4) |
 | `tools/tickets/{index.html,app.js,style.css,manifest.webmanifest,icons/}` | the viewer page; no build step. `index.html` and `manifest.webmanifest` are templates `serve.py` fills from `config.json`; never hand-edit them |
-| `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` (stdlib only) |
+| `tools/tickets/make_icons.py` | bakes the three icons from `icon_text` on `icon_color` (stdlib only) |
 | `tools/tickets/lib/marked/`, `tools/tickets/lib/dompurify/` | the vendored markdown renderer and sanitiser the page loads, each with its `LICENSE` and `refresh.md`; `lib/README.md` is hba-lib's own note |
 | `.claude/hooks/tickets/` | the optional ticket-system hooks, when installed (sect. 6a); log-only |
 | `build/tickets/` | the viewer's pid file and log; machine-local, git-ignored |
@@ -46,7 +46,8 @@ Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CL
 | `theme_key` | no: the browser storage key for the theme | `viewer_service` + `-theme` |
 | `server_version` | no: the HTTP `Server` header | `viewer_service` |
 | `icon_text` | no: the icon letters (A-Z, 0-9) | `id_prefix` without the hyphen, first 3 characters (`HBA`) |
-| `tool_dir` | no: the tool folder the optional hooks guard | `tools/tickets` here, found by the hooks |
+| `icon_color` | no: the icons' background, `#rrggbb` in either case. A bad value stops the CLI, the viewer and `make_icons.py` with an error naming the key | `#007acc` (Visual Studio blue); unset here, so the default |
+| `tool_dir` | no: the tool folder, relative to the repo root. The optional hooks guard it, and Ticket Master's `release.py identify` compares it | `tools/tickets` here, found by the hooks and by `identify` (unset) |
 
 Files are UTF-8, pretty-printed (2 spaces), LF, in a fixed field order - the CLI writes them that way, so
 every ticket diffs alike. They are tracked in git like any doc.
@@ -181,7 +182,8 @@ python tools/tickets/serve.py --foreground run in this console, Ctrl+C to stop
   box.
 - **Add to Home Screen** (iOS Safari, Android Chrome) opens it full screen with its own icon and `short_name`:
   the page has a web app manifest (`display: standalone`, VS-dark colours) and the Apple meta tags. The icons
-  are baked by `python tools/tickets/make_icons.py` from `icon_text` (stdlib, reports its cost).
+  are baked by `python tools/tickets/make_icons.py` from `icon_text`, on the `icon_color` background (stdlib,
+  reports its cost).
 - **No offline mode, by design.** A service worker only registers on a secure context (localhost or HTTPS);
   over the LAN URL it would not, and the project does not run HTTPS or certificates for this. Out of reach of
   the PC, the page does not load.

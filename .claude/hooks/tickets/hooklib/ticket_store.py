@@ -13,7 +13,8 @@ from hooklib import jsonfile
 from hooklib import project
 
 STORE_REL = os.path.join(".claude", "tickets")
-ANY_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]{4,}\.json$")
+# \Z, not $: "$" also matches before a final newline, so a name ending in a line feed would count as a ticket file.
+ANY_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]{4,}\.json\Z")
 TICKET_READ_MAX = 512 * 1024
 # The statuses in which a requested change is being worked on: in_progress, then in_review (fixes from the
 # review happen there too).
@@ -23,7 +24,7 @@ ACTIVE_STATUSES = ("in_progress", "in_review")
 def id_pattern(root):
 	prefix = project.read_config(root).get("id_prefix")
 	if isinstance(prefix, str) and prefix:
-		return re.compile("^" + re.escape(prefix) + r"[0-9]{4,}\.json$")
+		return re.compile("^" + re.escape(prefix) + r"[0-9]{4,}\.json\Z")
 	return ANY_ID_RE
 
 

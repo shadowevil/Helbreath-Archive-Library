@@ -306,7 +306,7 @@ The hooks were first written and reviewed in one adopting project and moved here
 ## measured here (Ticket Master, 2026-09-30)
 
 - **Self-test** from an installed copy in a scratch project (`python -I -S .claude/hooks/tickets/prompt_guard.py
-  --self-test`, `CLAUDE_PROJECT_DIR` set): **272 assertions, 0 failures** (T1 104, T2 129, framework 39). The
+  --self-test`, `CLAUDE_PROJECT_DIR` set): **279 assertions, 0 failures** (T1 104, T2 136, framework 39). The
   count is the number of assertions actually made (`fixtures.Checker`), never a hand-kept constant.
 - **The wiring**, the exact `settings.snippet.json` strings through `bash -c`, with both
   `C:\Program Files\Git\bin\bash.exe` and `usr\bin\bash.exe`: exit 0 with the scripts present (one row each,
