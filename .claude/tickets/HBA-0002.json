@@ -1,7 +1,7 @@
 {
   "id": "HBA-0002",
   "summary": "Adopt the portable multi-agent workflow and ticket system",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,11 +12,13 @@
   ],
   "author": "pm",
   "created": "2026-09-30T14:18:00Z",
-  "updated": "2026-09-30T14:18:00Z",
+  "updated": "2026-09-30T14:21:57Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "8ffc10a"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "> \"Please adopt this workflow `C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath\\.claude\\docs\\portable_workflow.md`\" (user, 2026-09-30)\n\n> \"any ticket requests passed to you should be filed as a new ticket, and your response should be the ticket number and the path to the ticket's json path in question. Please file that under your documentation\" (user, 2026-09-30)\n\nAdopt the portable multi-agent workflow in hba-lib, mirroring the hba-workshop adoption:\n\n- [x] `CLAUDE.md`, `.claude/docs/{portable_workflow,team_workflow,tickets,changelog_format}.md`\n- [x] agent briefs `.claude/agents/{native,dotnet,test}.md`\n- [x] ticket store (`.claude/tickets/`, `HBA-NNNN`), CLI and viewer (`tools/tickets/`, port 18500), backup tool (`tools/scripts/backup.ps1`)\n- [x] the rule for ticket requests from other sessions (`tickets.md` sect. 6, `CLAUDE.md`)\n- [x] changelogs, `.gitignore` entries\n\n**Done when:** `tickets.py validate` passes, the viewer serves the tickets, and the set is committed on `hba-02-workflow`.\n"
+  "body": "> \"Please adopt this workflow `C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\Helbreath\\.claude\\docs\\portable_workflow.md`\" (user, 2026-09-30)\n\n> \"any ticket requests passed to you should be filed as a new ticket, and your response should be the ticket number and the path to the ticket's json path in question. Please file that under your documentation\" (user, 2026-09-30)\n\nAdopt the portable multi-agent workflow in hba-lib, mirroring the hba-workshop adoption:\n\n- [x] `CLAUDE.md`, `.claude/docs/{portable_workflow,team_workflow,tickets,changelog_format}.md`\n- [x] agent briefs `.claude/agents/{native,dotnet,test}.md`\n- [x] ticket store (`.claude/tickets/`, `HBA-NNNN`), CLI and viewer (`tools/tickets/`, port 18500), backup tool (`tools/scripts/backup.ps1`)\n- [x] the rule for ticket requests from other sessions (`tickets.md` sect. 6, `CLAUDE.md`)\n- [x] changelogs, `.gitignore` entries\n\n**Done when:** `tickets.py validate` passes, the viewer serves the tickets, and the set is committed on `hba-02-workflow`.\n\n**Verified** 2026-09-30: `tickets.py validate` passes on 4 tickets, and the viewer on port 18500 answers `/api/health` and serves all 4 through `/api/tickets`. Committed in 8ffc10a on hba-02-workflow and merged into master.\n"
 }
