@@ -17,8 +17,9 @@ from the portable doc, they win.
 - `docs/hba/` - the format spec (the contract), toolkit and conversion docs.
 - `tools/tickets/` - ticket CLI and viewer. `tools/scripts/backup.ps1` - pre-change backups.
 - `.claude/` - `agents/` (standing briefs), `docs/` (workflow docs), `skills/` (project skills: `tickets`),
-  `tickets/` (the ticket store), `.backups/` (gitignored backup sets). Skill and hook writes are staged and
-  reviewed by a separate read-only agent before install (global rule).
+  `hooks/tickets/` (the ticket system's log-only hooks, wired in `settings.json`), `tickets/` (the ticket
+  store), `.backups/` (gitignored backup sets). Skill and hook writes are staged and reviewed by a separate
+  read-only agent before install (global rule).
 - `working/.claude-working/<role>/` - gitignored per-role scratch, deleted before each report.
 - `build/` - gitignored build output (`build/bin/x64/<config>/`) and the viewer's runtime state.
 - `dev-changelog.md`, `user-changelog.md` - the two changelogs.

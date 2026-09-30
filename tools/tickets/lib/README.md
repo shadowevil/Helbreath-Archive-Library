@@ -7,7 +7,9 @@
 
 Served by `../serve.py` to the ticket viewer. They are linked into no binary and ship with nothing.
 
-How they were produced: copied byte-for-byte on 2026-09-30 from the Helbreath repo's `external/marked/`
-and `external/dompurify/`, which were downloaded from cdnjs and checked against its SRI hash. Each
-`refresh.md` records the pin, the source URL and the sha256. To refresh one, follow its `refresh.md`,
-and update this table.
+How they were produced: first copied on 2026-09-30 from the Helbreath repo's `external/marked/` and
+`external/dompurify/` (downloaded from cdnjs and checked against its SRI hash); since ticket system
+1.1.0 they ship in the release payload, and this folder is replaced with the rest of `tools/tickets/`
+on each upgrade (same versions as above in 1.1.0). Each `refresh.md` records the pin, the source URL
+and the sha256. Refreshes come from Ticket Master (the tool's maintainer), not local edits; update
+this table when a release changes them. This README is hba-lib's own and not part of the release.

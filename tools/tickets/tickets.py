@@ -1,15 +1,20 @@
 """Ticket store CLI: the one way the PM and the agents create and edit tickets.
 
-Tickets are JSON files in .claude/tickets/ (one per ticket, HBA-NNNN.json), validated against
-.claude/tickets/ticket.schema.json; tag colours live in .claude/tickets/tags.json. The viewer
-(serve.py) only reads them. Rules and field meanings: .claude/docs/tickets.md.
+Tickets are JSON files in .claude/tickets/ (one per ticket, named after its id: the configured
+id_prefix plus four digits, e.g. XY-0001.json), validated against .claude/tickets/ticket.schema.json;
+tag colours live in .claude/tickets/tags.json. The viewer (serve.py) only reads them. Rules and field
+meanings: .claude/docs/tickets.md.
 
-    python tools/tickets/tickets.py new --summary "..." --severity medium --owner native --author pm \
-        --tags native,bug --body-file working/.claude-working/pm/body.md
-    python tools/tickets/tickets.py set HBA-0001 --status in_progress --add-tag native
-    python tools/tickets/tickets.py list --active --owner native
-    python tools/tickets/tickets.py show HBA-0001
-    python tools/tickets/tickets.py validate
+    python <CLI_DIR>/tickets.py new --summary "..." --severity medium --owner <area> --author pm \
+        --tags bug --body-file <path to a markdown file, or - for stdin>
+    python <CLI_DIR>/tickets.py set XY-0004 --status in_progress --add-tag docs
+    python <CLI_DIR>/tickets.py list --active --owner <area>
+    python <CLI_DIR>/tickets.py show XY-0004
+    python <CLI_DIR>/tickets.py validate
+
+<CLI_DIR> is this file's folder (src/tools/tickets or tools/tickets). The repository root is the
+nearest folder at or above it that holds .claude/tickets/config.json, whose keys set the project's
+values (id_prefix and store_name are required; see load_config).
 
 Stdlib only. Console output is ASCII (show re-encodes a body with errors replaced); files are read
 and written as UTF-8 with LF line endings.
@@ -22,26 +27,94 @@ import re
 import sys
 from datetime import datetime, timezone
 
-repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-tickets_dir = os.path.join(repo_root, ".claude", "tickets")
-schema_path = os.path.join(tickets_dir, "ticket.schema.json")
-tags_path = os.path.join(tickets_dir, "tags.json")
-
-config_path = os.path.join(tickets_dir, "config.json")
-# Per-project settings, so another repository can reuse this CLI unchanged: its own id prefix, first
-# number and store name in .claude/tickets/config.json. These defaults are hba-lib's.
-default_config = {"id_prefix": "HBA-", "first_ticket_number": 1, "store_name": "hba-lib"}
+script_dir = os.path.dirname(os.path.abspath(__file__))
+config_relative_path = os.path.join(".claude", "tickets", "config.json")
+# id_prefix: a capital letter, then capitals or digits, then a hyphen (e.g. XY- or AB2-).
+id_prefix_pattern = re.compile(r"^[A-Z][A-Z0-9]*-$")
+default_first_ticket_number = 1
 
 
-def load_config():
-	config = dict(default_config)
-	if os.path.isfile(config_path):
-		with open(config_path, "r", encoding="utf-8") as handle:
-			config.update(json.load(handle))
+class ticket_error(Exception):
+	pass
+
+
+def find_repo_root(start):
+	"""The nearest folder at or above start that holds .claude/tickets/config.json, or None."""
+	folder = start
+	while True:
+		if os.path.isfile(os.path.join(folder, config_relative_path)):
+			return folder
+		parent = os.path.dirname(folder)
+		if parent == folder:
+			return None
+		folder = parent
+
+
+def default_viewer_service(store_name):
+	"""Lowercase store_name, runs of anything but a-z and 0-9 -> '-', trimmed, plus '-tickets'."""
+	slug = re.sub(r"[^a-z0-9]+", "-", store_name.lower()).strip("-")
+	return slug + "-tickets" if slug else "tickets"
+
+
+def load_config(path):
+	"""The project's settings from config.json, with every optional key filled in.
+
+	Required: id_prefix, store_name. Optional: first_ticket_number (1), short_name (store_name),
+	viewer_service (from store_name), theme_key (viewer_service + '-theme'), server_version
+	(viewer_service), icon_text (id_prefix without the hyphen, at most 3 characters). viewer_port is
+	read by serve.py only. Unknown keys are kept and ignored.
+	"""
+	name = ".claude/tickets/config.json"
+	try:
+		with open(path, "r", encoding="utf-8-sig") as handle:
+			config = json.load(handle)
+	except OSError as error:
+		raise ticket_error("{}: unreadable ({})".format(name, error))
+	except ValueError as error:
+		raise ticket_error("{}: not valid JSON ({})".format(name, error))
+	if not isinstance(config, dict):
+		raise ticket_error(name + ": expected a JSON object of settings")
+	for key in ("id_prefix", "store_name"):
+		if key not in config:
+			raise ticket_error("{}: missing required key '{}'".format(name, key))
+	if not isinstance(config["id_prefix"], str) or not id_prefix_pattern.match(config["id_prefix"]):
+		raise ticket_error("{}: id_prefix must be a capital letter, then capitals or digits, then '-' "
+			"(e.g. XY-), not {}".format(name, json.dumps(config["id_prefix"])))
+	if not isinstance(config["store_name"], str) or not config["store_name"].strip():
+		raise ticket_error(name + ": store_name must be a non-empty string")
+	config.setdefault("first_ticket_number", default_first_ticket_number)
+	number = config["first_ticket_number"]
+	if not isinstance(number, int) or isinstance(number, bool) or number < 0:
+		raise ticket_error(name + ": first_ticket_number must be a whole number, 0 or more")
+	config.setdefault("short_name", config["store_name"])
+	config.setdefault("viewer_service", default_viewer_service(config["store_name"]))
+	if isinstance(config["viewer_service"], str):
+		config.setdefault("theme_key", config["viewer_service"] + "-theme")
+		config.setdefault("server_version", config["viewer_service"])
+	config.setdefault("icon_text", config["id_prefix"].rstrip("-")[:3])
 	return config
 
 
-config = load_config()
+def configure():
+	"""Find the repository and read its config; a clean ERROR and exit 1 when either is missing."""
+	root = find_repo_root(script_dir)
+	if root is None:
+		print("ERROR no .claude/tickets/config.json in {} or any folder above it; the tool must sit "
+			"inside the repository whose store it serves".format(script_dir).encode("ascii", "replace").decode("ascii"))
+		sys.exit(1)
+	try:
+		return root, load_config(os.path.join(root, config_relative_path))
+	except ticket_error as error:
+		print("ERROR " + str(error).encode("ascii", "replace").decode("ascii"))
+		sys.exit(1)
+
+
+repo_root, config = configure()
+tickets_dir = os.path.join(repo_root, ".claude", "tickets")
+schema_path = os.path.join(tickets_dir, "ticket.schema.json")
+tags_path = os.path.join(tickets_dir, "tags.json")
+config_path = os.path.join(tickets_dir, "config.json")
+
 id_prefix = config["id_prefix"]
 # Four digits keep the file names sorting; the schema accepts more once past 9999.
 id_digits = 4
@@ -53,14 +126,10 @@ colour_pattern = re.compile(r"^#[0-9a-fA-F]{6}$")
 field_order = ["id", "summary", "status", "severity", "owner_area", "target_patch", "tags",
 	"author", "created", "updated", "links", "body"]
 link_kinds = ["commits", "files", "tickets"]
-active_statuses = ["open", "in_progress", "blocked"]
+active_statuses = ["open", "in_progress", "in_review", "blocked"]
 default_target_patch = "next"
 # Column widths for `list`; the summary takes what is left of a 120-column console.
 list_summary_width = 64
-
-
-class ticket_error(Exception):
-	pass
 
 
 def utc_now():
@@ -216,13 +285,20 @@ def ticket_errors(ticket, schema, tags, known_ids, file_name=None):
 	errors = schema_errors(schema, schema, ticket, where)
 	if errors:
 		return errors
+	# The schema accepts any prefix (it is shared by every project); the store takes only its own.
+	if not id_pattern.match(ticket["id"]):
+		errors.append("{}: id {} does not start with this store's prefix {} (config.json id_prefix)".format(
+			where, ticket["id"], id_prefix))
 	if file_name and file_name != ticket["id"] + ".json":
 		errors.append("{}: file name does not match id {}".format(where, ticket["id"]))
 	for tag in ticket["tags"]:
 		if tag not in tags:
 			errors.append("{}: unknown tag '{}' (define it in tags.json)".format(where, tag))
 	for linked in ticket["links"]["tickets"]:
-		if linked == ticket["id"]:
+		if not id_pattern.match(linked):
+			errors.append("{}: ticket link {} does not start with this store's prefix {} (config.json id_prefix)".format(
+				where, linked, id_prefix))
+		elif linked == ticket["id"]:
 			errors.append("{}: links to itself".format(where))
 		elif linked not in known_ids:
 			errors.append("{}: dangling ticket link {}".format(where, linked))
@@ -360,11 +436,13 @@ def matches(ticket, args):
 def command_list(args):
 	tickets, problems = load_all()
 	shown = [ticket for ticket in tickets if isinstance(ticket, dict) and matches(ticket, args)]
+	# The id column fits the longest shown id (8 at least, so ids of 8 characters or fewer print as always).
+	id_width = max([8] + [len(str(ticket.get("id", "?"))) for ticket in shown])
 	for ticket in shown:
 		summary = ascii_text(ticket.get("summary", ""))
 		if len(summary) > list_summary_width:
 			summary = summary[:list_summary_width - 3] + "..."
-		print("{:<8} {:<11} {:<8} {:<7} {}".format(ticket.get("id", "?"), ticket.get("status", "?"),
+		print("{:<{}} {:<11} {:<8} {:<7} {}".format(ticket.get("id", "?"), id_width, ticket.get("status", "?"),
 			ticket.get("severity", "?"), ticket.get("owner_area", "?"), summary))
 	print("{} of {} tickets".format(len(shown), len(tickets)))
 	for problem in problems:
@@ -383,7 +461,7 @@ def command_show(args):
 	for kind in link_kinds:
 		items = ticket.get("links", {}).get(kind, [])
 		if items:
-			print("{:<15} {}".format("links." + kind + ":", ", ".join(items)))
+			print("{:<15} {}".format("links." + kind + ":", ascii_text(", ".join(items))))
 	print("")
 	print(ascii_text(ticket.get("body", "")))
 
@@ -402,7 +480,7 @@ def command_validate(args):
 def build_parser():
 	schema = read_json(schema_path)
 	enum_of = lambda field: schema["properties"][field]["enum"]
-	parser = argparse.ArgumentParser(description="{} ticket store (.claude/tickets).".format(config["store_name"]))
+	parser = argparse.ArgumentParser(description="{} ticket store (.claude/tickets).".format(ascii_text(config["store_name"])))
 	commands = parser.add_subparsers(dest="command", required=True)
 
 	def add_links(sub):
@@ -441,7 +519,7 @@ def build_parser():
 
 	listing = commands.add_parser("list", help="list tickets, filtered")
 	listing.add_argument("--status", help="comma-separated statuses")
-	listing.add_argument("--active", action="store_true", help="open, in_progress and blocked only")
+	listing.add_argument("--active", action="store_true", help="open, in_progress, in_review and blocked only")
 	listing.add_argument("--severity", help="comma-separated severities")
 	listing.add_argument("--owner", help="comma-separated owner areas")
 	listing.add_argument("--target", help="target patch")

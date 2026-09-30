@@ -49,6 +49,7 @@
       "enum": [
         "open",
         "in_progress",
+        "in_review",
         "blocked",
         "done",
         "wont_do"

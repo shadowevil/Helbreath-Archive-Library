@@ -156,4 +156,7 @@ hba-lib is the upstream for two projects, each with its own Claude session:
 A new user standard is recorded (quoted and dated, in the owning doc and in memory), then classified
 for a hook by the global `rule-hook-agent` skill. Hooks live in `.claude/hooks/`, are staged under
 `working/.claude-working/pm/`, run LOG-ONLY first, are reviewed by a separate read-only agent before
-install (global rule), and are only enforced when the user says so. No hooks are installed yet.
+install (global rule), and are only enforced when the user says so. Installed: the ticket system's
+log-only package in `.claude/hooks/tickets/` (T1 viewer after a quiet spell, T2 writes into the tool's
+source), wired in `.claude/settings.json`, logging to `build/hooks/tickets/`; it comes from Ticket Master's
+release and is upgraded with it (`tickets.md` sect. 6a). Nothing is enforced.

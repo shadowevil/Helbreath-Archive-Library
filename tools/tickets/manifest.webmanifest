@@ -1,7 +1,7 @@
 {
-  "name": "hba-lib Tickets",
-  "short_name": "HBA Tickets",
-  "description": "Read-only view of the hba-lib project tickets.",
+  "name": "Tickets",
+  "short_name": "Tickets",
+  "description": "Read-only view of the project tickets. serve.py replaces name, short_name and description from .claude/tickets/config.json.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

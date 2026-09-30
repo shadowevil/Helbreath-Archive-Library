@@ -1,8 +1,9 @@
 # refreshing the vendored marked
 
-The markdown renderer of the ticket viewer (`src/tools/tickets/`), served to the browser by
-`src/tools/tickets/serve.py` as `/lib/marked.min.js`. Nothing here is edited by hand, and nothing is built:
-the viewer has no build step. Update the pin below in the same change set as any refresh.
+The markdown renderer of the ticket viewer, which lives in `<CLI_DIR>/` (`src/tools/tickets/` or
+`tools/tickets/`); this folder is `<CLI_DIR>/lib/marked/`. `<CLI_DIR>/serve.py` serves it to the browser as
+`/lib/marked.min.js`. Nothing here is edited by hand, and nothing is built: the viewer has no build step.
+Update the pin below in the same change set as any refresh.
 
 ## what is pinned
 
@@ -19,11 +20,10 @@ the viewer has no build step. Update the pin below in the same change set as any
 
 ## notes
 
-- marked does **not** sanitise. The viewer always passes its output through DOMPurify (`external/dompurify/`);
+- marked does **not** sanitise. The viewer always passes its output through DOMPurify (`../dompurify/`);
   never render marked's HTML without it.
-- No `marked.props`: `external/readme.md` rule 2 is for libraries an MSBuild project links. Nothing compiles
-  this file; `serve.py`'s route table is its only consumer.
-- It ships in no binary, so it is absent from the client's third-party notices on purpose.
+- Nothing compiles or links this file; `serve.py`'s route table is its only consumer, and it is sent only to
+  the browser that opens the viewer.
 
 ## refreshing
 

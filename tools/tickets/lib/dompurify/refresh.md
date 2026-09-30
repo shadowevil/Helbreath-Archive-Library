@@ -1,9 +1,9 @@
 # refreshing the vendored DOMPurify
 
-The HTML sanitiser of the ticket viewer (`src/tools/tickets/`): every ticket body is rendered by marked
-and then cleaned by DOMPurify before it touches the page. Served by `src/tools/tickets/serve.py` as
-`/lib/purify.min.js`. Nothing here is edited by hand. Update the pin below in the same change set as any
-refresh.
+The HTML sanitiser of the ticket viewer, which lives in `<CLI_DIR>/` (`src/tools/tickets/` or
+`tools/tickets/`); this folder is `<CLI_DIR>/lib/dompurify/`. Every ticket body is rendered by marked and
+then cleaned by DOMPurify before it touches the page. Served by `<CLI_DIR>/serve.py` as `/lib/purify.min.js`.
+Nothing here is edited by hand. Update the pin below in the same change set as any refresh.
 
 ## what is pinned
 
@@ -30,9 +30,9 @@ under.
   Verified 2026-09-29 with a ticket body holding a `<script>`, an `onerror` handler, a `javascript:` link and
   an `<iframe>`: none survived and none ran. `serve.py` also sends `script-src 'self'`, so an inline script
   would be blocked even if one got through.
-- No `dompurify.props`, and absent from the client's notices: nothing compiles or ships it.
+- Nothing compiles or links this file; it is sent only to the browser that opens the viewer.
 
 ## refreshing
 
-As `external/marked/refresh.md`: pick the version on cdnjs, check the sha512 against its SRI, take `LICENSE`
+As `../marked/refresh.md`: pick the version on cdnjs, check the sha512 against its SRI, take `LICENSE`
 from the matching upstream tag, record both hashes above, then repeat the torture-ticket check.

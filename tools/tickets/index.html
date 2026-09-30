@@ -1,16 +1,17 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<!-- A template: serve.py fills each {{name}} from .claude/tickets/config.json, HTML-escaped. -->
+<html lang="en" data-theme="dark" data-store-name="{{store_name}}" data-id-prefix="{{id_prefix}}" data-theme-key="{{theme_key}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>hba-lib Tickets</title>
-<meta name="description" content="Read-only view of the hba-lib project tickets (.claude/tickets).">
+<title>{{store_name}} Tickets</title>
+<meta name="description" content="Read-only view of the {{store_name}} project tickets (.claude/tickets).">
 <meta name="theme-color" content="#2d2d30">
 <meta name="color-scheme" content="dark light">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="HBA Tickets">
+<meta name="apple-mobile-web-app-title" content="{{short_name}}">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" href="/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
@@ -20,7 +21,7 @@
 <header class="topbar">
 	<div class="brand">
 		<img class="brand-icon" src="/icons/icon-192.png" alt="">
-		<span class="brand-name">hba-lib Tickets</span>
+		<span class="brand-name">{{store_name}} Tickets</span>
 	</div>
 	<div class="topbar-actions">
 		<button type="button" class="icon-button" id="refresh-button" title="Reload tickets" aria-label="Reload tickets"></button>

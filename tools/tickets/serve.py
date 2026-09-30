@@ -1,23 +1,29 @@
 """Ticket viewer service: serves the read-only ticket site from the repo.
 
-    python tools/tickets/serve.py               ensure it is running (idempotent), print the URLs
-    python tools/tickets/serve.py --local-only  same, bound to 127.0.0.1 only (no firewall prompt)
-    python tools/tickets/serve.py --stop        stop the recorded server (its PID only)
-    python tools/tickets/serve.py --foreground  run in this console (debugging)
+    python <CLI_DIR>/serve.py               ensure it is running (idempotent), print the URLs
+    python <CLI_DIR>/serve.py --local-only  same, bound to 127.0.0.1 only (no firewall prompt)
+    python <CLI_DIR>/serve.py --stop        stop the recorded server (its PID only)
+    python <CLI_DIR>/serve.py --foreground  run in this console (debugging)
+
+<CLI_DIR> is this file's folder (src/tools/tickets or tools/tickets). The port, the /api/health
+marker, the names on the page and the other per-project values come from .claude/tickets/config.json
+(viewer_port, viewer_service, store_name, ...; see tickets.load_config); --port overrides viewer_port.
 
 A plain start answers at once when our server already holds the port; otherwise it starts itself
-DETACHED (no console window, survives the calling shell) and records its PID in
-build/tickets/serve.pid. VIEW ONLY: GET on a fixed route table, nothing else; tickets are read fresh
-from .claude/tickets on every /api/tickets request, and /api/events pushes a version to open pages
-whenever a ticket file changes. Rules: .claude/docs/tickets.md.
+DETACHED (no console window, survives the calling shell). The server records its PID in
+build/tickets/serve.pid once it holds the port. VIEW ONLY: GET on a fixed route table, nothing else;
+tickets are read fresh from .claude/tickets on every /api/tickets request, and /api/events pushes a
+version to open pages whenever a ticket file changes. Rules: .claude/docs/tickets.md.
 """
 
 import argparse
 import hashlib
+import html
 import http.server
 import ipaddress
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -26,25 +32,86 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import tickets as ticket_store  # noqa: E402 - the sibling module, found through the path above
-
 viewer_dir = os.path.dirname(os.path.abspath(__file__))
-repo_root = ticket_store.repo_root
-state_dir = os.path.join(repo_root, "build", "tickets")
+sys.path.insert(0, viewer_dir)
+
+
+def stop_requested(argv):
+	"""True when argv asks for --stop, read by argparse's own rules (abbreviations included)."""
+	class quiet_parser(argparse.ArgumentParser):
+		def error(self, message):
+			raise ValueError(message)
+	probe = quiet_parser(add_help=False)
+	probe.add_argument("--stop", action="store_true")
+	try:
+		return probe.parse_known_args(argv)[0].stop
+	except ValueError:
+		return False
+
+
+def stop_repo_root():
+	"""The repository --stop works on without tickets.py: the nearest folder above this one that holds
+	.claude/tickets/config.json (as tickets.py finds it), else the nearest that holds build/tickets/serve.pid, so a
+	config.json that has gone missing does not leave a running viewer unreachable. None when neither exists."""
+	for marker in (os.path.join(".claude", "tickets", "config.json"), os.path.join("build", "tickets", "serve.pid")):
+		folder = viewer_dir
+		while True:
+			if os.path.isfile(os.path.join(folder, marker)):
+				return folder
+			parent = os.path.dirname(folder)
+			if parent == folder:
+				break
+			folder = parent
+	return None
+
+
+def stop_config(root):
+	"""config.json read leniently ({} when missing, unreadable or not an object); --stop needs only the health marker."""
+	try:
+		with open(os.path.join(root, ".claude", "tickets", "config.json"), "r", encoding="utf-8-sig") as handle:
+			value = json.load(handle)
+	except (OSError, ValueError):
+		return {}
+	return value if isinstance(value, dict) else {}
+
+
+def stop_marker(settings):
+	"""viewer_service as tickets.load_config would default it, or None when config.json gives no usable one."""
+	marker = settings.get("viewer_service")
+	if isinstance(marker, str) and marker.strip():
+		return marker
+	name = settings.get("store_name")
+	if "viewer_service" not in settings and isinstance(name, str) and name.strip():
+		slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+		return slug + "-tickets" if slug else "tickets"
+	return None
+
+
+# --stop needs only the pid file, the repo root and the health marker. tickets.py exits at import when config.json
+# is missing or invalid, so a stop is handled without it: a viewer must stay stoppable while the config is broken.
+stop_only = __name__ == "__main__" and stop_requested(sys.argv[1:])
+if stop_only:
+	ticket_store = None
+	repo_root = stop_repo_root()
+	config = stop_config(repo_root) if repo_root else {}
+	default_tickets_dir = None
+else:
+	import tickets as ticket_store  # noqa: E402 - the sibling module, found through the path above
+	repo_root = ticket_store.repo_root
+	config = ticket_store.config
+	default_tickets_dir = ticket_store.tickets_dir
+state_dir = os.path.join(repo_root or viewer_dir, "build", "tickets")
 pid_path = os.path.join(state_dir, "serve.pid")
 log_path = os.path.join(state_dir, "serve.log")
-default_tickets_dir = ticket_store.tickets_dir
 
-# Clear of the Helbreath (18480) and hba-workshop (18490) ticket viewers, the Workbench MCP server
-# (4000) and the Agentic Kanban board (8787/8788).
-default_port = 18500
 lan_bind = "0.0.0.0"
 local_bind = "127.0.0.1"
-# Returned by /api/health so a start or a stop can tell our server from anything else on the port.
-service_marker = "hba-lib-tickets"
 health_path = "/api/health"
 health_timeout_seconds = 1.5
+# A connect to a localhost port that holds a listener completes at once, but one to a free port is refused only after
+# Windows has retried the SYN (about 2 s). So a connect is given this long, and no answer in that time counts as a
+# free port.
+connect_probe_seconds = 0.3
 events_path = "/api/events"
 # How often a live page's stream checks the ticket folder for edits.
 watch_poll_seconds = 1.0
@@ -52,8 +119,9 @@ watch_poll_seconds = 1.0
 heartbeat_seconds = 15.0
 # The browser waits this long before reconnecting a dropped stream.
 reconnect_ms = 3000
-# A detached start is ready within a second on this machine; wait up to this before giving up.
-start_wait_seconds = 8.0
+# A detached start takes about a second (the interpreter, the imports, the bind); wait up to this before giving up,
+# which leaves room for a slow or busy machine.
+start_wait_seconds = 15.0
 start_poll_seconds = 0.2
 # The log is a debugging aid only; start it fresh when it grows past this.
 log_cap_bytes = 512 * 1024
@@ -61,6 +129,45 @@ log_cap_bytes = 512 * 1024
 detached_process = 0x00000008
 create_new_process_group = 0x00000200
 create_no_window = 0x08000000
+# An HTTP header token: visible ASCII, no spaces.
+header_token_pattern = re.compile(r"^[!-~]+$")
+
+
+def fail_config(text):
+	print("ERROR .claude/tickets/config.json: " + text.encode("ascii", "replace").decode("ascii"))
+	sys.exit(1)
+
+
+def text_setting(key):
+	value = config.get(key)
+	if not isinstance(value, str) or not value.strip():
+		fail_config("{} must be a non-empty string".format(key))
+	return value
+
+
+# Returned by /api/health so a start or a stop can tell our server from anything else on the port. Read as they
+# stand here, checked by check_settings() for everything but --stop: that needs only the pid file, so a config
+# that is broken mid-upgrade must not stop it.
+service_marker = stop_marker(config) if stop_only else config.get("viewer_service")
+store_name = config.get("store_name")
+short_name = config.get("short_name")
+theme_key = config.get("theme_key")
+server_header = config.get("server_version")
+
+
+def check_settings():
+	"""Fail with a clean ERROR unless every setting the viewer serves with is usable; then use them."""
+	global service_marker, store_name, short_name, theme_key, server_header
+	service_marker = text_setting("viewer_service")
+	store_name = text_setting("store_name")
+	short_name = text_setting("short_name")
+	theme_key = text_setting("theme_key")
+	server_header = text_setting("server_version")
+	if not header_token_pattern.match(server_header):
+		fail_config("server_version must be visible ASCII without spaces (it is the HTTP Server header)")
+	page_values.update({"store_name": store_name, "short_name": short_name, "theme_key": theme_key})
+	viewer_handler.server_version = server_header
+
 
 content_types = {
 	".html": "text/html; charset=utf-8",
@@ -70,19 +177,28 @@ content_types = {
 	".png": "image/png",
 }
 
-# The whole site. Anything not listed is a 404: no directory listing and nothing a crafted path
-# (../, %2e%2e, backslashes) can reach, because a request is matched exactly, never joined to a path.
+lib_dir = os.path.join(viewer_dir, "lib")
+# 1.0.0 kept the libraries in <repo>/external/; served from there when <CLI_DIR>/lib/ lacks the file.
+legacy_lib_dir = os.path.join(repo_root or viewer_dir, "external")
+index_path = os.path.join(viewer_dir, "index.html")
+manifest_path = os.path.join(viewer_dir, "manifest.webmanifest")
+
+# The whole site: each route lists the files it may come from, the first that exists wins. Anything
+# not listed is a 404: no directory listing and nothing a crafted path (../, %2e%2e, backslashes) can
+# reach, because a request is matched exactly, never joined to a path.
 routes = {
-	"/": os.path.join(viewer_dir, "index.html"),
-	"/index.html": os.path.join(viewer_dir, "index.html"),
-	"/app.js": os.path.join(viewer_dir, "app.js"),
-	"/style.css": os.path.join(viewer_dir, "style.css"),
-	"/manifest.webmanifest": os.path.join(viewer_dir, "manifest.webmanifest"),
-	"/icons/icon-192.png": os.path.join(viewer_dir, "icons", "icon-192.png"),
-	"/icons/icon-512.png": os.path.join(viewer_dir, "icons", "icon-512.png"),
-	"/icons/apple-touch-icon.png": os.path.join(viewer_dir, "icons", "apple-touch-icon.png"),
-	"/lib/marked.min.js": os.path.join(viewer_dir, "lib", "marked", "marked.umd.min.js"),
-	"/lib/purify.min.js": os.path.join(viewer_dir, "lib", "dompurify", "purify.min.js"),
+	"/": [index_path],
+	"/index.html": [index_path],
+	"/app.js": [os.path.join(viewer_dir, "app.js")],
+	"/style.css": [os.path.join(viewer_dir, "style.css")],
+	"/manifest.webmanifest": [manifest_path],
+	"/icons/icon-192.png": [os.path.join(viewer_dir, "icons", "icon-192.png")],
+	"/icons/icon-512.png": [os.path.join(viewer_dir, "icons", "icon-512.png")],
+	"/icons/apple-touch-icon.png": [os.path.join(viewer_dir, "icons", "apple-touch-icon.png")],
+	"/lib/marked.min.js": [os.path.join(lib_dir, "marked", "marked.umd.min.js"),
+		os.path.join(legacy_lib_dir, "marked", "marked.umd.min.js")],
+	"/lib/purify.min.js": [os.path.join(lib_dir, "dompurify", "purify.min.js"),
+		os.path.join(legacy_lib_dir, "dompurify", "purify.min.js")],
 }
 
 # Scripts only from this origin (so a <script> that slipped past DOMPurify still cannot run);
@@ -90,6 +206,41 @@ routes = {
 content_security_policy = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
 	"img-src 'self' data: http: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
 	"frame-ancestors 'none'; form-action 'none'")
+
+# index.html's {{name}} placeholders; each value is HTML-escaped (quotes too) when the page is served.
+page_values = {
+	"store_name": "",
+	"short_name": "",
+	"id_prefix": ticket_store.id_prefix if ticket_store else "",
+	"theme_key": "",
+}
+placeholder_pattern = re.compile(r"\{\{([a-z_]+)\}\}")
+
+
+def render_page(body):
+	"""index.html with this project's names filled in, in one pass (a value is never re-scanned)."""
+	def value_of(match):
+		name = match.group(1)
+		if name not in page_values:
+			return match.group(0)
+		return html.escape(page_values[name], quote=True)
+	return placeholder_pattern.sub(value_of, body.decode("utf-8")).encode("utf-8")
+
+
+def render_manifest(body):
+	"""manifest.webmanifest with this project's names in place of the file's generic ones."""
+	manifest = json.loads(body.decode("utf-8"))
+	manifest["name"] = store_name + " Tickets"
+	manifest["short_name"] = short_name
+	manifest["description"] = "Read-only view of the {} project tickets.".format(store_name)
+	return (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+renderers = {
+	"/": render_page,
+	"/index.html": render_page,
+	"/manifest.webmanifest": render_manifest,
+}
 
 
 def utc_now():
@@ -135,8 +286,12 @@ def tickets_version():
 
 
 class viewer_handler(http.server.BaseHTTPRequestHandler):
-	server_version = "wb-tickets"
+	server_version = "ticket-viewer"  # replaced by check_settings() with config's server_version
 	sys_version = ""
+
+	def version_string(self):
+		# The base class joins server_version and sys_version with a space, which leaves one trailing.
+		return self.server_version
 
 	def send_body(self, status, body, content_type, cache):
 		self.send_response(status)
@@ -192,12 +347,18 @@ class viewer_handler(http.server.BaseHTTPRequestHandler):
 		if path == health_path:
 			self.send_json({"service": service_marker, "pid": os.getpid(), "bind": self.server.bind_address})
 			return
-		target = routes.get(path)
-		if target is None or not os.path.isfile(target):
+		target = None
+		for candidate in routes.get(path, []):
+			if os.path.isfile(candidate):
+				target = candidate
+				break
+		if target is None:
 			self.send_body(404, b"not found\n", "text/plain; charset=utf-8", "no-store")
 			return
 		with open(target, "rb") as handle:
 			body = handle.read()
+		if path in renderers:
+			body = renderers[path](body)
 		content_type = content_types.get(os.path.splitext(target)[1], "application/octet-stream")
 		# no-cache = revalidate every time, so an edited viewer shows on refresh.
 		self.send_body(200, body, content_type, "no-cache")
@@ -230,59 +391,78 @@ class viewer_server(http.server.ThreadingHTTPServer):
 		self.bind_address = bind_address
 		super().__init__((bind_address, port), viewer_handler)
 
+	def server_bind(self):
+		# Windows also lets a specific address bind beside a wildcard one; exclusive use refuses that too.
+		if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+			self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+		super().server_bind()
 
-def lan_addresses():
-	"""Private IPv4 addresses of this PC, the default-route adapter first."""
-	found = []
+
+def lan_address():
+	"""The private IPv4 address of the default-route adapter, or None.
+
+	Only that adapter is presented as reachable from the LAN: host-only adapters (WSL, Hyper-V's
+	Default Switch, VPNs) carry private addresses too, but a phone on the LAN cannot reach them.
+	"""
 	probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 	try:
 		# connect() on UDP only picks the outgoing interface; nothing is sent.
 		probe.connect(("192.0.2.1", 9))
-		found.append(probe.getsockname()[0])
+		text = probe.getsockname()[0]
 	except OSError:
-		pass
+		return None
 	finally:
 		probe.close()
 	try:
-		for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-			found.append(entry[4][0])
-	except OSError:
-		pass
-	result = []
-	for text in found:
 		address = ipaddress.ip_address(text)
-		if address.is_private and not address.is_loopback and not address.is_link_local and text not in result:
-			result.append(text)
-	return result
+	except ValueError:
+		return None
+	if address.is_private and not address.is_loopback and not address.is_link_local:
+		return text
+	return None
 
 
 def print_urls(port, bind_address):
 	print("ticket viewer: http://127.0.0.1:{}/".format(port))
 	if bind_address == lan_bind:
-		addresses = lan_addresses()
-		for address in addresses:
+		address = lan_address()
+		if address:
 			print("on the LAN:    http://{}:{}/".format(address, port))
-		if not addresses:
-			print("on the LAN:    no private IPv4 address found on this PC")
+		else:
+			print("on the LAN:    no private IPv4 address on the default-route adapter of this PC")
 	else:
 		print("LAN access:    off (bound to 127.0.0.1; start without --local-only for the phone)")
 
 
-def health(port):
+def health(port, marker=None):
+	"""The /api/health answer when it carries our marker (config's, or the one given), {} when something else
+	answers, None when nothing does."""
+	marker = marker if marker is not None else service_marker
+	if not port_open(port):
+		return None
 	try:
 		with urllib.request.urlopen("http://127.0.0.1:{}{}".format(port, health_path),
 				timeout=health_timeout_seconds) as response:
 			value = json.loads(response.read().decode("utf-8"))
 	except (OSError, ValueError):
 		return None
-	if isinstance(value, dict) and value.get("service") == service_marker:
+	if isinstance(value, dict) and marker is not None and value.get("service") == marker:
 		return value
 	return {}
 
 
-def port_taken(port):
+def valid_port(value):
+	"""True for an int (not a bool) in 1-65535. A pid file is data from disk, so its port is checked before use."""
+	return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 65535
+
+
+def port_open(port):
+	"""True when something accepts a connection on 127.0.0.1:port. Asked with a short timeout: a free port is refused
+	slowly on Windows, and a listener on localhost never needs longer. False for anything that is not a port."""
+	if not valid_port(port):
+		return False
 	probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-	probe.settimeout(health_timeout_seconds)
+	probe.settimeout(connect_probe_seconds)
 	try:
 		return probe.connect_ex(("127.0.0.1", port)) == 0
 	finally:
@@ -292,23 +472,109 @@ def port_taken(port):
 def read_pid_file():
 	try:
 		with open(pid_path, "r", encoding="utf-8") as handle:
-			return json.load(handle)
+			record = json.load(handle)
 	except (OSError, ValueError):
 		return None
+	return record if isinstance(record, dict) else None
 
 
 def write_pid_file(pid, port, bind_address):
+	"""Record this server. Besides where it serves: its health marker, so --stop can confirm it while config.json
+	is broken; its working folder, against which a relative script path on its command line is read; and its
+	creation time, so a later process that reuses the pid is never taken for it."""
 	os.makedirs(state_dir, exist_ok=True)
 	record = {"pid": pid, "port": port, "bind": bind_address, "script": os.path.abspath(__file__),
-		"started": utc_now()}
+		"service": service_marker, "cwd": os.getcwd(), "created": process_created(pid), "started": utc_now()}
 	with open(pid_path, "w", encoding="utf-8", newline="\n") as handle:
 		json.dump(record, handle, indent=2)
 		handle.write("\n")
 
 
-def remove_pid_file():
-	if os.path.isfile(pid_path):
+def is_integer(value):
+	return isinstance(value, int) and not isinstance(value, bool)
+
+
+def recorded_text(record, key):
+	"""A non-empty string the record holds under key, else None (a pid file from 1.0.0 lacks the newer keys)."""
+	value = record.get(key)
+	return value if isinstance(value, str) and value.strip() else None
+
+
+def process_created(pid):
+	"""The process's creation time in Windows FILETIME ticks, or None when it is gone, unreadable or not on Windows."""
+	if os.name != "nt" or not is_integer(pid) or not 0 < pid <= 0xFFFFFFFF:
+		return None
+	import ctypes
+	from ctypes import wintypes
+	kernel32 = ctypes.windll.kernel32
+	kernel32.OpenProcess.restype = wintypes.HANDLE
+	kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+	kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+	kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+	# PROCESS_QUERY_LIMITED_INFORMATION
+	handle = kernel32.OpenProcess(0x1000, False, pid)
+	if not handle:
+		return None
+	try:
+		times = [wintypes.FILETIME() for _ in range(4)]
+		if not kernel32.GetProcessTimes(handle, *[ctypes.byref(value) for value in times]):
+			return None
+		return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+	finally:
+		kernel32.CloseHandle(handle)
+
+
+def recorded_instance(record, pid):
+	"""True when pid is still the process that wrote record (the same creation time), False when the pid now
+	belongs to a later process, None when that cannot be told (a record without 'created', or no answer)."""
+	created = record.get("created")
+	if not is_integer(created):
+		return None
+	current = process_created(pid)
+	if current is None:
+		return None
+	return current == created
+
+
+def live_recorded_server(own_port):
+	"""The pid file's record when it names a running server of this script other than this process, else None.
+
+	Live means its /api/health answers with that pid, or its command line holds this script's path."""
+	record = read_pid_file()
+	if not record:
+		return None
+	try:
+		pid = int(record.get("pid", 0))
+	except (TypeError, ValueError):
+		return None
+	if pid <= 0 or pid == os.getpid():
+		return None
+	port = record.get("port")
+	if valid_port(port) and port == own_port:
+		# This process holds that port exclusively, so the server that recorded it has let it go: a stale record.
+		# (Probing it would only reach this process's own socket, which answers nothing until it serves.)
+		return None
+	same = recorded_instance(record, pid)
+	if same is False:
+		return None
+	if valid_port(port):
+		status = health(port)
+		if status and status.get("pid") == pid:
+			return record
+	if is_our_command_line(command_line_of(pid), recorded_text(record, "cwd") if same else None):
+		return record
+	return None
+
+
+def remove_pid_file(pid):
+	"""Delete serve.pid only while it still names pid, so nobody deletes another server's record."""
+	record = read_pid_file()
+	if record is None or record.get("pid") != pid:
+		return
+	try:
 		os.remove(pid_path)
+	except OSError:
+		pass
 
 
 def command_line_of(pid):
@@ -319,29 +585,125 @@ def command_line_of(pid):
 				return handle.read().replace(b"\0", b" ").decode("utf-8", "replace")
 		except OSError:
 			return ""
-	query = "(Get-CimInstance Win32_Process -Filter 'ProcessId={}').CommandLine".format(int(pid))
+	# PowerShell writes a pipe in the OEM codepage unless told otherwise, which mangles a non-ASCII path.
+	query = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+		"(Get-CimInstance Win32_Process -Filter 'ProcessId={}').CommandLine".format(int(pid)))
 	try:
 		result = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", query],
-			capture_output=True, text=True, timeout=20, creationflags=create_no_window)
+			capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+			creationflags=create_no_window)
 	except (OSError, subprocess.SubprocessError):
 		return ""
 	return result.stdout.strip()
 
 
+def long_path_name(path):
+	"""path with every 8.3 short component expanded (Windows, the file must exist), else path unchanged."""
+	if os.name != "nt":
+		return path
+	import ctypes
+	function = ctypes.windll.kernel32.GetLongPathNameW
+	function.restype = ctypes.c_uint32
+	size = 1024
+	for _ in range(2):
+		buffer = ctypes.create_unicode_buffer(size)
+		length = function(path, buffer, size)
+		if length == 0:
+			return path
+		if length < size:
+			return buffer.value
+		size = length + 1
+	return path
+
+
+def same_file_path(left, right):
+	"""True when two absolute paths name the same file whatever their case, slashes, 8.3 short components or
+	junctions and symlinks in the folder path."""
+	def canonical(path, resolve):
+		path = os.path.abspath(path)
+		if resolve:
+			path = os.path.realpath(path)
+		return os.path.normcase(long_path_name(path))
+	# realpath resolves junctions and symlinks. No samefile() fallback: a file system reporting file id 0 would make
+	# any file on the volume "the same".
+	try:
+		return canonical(left, False) == canonical(right, False) or canonical(left, True) == canonical(right, True)
+	except (OSError, ValueError):
+		return False
+
+
+def split_command_line(command_line):
+	"""The arguments of a process command line, split the way its own runtime did."""
+	if os.name == "nt":
+		import ctypes
+		from ctypes import wintypes
+		shell32 = ctypes.windll.shell32
+		shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+		shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+		ctypes.windll.kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+		count = ctypes.c_int(0)
+		parts = shell32.CommandLineToArgvW(command_line, ctypes.byref(count))
+		if parts:
+			try:
+				return [parts[index] for index in range(count.value)]
+			finally:
+				ctypes.windll.kernel32.LocalFree(ctypes.cast(parts, ctypes.c_void_p))
+		return []
+	return command_line.split()
+
+
+def is_our_command_line(command_line, cwd=None):
+	"""True when an argument of the command line is this very serve.py, however that path is spelled (long, 8.3
+	short, any case). An absolute argument always counts; a relative one (python -u tools/tickets/serve.py) only
+	when cwd, the process's own working folder as it recorded it, is given, and then read against it. A longer
+	name such as serve.py.bak, another script, or another folder's serve.py never counts."""
+	script = os.path.abspath(__file__)
+	if os.name != "nt":
+		# /proc/<pid>/cmdline was joined with spaces, which cannot be split back reliably.
+		return script in command_line
+	try:
+		arguments = split_command_line(command_line)
+	except (OSError, AttributeError, ValueError):
+		return False
+	if cwd is not None and not os.path.isabs(cwd):
+		cwd = None
+	for argument in arguments:
+		if not argument:
+			continue
+		if os.path.isabs(argument):
+			path = argument
+		elif cwd is not None:
+			path = os.path.join(cwd, argument)
+		else:
+			continue
+		if same_file_path(path, script):
+			return True
+	return False
+
+
+def report_serving(status, port, bind_address):
+	print("already serving (pid {}, bound to {})".format(status.get("pid"), status.get("bind")))
+	if status.get("bind") != bind_address:
+		print("note: it is bound to {}; run --stop, then start again to change that".format(status.get("bind")))
+	print_urls(port, status.get("bind"))
+
+
 def ensure_running(port, bind_address):
-	status = health(port)
-	if status:
-		print("already serving (pid {}, bound to {})".format(status.get("pid"), status.get("bind")))
-		if status.get("bind") != bind_address:
-			print("note: it is bound to {}; run --stop, then start again to change that".format(status.get("bind")))
-		print_urls(port, status.get("bind"))
-		return 0
-	if status is not None or port_taken(port):
+	# One quick connect tells a free port from a held one; only a held port is asked who holds it.
+	if port_open(port):
+		status = health(port)
+		if status:
+			report_serving(status, port, bind_address)
+			return 0
 		print("ERROR port {} is held by something that is not the ticket viewer; not starting".format(port))
 		return 1
 	os.makedirs(state_dir, exist_ok=True)
-	if os.path.isfile(log_path) and os.path.getsize(log_path) > log_cap_bytes:
-		os.remove(log_path)
+	try:
+		if os.path.isfile(log_path) and os.path.getsize(log_path) > log_cap_bytes:
+			os.remove(log_path)
+	except OSError:
+		# Another start is trimming or writing it; the log is only a debugging aid.
+		pass
 	arguments = [sys.executable, os.path.abspath(__file__), "--foreground", "--port", str(port)]
 	if bind_address == local_bind:
 		arguments.append("--local-only")
@@ -353,8 +715,9 @@ def ensure_running(port, bind_address):
 		options["creationflags"] = detached_process | create_new_process_group | create_no_window
 	else:
 		options["start_new_session"] = True
+	# The child records serve.pid itself once it holds the port; this process never writes or deletes it,
+	# so a start that loses a race for the port cannot clobber the winner's record.
 	child = subprocess.Popen(arguments, **options)
-	write_pid_file(child.pid, port, bind_address)
 	deadline = time.monotonic() + start_wait_seconds
 	while time.monotonic() < deadline:
 		status = health(port)
@@ -363,9 +726,14 @@ def ensure_running(port, bind_address):
 			print_urls(port, bind_address)
 			return 0
 		if child.poll() is not None:
-			break
+			# Our server has exited. When another start won the race for the port, that one serves it;
+			# keep asking while the port is held, since the winner may still be coming up.
+			if status:
+				report_serving(status, port, bind_address)
+				return 0
+			if not port_open(port):
+				break
 		time.sleep(start_poll_seconds)
-	remove_pid_file()
 	print("ERROR the server did not come up; see {}".format(os.path.relpath(log_path, repo_root)))
 	return 1
 
@@ -373,32 +741,75 @@ def ensure_running(port, bind_address):
 def stop():
 	record = read_pid_file()
 	if not record:
-		print("nothing recorded in {}; nothing stopped".format(os.path.relpath(pid_path, repo_root)))
+		print("nothing recorded in {}; nothing stopped".format(
+			os.path.relpath(pid_path, repo_root) if repo_root else "build/tickets/serve.pid"))
 		return 0
-	pid = int(record.get("pid", 0))
-	status = health(int(record.get("port", default_port)))
-	confirmed = bool(status) and status.get("pid") == pid
+	try:
+		pid = int(record.get("pid", 0))
+	except (TypeError, ValueError):
+		pid = 0
+	port = record.get("port")
+	# A pid a later process has taken is never confirmed, whatever answers on the port.
+	same = recorded_instance(record, pid) if pid > 0 else None
+	if same is False:
+		remove_pid_file(record.get("pid"))
+		print("recorded pid {} is not running (a later process has that pid); cleared the pid file".format(pid))
+		return 0
+	# The marker config.json gives, then the one the server recorded (a broken or missing config.json gives none; a
+	# config.json changed while the viewer ran gives one the server does not answer with).
+	markers = []
+	for marker in (service_marker, recorded_text(record, "service")):
+		if marker is not None and marker not in markers:
+			markers.append(marker)
+	confirmed = False
+	if valid_port(port):
+		for marker in markers:
+			status = health(port, marker)
+			if status and status.get("pid") == pid:
+				confirmed = True
+				break
 	if not confirmed:
-		command_line = command_line_of(pid)
+		command_line = command_line_of(pid) if pid > 0 else ""
 		if not command_line:
-			remove_pid_file()
+			remove_pid_file(record.get("pid"))
 			print("recorded pid {} is not running; cleared the pid file".format(pid))
 			return 0
-		# A detached start passes this script's absolute path, so a match is our server and nothing else.
-		confirmed = os.path.abspath(__file__).lower() in command_line.lower()
+		# A detached start passes this script's absolute path, long or 8.3 short, so a match is our server and
+		# nothing else. A foreground start may pass a relative one: that is read against the folder the server
+		# recorded, and only while the pid is still the process that recorded it.
+		confirmed = is_our_command_line(command_line, recorded_text(record, "cwd") if same else None)
 	if not confirmed:
 		print("ERROR recorded pid {} is not this ticket server; not stopping it".format(pid))
 		return 1
 	os.kill(pid, signal.SIGTERM)
-	remove_pid_file()
+	remove_pid_file(record.get("pid"))
 	print("stopped the ticket viewer (pid {})".format(pid))
 	return 0
 
 
 def run_foreground(port, bind_address):
-	server = viewer_server(bind_address, port)
-	# Recorded here too, so --stop and the idempotent start also know a foreground run.
-	write_pid_file(os.getpid(), port, bind_address)
+	try:
+		server = viewer_server(bind_address, port)
+	except OSError as error:
+		# Nothing is recorded or removed: serve.pid belongs to whichever server holds the port.
+		log_line("cannot bind {}:{} (pid {}): {}".format(bind_address, port, os.getpid(), error))
+		status = health(port)
+		if status:
+			print("ERROR port {} is already served by the ticket viewer (pid {}); run --stop first".format(
+				port, status.get("pid")))
+		else:
+			print("ERROR cannot bind {}:{} ({})".format(bind_address, port, error))
+		return 1
+	# Written only now that this process holds the port, so --stop and the idempotent start find it, and
+	# never over the record of a live server of this script: that one keeps the record, and this one (a
+	# second port, a test) is reached from its own console only.
+	other = live_recorded_server(port)
+	if other is None:
+		write_pid_file(os.getpid(), port, bind_address)
+	else:
+		note = ("serve.pid names the running viewer (pid {}, port {}); this one (pid {}) is not recorded, so "
+			"--stop will not reach it".format(other.get("pid"), other.get("port"), os.getpid()))
+		log_line("note: " + note)  # echoed to the console too
 	log_line("serving on {}:{} (pid {})".format(bind_address, port, os.getpid()))
 	if sys.stdout is not None:
 		try:
@@ -413,7 +824,7 @@ def run_foreground(port, bind_address):
 	finally:
 		server.server_close()
 		log_line("stopped (pid {})".format(os.getpid()))
-		remove_pid_file()
+		remove_pid_file(os.getpid())
 	return 0
 
 
@@ -423,22 +834,39 @@ def use_data_dir(path):
 	ticket_store.schema_path = os.path.join(path, "ticket.schema.json")
 
 
+def configured_port():
+	"""viewer_port from config.json; a clean ERROR naming the key when it is missing or not a port."""
+	if "viewer_port" not in config:
+		fail_config("missing 'viewer_port', the port this viewer serves on (in 18000-19000 and unique on this "
+			"PC); add it, or pass --port")
+	port = config["viewer_port"]
+	if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+		fail_config("viewer_port must be a port number (1-65535), not {}".format(json.dumps(port)))
+	return port
+
+
 def main():
-	parser = argparse.ArgumentParser(description="hba-lib ticket viewer (read-only).")
-	parser.add_argument("--port", type=int, default=default_port)
+	shown_name = ticket_store.ascii_text(store_name) if ticket_store else "the"
+	parser = argparse.ArgumentParser(description="{} ticket viewer (read-only).".format(shown_name))
+	parser.add_argument("--port", type=int, help="serve on this port instead of config.json's viewer_port")
 	parser.add_argument("--local-only", action="store_true", help="bind 127.0.0.1 instead of the LAN")
 	parser.add_argument("--foreground", action="store_true", help="run in this console")
 	parser.add_argument("--stop", action="store_true", help="stop the recorded server")
 	parser.add_argument("--data-dir", help="serve tickets from this directory instead (a test fixture)")
 	args = parser.parse_args()
+	if args.stop:
+		return stop()
 	if args.data_dir:
 		use_data_dir(os.path.abspath(args.data_dir))
 	bind_address = local_bind if args.local_only else lan_bind
-	if args.stop:
-		return stop()
+	check_settings()
+	if args.port is not None and not 1 <= args.port <= 65535:
+		print("ERROR --port must be a port number (1-65535), not {}".format(args.port))
+		return 1
+	port = args.port if args.port is not None else configured_port()
 	if args.foreground:
-		return run_foreground(args.port, bind_address)
-	return ensure_running(args.port, bind_address)
+		return run_foreground(port, bind_address)
+	return ensure_running(port, bind_address)
 
 
 if __name__ == "__main__":

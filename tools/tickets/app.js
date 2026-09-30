@@ -1,16 +1,22 @@
-/* hba-lib Tickets viewer - read-only. Data: GET /api/tickets (read fresh from .claude/tickets). */
+/* Ticket viewer - read-only. Data: GET /api/tickets (read fresh from .claude/tickets). The project's
+   name, id prefix and theme key come from data- attributes that serve.py fills in on <html>. */
 (function () {
 	"use strict";
 
-	var status_order = ["open", "in_progress", "blocked", "done", "wont_do"];
+	// A status missing here (a project's own schema may add one) still shows, as a neutral pill.
+	var status_order = ["open", "in_progress", "in_review", "blocked", "done", "wont_do"];
 	// "open" is stored; the user asked to see it as TODO (2026-09-30).
-	var status_labels = { open: "TODO", in_progress: "In progress", blocked: "Blocked", done: "Done", wont_do: "Won't do" };
+	var status_labels = { open: "TODO", in_progress: "In progress", in_review: "In review", blocked: "Blocked", done: "Done", wont_do: "Won't do" };
 	var severity_order = ["critical", "high", "medium", "low"];
 	var severity_labels = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
-	var active_statuses = ["open", "in_progress", "blocked"];
-	var theme_key = "wb-tickets-theme";
-	var ticket_id_pattern = /\bHBA-\d{4,}\b/g;
-	var hash_id_pattern = /^#(HBA-\d{4,})$/;
+	var active_statuses = ["open", "in_progress", "in_review", "blocked"];
+	var page_data = document.documentElement.dataset;
+	var page_title = (page_data.storeName || "Project") + " Tickets";
+	var theme_key = page_data.themeKey || "tickets-theme";
+	// config.json's id_prefix, taken literally; any capitals-and-hyphen prefix when the page lacks it.
+	var id_prefix_source = /^[A-Z][A-Z0-9]*-$/.test(page_data.idPrefix || "") ? escape_regex(page_data.idPrefix) : "[A-Z][A-Z0-9]*-";
+	var ticket_id_pattern = new RegExp("\\b" + id_prefix_source + "\\d{4,}\\b", "g");
+	var hash_id_pattern = new RegExp("^#(" + id_prefix_source + "\\d{4,})$");
 	// Matches the phone breakpoint in style.css: below it, list and detail are separate views.
 	var single_view_query = window.matchMedia("(max-width: 899px)");
 	var theme_colors = { dark: "#2d2d30", light: "#eeeef2" };
@@ -46,6 +52,10 @@
 		sort_up: "M8 4 3 10h10z",
 		sort_down: "M8 12 3 6h10z"
 	};
+
+	function escape_regex(text) {
+		return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
 
 	function $(id) {
 		return document.getElementById(id);
@@ -435,7 +445,7 @@
 	function render_markdown(text) {
 		var container = el("div", "markdown");
 		var html = window.marked.parse(text || "", { gfm: true, breaks: false });
-		container.innerHTML = window.DOMPurify.sanitize(html, { USE_PROFILE: { html: true } });
+		container.innerHTML = window.DOMPurify.sanitize(html, { USE_PROFILES: { html: true } });
 		container.querySelectorAll("table").forEach(function (table) {
 			var wrap = el("div", "table-wrap");
 			table.parentNode.insertBefore(wrap, table);
@@ -456,7 +466,7 @@
 		return container;
 	}
 
-	/* Turn bare HBA-NNNN mentions into links, outside code and existing links. */
+	/* Turn bare mentions of this store's ids (prefix and digits) into links, outside code and existing links. */
 	function link_ticket_ids(root) {
 		var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
 			acceptNode: function (node) {
@@ -567,7 +577,7 @@
 			links_block(ticket), render_markdown(ticket.body)]);
 		pane.appendChild(detail);
 		pane.scrollTop = 0;
-		document.title = ticket.id + " - hba-lib Tickets";
+		document.title = ticket.id + " - " + page_title;
 	}
 
 	/* --- routing: the hash selects a ticket, so a link can point at one ------------------- */
@@ -577,7 +587,7 @@
 		state.selected = match ? match[1] : null;
 		document.body.classList.toggle("show-detail", !!state.selected);
 		if (!state.selected) {
-			document.title = "hba-lib Tickets";
+			document.title = page_title;
 			state.opened_from_list = false;
 		}
 		render_list();

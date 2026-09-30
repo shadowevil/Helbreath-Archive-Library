@@ -1,7 +1,7 @@
 {
   "id": "HBA-0025",
   "summary": "Upgrade the ticket system to 1.1.0 (config-driven, in_review, hooks package, request rules)",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "backlog",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:21:25Z",
-  "updated": "2026-09-30T19:24:34Z",
+  "updated": "2026-09-30T21:04:39Z",
   "links": {
     "commits": [],
     "files": [],
