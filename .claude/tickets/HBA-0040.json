@@ -1,7 +1,7 @@
 {
   "id": "HBA-0040",
   "summary": "Upgrade the ticket system from 1.2.0 to Ticket Master's release 1.2.1 (hooks self-test, B35)",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T23:15:58Z",
-  "updated": "2026-09-30T23:15:58Z",
+  "updated": "2026-09-30T23:39:08Z",
   "links": {
     "commits": [],
     "files": [],

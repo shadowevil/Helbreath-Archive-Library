@@ -1,7 +1,7 @@
 {
   "id": "HBA-0023",
   "summary": "xcheck harness gaps: error text, damage on dict/enc/spanned, wrong key, memory cap, meta types, selftest",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "project",
   "target_patch": "next",
@@ -11,9 +11,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-09-30T22:03:31Z",
+  "updated": "2026-09-30T23:38:55Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "f5e54d6"
+    ],
     "files": [
       "tools/xcheck/xcheck.py"
     ],
@@ -21,5 +23,5 @@
       "HBA-0004"
     ]
   },
-  "body": "Gaps in `tools/xcheck/xcheck.py`, found by the test agent's review, 2026-09-30:\n- It asserts only exit codes, not error text, so HBA-0016 (entry named in messages) could regress silently, and an unrelated failure would satisfy a header check.\n- Damage runs only on clear archives, never on dict, encrypted or spanned ones. Extract is tested only on a stored-raw corrupt entry, so zstd decode failure is never exercised. Metadata-with-corrupt-entry covers `list` only, not tree, inspect or stats, and does not compare the damaged listing with the intact one or across the CLIs.\n- It cannot forge entry-level lies under a valid trailer hash, because Python has no xxh3-128 in the standard library. So the allocation guards are tested only by the C++ Debug selftest, and hbacs has no equivalent.\n- There is no memory assertion. Header damage cases peaked at 2-30 MB, so a cap of about 256 MB on damage cases would catch allocation regressions.\n- There are no wrong-key or missing-key checks (HBA-0019).\n- All inputs are type `data`, so meta (image, spritesheet, audio) is never cross-checked. There is no spanned golden. Truncation is only \"minus 10 bytes\". `hbacli selftest` (Debug) is not run.\n\n**Done when:** each gap is covered or recorded here as out of scope, and the harness still passes in Debug and Release.\n\nSource: test agent review, 2026-09-30.\n\n**2026-09-30 (test agent, HBA-0017 pass):** no Release path writes a spanned set. `splitwrite` is Debug-only in both CLIs, and `hbacs convert-client` needs a PAK client root. So Release spanned-write kill tests cannot run, and the harness has no spanned write case. A small fixture or a Release-available split write would close this.\n"
+  "body": "Gaps in `tools/xcheck/xcheck.py`, found by the test agent's review, 2026-09-30:\n- It asserts only exit codes, not error text, so HBA-0016 (entry named in messages) could regress silently, and an unrelated failure would satisfy a header check.\n- Damage runs only on clear archives, never on dict, encrypted or spanned ones. Extract is tested only on a stored-raw corrupt entry, so zstd decode failure is never exercised. Metadata-with-corrupt-entry covers `list` only, not tree, inspect or stats, and does not compare the damaged listing with the intact one or across the CLIs.\n- It cannot forge entry-level lies under a valid trailer hash, because Python has no xxh3-128 in the standard library. So the allocation guards are tested only by the C++ Debug selftest, and hbacs has no equivalent.\n- There is no memory assertion. Header damage cases peaked at 2-30 MB, so a cap of about 256 MB on damage cases would catch allocation regressions.\n- There are no wrong-key or missing-key checks (HBA-0019).\n- All inputs are type `data`, so meta (image, spritesheet, audio) is never cross-checked. There is no spanned golden. Truncation is only \"minus 10 bytes\". `hbacli selftest` (Debug) is not run.\n\n**Done when:** each gap is covered or recorded here as out of scope, and the harness still passes in Debug and Release.\n\nSource: test agent review, 2026-09-30.\n\n**2026-09-30 (test agent, HBA-0017 pass):** no Release path writes a spanned set. `splitwrite` is Debug-only in both CLIs, and `hbacs convert-client` needs a PAK client root. So Release spanned-write kill tests cannot run, and the harness has no spanned write case. A small fixture or a Release-available split write would close this.\n\n**Done, 2026-09-30 (PM, f5e54d6):** every gap covered or recorded:\n- Error text: asserted (entry named on verify and extract of a corrupt entry; \"corrupt\"/\"truncated\"/\"incomplete\"/\"missing\"/\"wrong size\" for header damage and truncation; \"key\" for key errors). It found HBA-0035 on its first run (hbacli extract did not name the entry on zstd and decrypt failures; fixed in f5e54d6).\n- Damage on dict, encrypted and spanned archives: yes, with a stored-raw and a zstd target (in a sidecar when spanned). Extract of a zstd entry exercises decode failure. list, stats, inspect and tree on a set with corrupt entries equal the intact set and agree across the CLIs.\n- Memory assertion: peak working set of each damaged-input child, ceiling 256 MB (`--damage-mem-mb`); highest peak in a full run 110 MB Debug, 52 MB Release.\n- Wrong key / missing key / 31-byte keyfile: section `keys` (HBA-0019 behaviour now checked).\n- Meta types: image, spritesheet and audio entries (default meta; the CLIs take no geometry) in matrix and damage; real meta is covered by `--real`.\n- Spanned golden: `native-spanned.hba` and `dotnet-spanned.hba` (+ `.hbap1`); a Release-available split write exists now (`split`, HBA-0027), so spanned writes and kills are tested in Release (sections `spanned`, `finish`).\n- Truncation: six cuts (10 bytes, into the trailer, to the trailer start, half, 100 bytes, empty) plus short and missing sidecars.\n- `hbacli selftest`: section `selftest` (Debug).\n- Out of scope, recorded: forging entry-level lies under a valid trailer hash needs xxh3-128, which Python's standard library lacks; the C++ Debug selftest covers it for hbacli, and hbacs has no equivalent.\nResult at f5e54d6: Debug 6068 checks, Release 6067 checks, 0 failed.\n"
 }

@@ -7,7 +7,7 @@ Tickets are the project's queue of findings and asks: JSON files in the repo wit
 the user can see them. **Chat is still where a finding is reported; the ticket is where it is kept.**
 
 **The procedure is the `tickets` skill** (`.claude/skills/tickets/SKILL.md`, from the ticket system release that
-Ticket Master maintains; hba-lib runs 1.2.0): load it whenever a ticket is read, filed, updated or closed. This
+Ticket Master maintains; hba-lib runs 1.2.1): load it whenever a ticket is read, filed, updated or closed. This
 doc holds the rules; where the two differ, this doc wins.
 
 Contents: 1. where tickets live - 2. the fields - 3. filing and updating (the CLI) - 4. the viewer -
