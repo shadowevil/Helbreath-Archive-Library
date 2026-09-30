@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0034",
+  "summary": "archive::open() of a spanned set has no identity check or retry while a save swaps volumes",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "bug"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:02:34Z",
+  "updated": "2026-09-30T22:02:34Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0026"
+    ]
+  },
+  "body": "`hb::hba::archive::open()` (the full load, not `mount()`) still reads the primary and then each sidecar by name, with no check that the names still hold the files of one save and no retry. A spanned save landing at that moment makes `open()` fail (cleanly: section 11 lengths or content hashes), where `mount()` since HBA-0026 would detect it and retry.\n\n**Done when:** `open()` reads a spanned set with the same identity check and retry as `mount()` (or reads through the same held handles), with a selftest or stress case; Release and Debug build clean.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n"
+}

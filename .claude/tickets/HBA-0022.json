@@ -1,7 +1,7 @@
 {
   "id": "HBA-0022",
   "summary": "hbacs holds the whole data region in memory for list/stats, and verify peaks at ~2 GB on spanned minimaps",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "dotnet",
   "target_patch": "next",
@@ -11,13 +11,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-09-30T21:21:20Z",
+  "updated": "2026-09-30T22:22:24Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "962cf4c"
+    ],
     "files": [],
     "tickets": [
       "HBA-0012"
     ]
   },
-  "body": "hbacs still reads the whole data region into memory for metadata commands, though it no longer decodes payloads (HBA-0012). Measured by the test agent, 2026-09-30, Release, peak working set:\n\n| archive | command | hbacs | hbacli |\n|---|---|---|---|\n| minimaps (spanned, 188 entries, 451 MB data) | list / stats | 460 MB | 2 MB |\n| minimaps | verify | 2082 MB | 33 MB |\n| general.hba (36 MB) | list / stats | 64 MB | 2 MB |\n\nMedian time on minimaps: hbacs list 295 ms and stats 316 ms, against 13 ms for hbacli; verify 2353 ms against 2163 ms. The Workbench builds on Hba.Core, so its open path likely pays the same memory cost (not measured).\n\n**Done when:** hbacs list, stats and inspect read only the directory, and verify streams entries one at a time; peaks stay well below the archive size, measured in Debug and Release.\n\nSource: test agent report, 2026-09-30.\n"
+  "body": "hbacs still reads the whole data region into memory for metadata commands, though it no longer decodes payloads (HBA-0012). Measured by the test agent, 2026-09-30, Release, peak working set:\n\n| archive | command | hbacs | hbacli |\n|---|---|---|---|\n| minimaps (spanned, 188 entries, 451 MB data) | list / stats | 460 MB | 2 MB |\n| minimaps | verify | 2082 MB | 33 MB |\n| general.hba (36 MB) | list / stats | 64 MB | 2 MB |\n\nMedian time on minimaps: hbacs list 295 ms and stats 316 ms, against 13 ms for hbacli; verify 2353 ms against 2163 ms. The Workbench builds on Hba.Core, so its open path likely pays the same memory cost (not measured).\n\n**Done when:** hbacs list, stats and inspect read only the directory, and verify streams entries one at a time; peaks stay well below the archive size, measured in Debug and Release.\n\nSource: test agent report, 2026-09-30.\n\n**Verified, 2026-09-30 (test agent, copies of the 962cf4c build, Debug and Release, real shipping archives):** peak working set, median of 7, measured: hbacs list/stats/inspect/tree 26.4-27.8 MB on the spanned minimaps set (was 457) and general.hba; verify 77.7-78.2 MB on minimaps (was 2082), 43.8-44.4 MB on general. list/stats/verify --json agree with hbacli on minimaps (188 rows), general (43), tiles (63). Saving while open works (add to general and to minimaps, both CLIs verify, sha256 of extracts match, no .tmp left). The encrypted move-then-save fix holds in all four writer/config combinations. Damaged inputs (truncations, trailer/directory flips, payload flips, short or missing sidecars) are refused or reported per entry with no wrong bytes. Not reproduced: the 1648 ms minimaps verify time (measured 1873-1915 ms on a noisy machine; hbacli's own verify varied 1719-2207 ms in the same runs), so the time claim is unconfirmed, not failed. xcheck 2441/2441 Debug and Release at integration (PM).\n"
 }

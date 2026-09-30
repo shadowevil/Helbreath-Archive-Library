@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0031",
+  "summary": "Spec is ambiguous on zstd frames without a declared content size; Hba.Core rejects them",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "dotnet",
+    "native"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:02:34Z",
+  "updated": "2026-09-30T22:02:34Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0022"
+    ]
+  },
+  "body": "Spec sect. 10 says a reader checks \"that the blob's zstd frame declares a content size (when it declares one) equal to raw_size\", which implies a frame without a declared content size is valid. `Hba.Core` rejects such a frame (it did before HBA-0022 too); whether `hb::hba` accepts it is not checked. Both writers always declare the size, so no archive either toolkit writes is affected.\n\nMeasured facts: none; found by the dotnet agent reading `Payload.cs`/`Archive.cs` against the spec during HBA-0022, 2026-09-30. Native behaviour: unverified.\n\n**Done when:** the spec says whether a declared content size is required (simplest: writers MUST declare it and readers MAY reject a frame without one, which bounds allocation), and both readers do the same on a hand-made frame without one; the harness or a selftest covers it.\n\nSource: dotnet agent report on HBA-0022, 2026-09-30.\n"
+}
