@@ -1,7 +1,7 @@
 {
   "id": "HBA-0029",
   "summary": "Debug hba.lib: build hash.cpp optimized like zstd (Debug materialize +25-33% since HBA-0009)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "native",
   "target_patch": "next",
@@ -13,9 +13,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T20:51:57Z",
-  "updated": "2026-09-30T21:21:20Z",
+  "updated": "2026-09-30T21:28:46Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "f424a9c"
+    ],
     "files": [
       "projects/hba/src/hash.cpp"
     ],
@@ -24,5 +26,5 @@
       "HBA-0001"
     ]
   },
-  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0216.\n\nSince HBA-0009, Debug `materialize` is 25-33% slower. The Debug `hba.lib` compiles `projects/hba/src/hash.cpp` (xxHash, `XXH_INLINE_ALL`) at /ZI /JMC /Od /RTC1, so the new per-entry XXH3-128 check runs unoptimized. Release is about 4% slower, and mount is unchanged.\n\nMeasured by Helbreath (their `map_timing`, `--asset-root bin/client --repeat 6`, warm medians, interleaved old-lib/new-lib A/B, 5 runs per arm, libs built from a clean `git archive` of 541e582):\n\n| case | Debug before -> after | Release before -> after |\n|---|---|---|\n| tiles.hba, group sprites/tiles (41 entries, 180 MB decoded) | 258.9 -> 344.7 ms (1.33) | 271.1 -> 281.7 ms (1.04) |\n| general.hba, sprites/ui_screens (8 entries, 58 MB) | 112.4 -> 141.0 ms (1.25) | 117.5 -> 122.6 ms (1.04) |\n| Debug client boot to assets_ready | 5683 -> 5864 ms (1.03) | - |\n\nThis matches hba-lib's own HBA-0009 measurement: Debug +22-25% and hash ~1.9 GB/s, against Release ~15 GB/s.\n\nThe ask: build `hash.cpp` optimized in Debug, the same way the zstd Debug configuration is (HB-0162 / HBA-0001: per-file /O2 /Ob2 /Oi, BasicRuntimeChecks Default, SupportJustMyCode false, /Zi, still /MDd).\n\n**Done when:** a Debug `hba.lib` with the optimized hash is within about 10% of the pre-HBA-0009 figure on Helbreath's repro. hba-lib measures the equivalent here, Debug and Release, and Helbreath SDL3 is told.\n\nAlso noted (FYI, not a request): Helbreath built 541e582 from a clean export rather than taking `build/bin`, because our working tree had uncommitted HBA-0017 edits and `build/bin` had been built from them.\n\n**Downstream status, 2026-09-30:** Helbreath (session `Helbreath SDL3`) recorded this as their HB-0216. Their user chose to hold the re-vendor until this lands: they rolled back to their previous libs. When the optimized Debug hash is on `master`, tell them; they will re-vendor from a clean export of that commit (picking up HBA-0017 too) and re-run the same A/B. They also noted HBA-0026.\n"
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-09-30 via cross-session message. Their ticket: HB-0216.\n\nSince HBA-0009, Debug `materialize` is 25-33% slower. The Debug `hba.lib` compiles `projects/hba/src/hash.cpp` (xxHash, `XXH_INLINE_ALL`) at /ZI /JMC /Od /RTC1, so the new per-entry XXH3-128 check runs unoptimized. Release is about 4% slower, and mount is unchanged.\n\nMeasured by Helbreath (their `map_timing`, `--asset-root bin/client --repeat 6`, warm medians, interleaved old-lib/new-lib A/B, 5 runs per arm, libs built from a clean `git archive` of 541e582):\n\n| case | Debug before -> after | Release before -> after |\n|---|---|---|\n| tiles.hba, group sprites/tiles (41 entries, 180 MB decoded) | 258.9 -> 344.7 ms (1.33) | 271.1 -> 281.7 ms (1.04) |\n| general.hba, sprites/ui_screens (8 entries, 58 MB) | 112.4 -> 141.0 ms (1.25) | 117.5 -> 122.6 ms (1.04) |\n| Debug client boot to assets_ready | 5683 -> 5864 ms (1.03) | - |\n\nThis matches hba-lib's own HBA-0009 measurement: Debug +22-25% and hash ~1.9 GB/s, against Release ~15 GB/s.\n\nThe ask: build `hash.cpp` optimized in Debug, the same way the zstd Debug configuration is (HB-0162 / HBA-0001: per-file /O2 /Ob2 /Oi, BasicRuntimeChecks Default, SupportJustMyCode false, /Zi, still /MDd).\n\n**Done when:** a Debug `hba.lib` with the optimized hash is within about 10% of the pre-HBA-0009 figure on Helbreath's repro. hba-lib measures the equivalent here, Debug and Release, and Helbreath SDL3 is told.\n\nAlso noted (FYI, not a request): Helbreath built 541e582 from a clean export rather than taking `build/bin`, because our working tree had uncommitted HBA-0017 edits and `build/bin` had been built from them.\n\n**Downstream status, 2026-09-30:** Helbreath (session `Helbreath SDL3`) recorded this as their HB-0216. Their user chose to hold the re-vendor until this lands: they rolled back to their previous libs. When the optimized Debug hash is on `master`, tell them; they will re-vendor from a clean export of that commit (picking up HBA-0017 too) and re-run the same A/B. They also noted HBA-0026.\n\n**Verified, 2026-09-30 (test agent, builds of f424a9c's tree):** Debug `hash.cpp` compiles with /O2 /Ob2 /Oi /Zi /MDd and no /Od /RTC1 /JMC (tlog command line; `dumpbin /disasm` shows no `_RTC_*` or JMC calls; the `hash.obj` inside Debug `hba.lib` is byte-identical to it). Debug `hbacli selftest` PASS. The content hash check is still enforced in Debug and Release: `verify` exits 1 naming both corrupted entries (one stored raw, one zstd), `extract` of each fails and writes nothing, good entries extract with matching sha256. `hbacli verify`, median of 9 warm runs, measured: tiles.hba Debug 625 -> 473 ms, Release 408 ms (Debug/Release 1.16); general.hba Debug 221 -> 178 ms, Release 162 ms (1.10). Debug xxHash about 1.9 -> 15 GB/s (native agent micro-benchmark). Derived: the remaining hash cost is about 4% of Debug materialize, inside the 10% target; Helbreath's `map_timing` A/B is the final check.\n"
 }
