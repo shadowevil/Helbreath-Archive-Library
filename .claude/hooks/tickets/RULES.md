@@ -24,12 +24,14 @@ The step lists are in the ticket system's `docs/ADOPTING.md` (a new install) and
 existing copy). In short:
 
 1. For the review, run the self-test on the staged copy, before anything is installed. It must end in
-   `0 failure(s)`, and it writes nothing inside the staged folder (see "The self-test writes nothing" below):
+   `0 failure(s)`, and it writes nothing inside the staged folder (see "The self-test writes nothing in a
+   staged copy" below):
 
        python -I -S -B <staged copy>/prompt_guard.py --self-test
 
    `<staged copy>` is the staged `hooks/tickets` folder, wherever it sits: for example
-   `<export>/payload/dot-claude/hooks/tickets`, or any folder you copied it to.
+   `<export>/payload/dot-claude/hooks/tickets`, or any folder you copied it to. Its throwaway folders go to the
+   system temp folder, or to a folder you name with `--scratch <dir>` (see "`--scratch <dir>`" below).
 2. Copy `payload/dot-claude/hooks/tickets/` to `<repo>/.claude/hooks/tickets/`, the whole folder. On an
    upgrade, replace the folder but keep your own `hooklib/policy.py` if you have enforced a rule.
 3. Merge `settings.snippet.json` into `<repo>/.claude/settings.json` by hand: add its three entries to the
@@ -39,6 +41,14 @@ existing copy). In short:
 5. Run the self-test again, from `<repo>` on the installed path. It must end in `0 failure(s)`:
 
        python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test
+
+   If your project keeps every write inside the repo and never uses the system temp folder, give it a folder
+   of yours instead (it must exist, outside `.claude/hooks/tickets/` and `.claude/tickets/`; gitignore it):
+
+       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch working/selftest
+
+   Or skip the installed run and rely on the staged one of step 1, run from an export outside the repo: it
+   tests the same files.
 
 6. Check the config keys below. Nothing else is edited: the hooks read everything from the project.
 
@@ -95,7 +105,8 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
                                shell.py         static write/delete targets of a Bash/PowerShell command
                                ticket_store.py  read-only view of the ticket store (active tickets by requester)
                                runner.py        the UserPromptSubmit flow and the PreToolUse flow
-                               fixtures.py      self-test fixtures (Checker, scratch root, stub projects, loopback servers)
+                               fixtures.py      self-test fixtures (Checker, scratch root and its checks, stub projects,
+                                                loopback servers)
                                selftest.py      the `--self-test` collector
       rules/prompt/            t1_viewer_after_quiet_spell.py (T1)
       rules/write/             t2_ticket_system_fork.py (T2)
@@ -139,34 +150,78 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
   cd'd into a subfolder therefore never grows a stray `build/hooks/tickets/` there.
 - **Runtime files** (gitignored, under `build/`): `build/hooks/tickets/hits.jsonl` (rotates to `.1` at 5 MB)
   and `build/hooks/tickets/prompt_clock.json` (the previous prompt: `ts`, `iso`, `session`, `kind`).
-- **The self-test writes nothing in the project, or in a staged copy.** A staged copy can sit in any folder.
-  Its throwaway projects are folders named `tickets-selftest-*` directly under the system temp folder
-  (`tempfile.gettempdir()`, from `TMP` / `TEMP`), one per case group, each removed when its group ends, also
-  when a case fails or raises.
-  - **Protected folders:** this package's own folder always, and the tree around it only when it has a known
-    shape: `<project>/.claude/hooks/tickets` (installed: the project) or `<export>/payload/dot-claude/hooks/tickets`
-    (an export: its `payload/`). A copy staged in any other folder protects only its own folder, so the
-    folders above it are never mistaken for a project.
-  - **Refusal:** if the temp folder lies inside a protected folder, or no scratch folder can be created and
-    written there, the self-test prints one line, `self-test: refused: <reason>`, writes nothing, and exits 2
-    (1 means a case failed). Point `TMP` and `TEMP` at another folder.
+- **The self-test writes nothing in a staged copy, and nothing in the project unless you name a folder there.**
+  A staged copy can sit in any folder. The self-test's throwaway projects are folders named
+  `tickets-selftest-*` directly under one scratch base, one per case group, each removed when its group ends,
+  also when a case fails or raises. The scratch base is the system temp folder, or the folder given with
+  `--scratch <dir>`.
+  - **The system temp folder (the default).** The candidates are `tempfile`'s own, in its order: `TMPDIR`,
+    `TEMP`, `TMP`, the platform's fallbacks (on Windows `~\AppData\Local\Temp`, `%SYSTEMROOT%\Temp`, `c:\temp`,
+    `c:\tmp`, `\temp`, `\tmp`), then the working directory. The first one that is an existing folder decides,
+    and it is checked against the protected folders before anything is written. A candidate that is missing, or
+    that cannot hold a folder (one `os.mkdir` fails, for example in a folder whose ACL denies it), is skipped, as
+    `tempfile` skips it. The scratch folder is made with one `os.mkdir` under a random name, retried at most 8
+    times and only when the name is taken, never with `tempfile.mkdtemp()`, which on Windows retries without end
+    in such a folder. **Known limit:** the list comes from `tempfile._candidate_tempdir_list()`, a private
+    function of the standard library; on a Python without it the self-test rebuilds the same list itself. From 1.2.2 the self-test reads this list
+    itself and never calls `tempfile.gettempdir()`, whose first call creates and deletes a probe file in the
+    folder it picks (B39); up to 1.2.1 a refused `TMP` got that one transient file.
+  - **Protected folders (temp folder):** this package's own folder always, and the tree around it only when it
+    has a known shape: `<project>/.claude/hooks/tickets` (installed: the project) or
+    `<export>/payload/dot-claude/hooks/tickets` (an export: its `payload/`). A copy staged in any other folder
+    protects only its own folder, so the folders above it are never mistaken for a project.
+  - **`--scratch <dir>`** (from 1.2.2, B38) is for a project whose rules keep every write inside the repo, where
+    the default refuses any `TMP` inside the project. Every entry point's `--self-test` takes it, also as
+    `--scratch=<dir>`:
+
+        python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch working/selftest
+
+    - `<dir>` must exist and be a folder; the self-test does not create it. A relative path is taken from the
+      working directory. Gitignore it: a killed run can leave a `tickets-selftest-*` folder there.
+    - It may lie inside the project. It must lie outside this package's folder and outside the board,
+      `<project>/.claude/tickets`. For a copy run inside an export it must lie outside the export's whole
+      `payload/`. Wherever the copy sits, it must not lie in any folder shaped `.claude/tickets`,
+      `.claude/hooks/tickets` or `dot-claude/hooks/tickets`: a staged copy knows no project, and still never
+      writes into a board.
+    - A link or a junction is followed, on the way or as the folder itself. Every check, every scratch folder
+      and the removal use the real path it reaches, so what is checked is where the writes land: a junction
+      into the board is refused, and a junction to an allowed folder works.
+    - The system temp folder is not used: no scratch folder goes there, the `TMPDIR` / `TEMP` / `TMP` check is
+      skipped, and `tempfile.gettempdir()` is not called. The cases that test the temp-folder check still
+      run, with those variables set to folders inside `<dir>` and this package, and restored afterwards.
+    - **The alternative** needs no option: run the self-test from an export, or from any staged copy outside
+      the repo (step 1 of "install and upgrade"). It tests the same files.
+  - **Refusal:** the self-test prints one line, `self-test: refused: <reason>`, and exits 2 (1 means a case
+    failed). Nothing is written before a refusal: no scratch folder, and no probe file either. It refuses when:
+    - the first existing temp candidate lies inside a protected folder. The line names the folder and where it
+      came from (`from TMPDIR`, `from TEMP`, `from TMP`, a fallback, the working directory). The candidates
+      after it are not tried, so a `TMP` pointing into the project is never quietly replaced by a fallback.
+      Point `TMPDIR`, `TEMP` and `TMP` at another folder, or pass `--scratch <dir>`;
+    - no temp candidate is a folder that can hold a scratch folder;
+    - the `--scratch` folder lies inside a protected folder, is missing, is not a folder or cannot hold a
+      folder, or `--scratch` has no folder after it or is given twice;
+    - an argument is not `--self-test`, `--scratch <dir>` or `--scratch=<dir>`. The line names it. A mistyped
+      option (`--Scratch`, `--scratch-dir`, `-scratch`) therefore never falls back to the system temp folder.
+      Up to 1.2.1 other arguments were ignored. A live hook call takes no arguments and is not affected.
   - **Paths are compared** on their real paths (8.3 short names and links resolved), and the installed or
     exported shape is read from the package folder's real path too, so a start through an 8.3 name or a
     junction is judged as the folder it reaches. The comparison is case-insensitive on
     Windows, with no trailing separator (`\\host\share\` equals `\\host\share`, `C:\` equals `C:`). A
     `\\?\` or `\\.\` prefix is dropped (`\\?\UNC\host\share` is `\\host\share`), and this machine's admin
-    shares (`\\localhost\c$\...`, `\\127.0.0.1\c$\...`, `\\<its hostname>\c$\...`) read as drive paths.
+    shares (`\\localhost\c$\...`, `\\127.0.0.1\c$\...`, `\\<its hostname>\c$\...`) read as drive paths. A
+    `--scratch` folder goes through the same comparison.
     **Known limit:** other aliases of a protected folder are not recognised: a `subst` or mapped drive letter,
-    another share of the same folder, or another address of this machine. A `TMP` pointing into the
-    project through one of those gets past the refusal.
+    another share of the same folder, or another address of this machine. A `TMP` or a `--scratch` pointing
+    into a protected folder through one of those gets past the refusal.
   - **Removal is guarded:** it deletes only the folder it created, which must be a real directory with that
-    prefix, directly under the temp folder and outside every protected folder, never a link or a junction.
+    prefix, directly under the scratch base and outside every protected folder, never a link or a junction.
     Whenever it leaves a folder it created, whether declined or not removable (a file still held open), it
-    names it on stderr (`self-test: left <folder>: <reason>`). That folder stays in the temp folder, never in
-    the project.
-  - **Leftovers:** a killed run (no `finally`) can leave a `tickets-selftest-*` folder in the temp folder; it
-    is safe to delete. Up to and including 1.2.0 the self-test used `build/hooks/tickets/selftest/`, so a
-    leftover there from an interrupted older run is safe to delete too.
+    names it on stderr (`self-test: left <folder>: <reason>`). That folder stays in the scratch base, never in
+    a protected folder.
+  - **Leftovers:** a killed run (no `finally`) can leave a `tickets-selftest-*` folder in the scratch base (the
+    temp folder, or your `--scratch` folder); it is safe to delete. Up to and including 1.2.0 the self-test
+    used `build/hooks/tickets/selftest/`, so a leftover there from an interrupted older run is safe to delete
+    too.
 - **Bytecode.** `python -I` ignores every `PYTHON*` environment variable, `PYTHONDONTWRITEBYTECODE` included,
   so a live hook call creates `__pycache__/` under `.claude/hooks/tickets/` on its first run. Gitignore
   `__pycache__/`. The self-test never does: the documented command passes `-B`, and the entry points also
@@ -179,6 +234,7 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
 - **Commands.**
 
       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test   (or write_guard.py / shell_guard.py)
+      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch <dir>   (scratch in <dir>)
       python .claude/hooks/tickets/replay.py [--show T1|T2|T2-miss] [--sample N] [--sweep] [--root <transcript dir> ...]
       python .claude/hooks/tickets/replay.py --probe 5          (times the live health probe; read-only GETs)
 
@@ -343,10 +399,11 @@ The hooks were first written and reviewed in one adopting project and moved here
 ## measured here (Ticket Master, 2026-09-30)
 
 - **Self-test** from an installed copy in a scratch project (`python -I -S -B .claude/hooks/tickets/prompt_guard.py
-  --self-test`, with and without `CLAUDE_PROJECT_DIR`): **308 assertions, 0 failures** (T1 104, T2 136,
-  framework 68) on Windows, the same through `write_guard.py` and `shell_guard.py`. Elsewhere the framework
-  count is lower, because the Windows path-alias cases are skipped. The count is the number of assertions
-  actually made (`fixtures.Checker`), never a hand-kept constant.
+  --self-test`, with and without `CLAUDE_PROJECT_DIR`): **365 assertions, 0 failures** (T1 104, T2 136,
+  framework 125) on Windows from 1.2.2 (308, framework 68, in 1.2.1), the same through `write_guard.py` and
+  `shell_guard.py`, and the same with `--scratch`. Elsewhere the framework count is lower, because the Windows
+  path-alias cases are skipped, and one case fewer runs on a volume that keeps no 8.3 short names. The count is
+  the number of assertions actually made (`fixtures.Checker`), never a hand-kept constant.
 - **Self-test on a staged copy** (B35), a release export's `payload/dot-claude/hooks/tickets/prompt_guard.py`
   run in place, through all three entry points and once without `-B`: 0 failures, and every file and folder
   of the export identical before and after (listing and hashes). The same held for copies staged in plain
@@ -355,6 +412,31 @@ The hooks were first written and reviewed in one adopting project and moved here
   (plain, `\\?\`, `\\localhost\c$` and `\\?\UNC\localhost\c$` forms) or inside the package, every entry
   point printed one `self-test: refused:` line and exited 2, and the project was unchanged. A forced failing
   check and a forced raise each left no `tickets-selftest-*` folder behind in the temp folder.
+- **`--scratch` and the probe file** (B38, B39; 1.2.2, on Windows), an installed copy in a scratch project:
+  - With `--scratch <project>/working/x` (also relative, as `--scratch=<dir>`, as `working/.claude-working/<role>`,
+    as the project root, and through a junction to `working/x`), every entry point passed and left the folder
+    empty and the project's listing and hashes identical. `TMPDIR` / `TEMP` / `TMP` pointed at an empty folder
+    under a `ReadDirectoryChangesW` watcher, which saw no event; a run with `tempfile.gettempdir()` patched to
+    raise and every `os.open`, `os.mkdir` and writing `open()` logged passed, with all 275 creations under
+    `working/x`.
+  - `--scratch` inside `.claude/hooks/tickets` or `.claude/tickets` (plain, a subfolder, a trailing separator
+    or dot, upper case, `\\?\`, `\\localhost\c$`, `\\?\UNC\localhost\c$`, the 8.3 name `CLAUDE~1\...`, and a
+    junction into the board), a missing folder, a file, an empty value and no value: each printed one
+    `self-test: refused:` line and exited 2, with no event under `.claude/` and the project unchanged. A
+    staged export refused `--scratch` inside its `payload/`.
+  - With `TMPDIR` / `TEMP` / `TMP` inside the package, the board or the project (plain, `\\?\` and
+    `\\localhost\c$` forms), every entry point refused with exit 2. The watcher saw no event in the folder, and
+    the logging run recorded no creation attempt in the project and no `gettempdir()` call. The same watcher
+    and log on the 1.2.1 package showed its probe file (added, modified, removed), so both can see one.
+  - A forced failing check and a forced raise, each with and without `--scratch`, left no `tickets-selftest-*`
+    folder in the scratch base. Three runs at once sharing one `--scratch` folder, and three sharing one temp
+    folder, all passed and left it empty.
+  - A folder whose ACL denies creating files and folders (`icacls <dir> /deny <user>:(AD,WD)`): as `--scratch`
+    it was refused in 0.2-0.3 s; as `TMPDIR` / `TEMP` / `TMP` it was skipped and the run passed in the fallback
+    temp folder in under 5 s, as the 1.2.1 package does.
+  - `--Scratch <dir>`, `--scratch-dir <dir>`, `-scratch <dir>`, `--SCRATCH=<dir>` and a stray word: each
+    entry point refused with exit 2 and no event in the project or the temp folder. A live call with a stray
+    argument still exited 0 and printed nothing.
 - **The wiring**, the exact `settings.snippet.json` strings through `bash -c`, with both
   `C:\Program Files\Git\bin\bash.exe` and `usr\bin\bash.exe`: exit 0 with the scripts present (one row each,
   empty stdout and stderr) and exit 0 with them missing (Python's "can't open file" on stderr only).

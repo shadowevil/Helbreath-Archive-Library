@@ -1,6 +1,9 @@
 """Self-test fixtures shared by rule modules: a throwaway project root under the system temp folder (never
-inside this package or the project it sits in, so a staged copy that is not installed yet can be self-tested
-without changing it), stub projects in the 1.0.0 and 1.1.0 shapes, and loopback servers for the viewer probe.
+inside a protected_roots() folder: this package's own folder, plus the project it is installed in or the
+export's payload/ it sits in, so a staged copy that is not installed yet can be self-tested without changing
+it), or under the folder given with `--scratch <dir>` (never inside a scratch_roots() folder: this package's own
+folder, the installed project's board .claude/tickets, or an export's payload/, nor in any board-shaped folder),
+stub projects in the 1.0.0 and 1.1.0 shapes, and loopback servers for the viewer probe.
 Used only by `--self-test`, never by a live hook call."""
 import json
 import os
@@ -86,13 +89,23 @@ SCRATCH_PREFIX = "tickets-selftest-"
 # the parent folders that make HOOKS_DIR part of a real tree: an installed copy (<project>/.claude/hooks/tickets)
 # or a release export (<export>/payload/dot-claude/hooks/tickets); anywhere else only the folder itself counts
 TREE_SHAPES = ((".claude", "hooks", "tickets"), ("dot-claude", "hooks", "tickets"))
+# folders no --scratch folder may lie in, wherever they are: a board, or an installed or exported hooks package
+BOARD_SHAPES = ((".claude", "tickets"), (".claude", "hooks", "tickets"), ("dot-claude", "hooks", "tickets"))
+# the variables tempfile reads for the temp folder, in its order
+TEMP_VARS = ("TMPDIR", "TEMP", "TMP")
 LOCAL_HOSTS = ("localhost", "127.0.0.1")
 ADMIN_SHARE = re.compile(r"^\\\\([^\\]+)\\([A-Za-z])\$(\\.*)?\Z")
+NO_TEMP = "no usable temp folder in TMPDIR, TEMP, TMP or the fallbacks"
+# how many random names new_folder() tries in one base when each already exists
+MKDIR_TRIES = 8
+
+# the folder given with --scratch, as explicit_base() accepted it (use_scratch()); None: the system temp folder
+EXPLICIT = None
 
 
 class ScratchRefused(Exception):
-	"""The self-test cannot get a scratch folder outside this package: selftest.main() prints the message as
-	one ASCII line and exits 2, before or instead of running any case."""
+	"""The self-test cannot get a safe scratch folder: selftest.main() prints the message as one ASCII line and
+	exits 2, before or instead of running any case."""
 
 
 def ascii_path(p):
@@ -130,60 +143,232 @@ def canonical(p):
 	return norm_text(os.path.realpath(unverbatim(p)))
 
 
+def real_plain(p):
+	"""`p`'s real path (relative to the working directory, 8.3 names, links and `..` resolved) without a `\\\\?\\`
+	prefix: the form every scratch base is used in."""
+	return unverbatim(os.path.realpath(unverbatim(p)))
+
+
 def inside(path, root):
 	"""True when `path` is `root` or lies under it (both canonical())."""
 	p, r = canonical(path), canonical(root)
 	return p == r or p.startswith(r + os.sep)
 
 
-def protected_roots(hooks_dir=None):
-	"""The folders the self-test must never write in: this package's own folder, and the tree it sits in when
-	its parents have a known shape (TREE_SHAPES: the project it is installed in, or an export's payload/). A copy
-	staged anywhere else protects only its own folder, never an arbitrary ancestor three levels up. The shape is
-	read from the real path, so a start through an 8.3 name or a junction is judged as the folder it reaches."""
+def package_tree(hooks_dir=None):
+	"""(the package folder's real path, the tree around it, the tree's shape). The tree is the project an installed
+	copy sits in (shape "installed") or an export's payload/ ("export"), from TREE_SHAPES; for a copy staged in
+	any other folder both are None. The shape is read from the real path, so a start through an 8.3 name or a
+	junction is judged as the folder it reaches."""
 	hooks = os.path.realpath(unverbatim(hooks_dir or paths.HOOKS_DIR))
 	parts = []
 	d = hooks
 	for _ in range(3):
 		parts.insert(0, os.path.basename(d).lower())
 		d = os.path.dirname(d)
+	shape = {TREE_SHAPES[0]: "installed", TREE_SHAPES[1]: "export"}.get(tuple(parts))
+	return hooks, (d if shape else None), shape
+
+
+def protected_roots(hooks_dir=None):
+	"""The folders the self-test must never write in when it uses the system temp folder: this package's own
+	folder, and the tree it sits in when its parents have a known shape (package_tree(): the project it is
+	installed in, or an export's payload/). A copy staged anywhere else protects only its own folder, never an
+	arbitrary ancestor three levels up."""
+	hooks, tree, _shape = package_tree(hooks_dir)
+	return [hooks] + ([tree] if tree else [])
+
+
+def scratch_roots(hooks_dir=None):
+	"""The folders a --scratch folder must lie outside: this package's own folder always, the board
+	(<project>/.claude/tickets) of the project it is installed in, and an export's whole payload/ (a staged copy
+	stays unchanged). The rest of an installed project is allowed, for a project that keeps every write inside
+	the repo."""
+	hooks, tree, shape = package_tree(hooks_dir)
 	roots = [hooks]
-	if tuple(parts) in TREE_SHAPES:
-		roots.append(d)
+	if shape == "installed":
+		roots.append(os.path.join(tree, ".claude", "tickets"))
+	elif shape == "export":
+		roots.append(tree)
 	return roots
 
 
+def board_shaped(path):
+	"""True when `path`'s real path runs through a folder shaped like a board or a hooks package (BOARD_SHAPES),
+	in any project, so that a staged copy, which knows no project, never puts a --scratch folder in one either."""
+	segs = [s.lower() for s in canonical(path).replace("\\", "/").split("/")]
+	for shape in BOARD_SHAPES:
+		n = len(shape)
+		if any(tuple(segs[i:i + n]) == shape for i in range(len(segs) - n + 1)):
+			return True
+	return False
+
+
+def guarded_roots():
+	"""The protected folders in effect: scratch_roots() with --scratch, else protected_roots()."""
+	return scratch_roots() if EXPLICIT else protected_roots()
+
+
 def outside_package(path):
-	"""True when `path` lies outside every protected_roots() folder."""
-	return not any(inside(path, root) for root in protected_roots())
+	"""True when `path` lies outside every guarded_roots() folder, and with --scratch in no board-shaped folder."""
+	if any(inside(path, root) for root in guarded_roots()):
+		return False
+	return not (EXPLICIT and board_shaped(path))
+
+
+def hint():
+	"""The way out a refusal names."""
+	if EXPLICIT:
+		return "pass a writable --scratch folder"
+	return "point TMP at a writable folder, or pass --scratch <dir>"
+
+
+def temp_candidates():
+	"""[(source, folder)]: the folders tempfile.gettempdir() tries, in its order, none of them tried (trying one
+	writes a probe file in it): tempfile.tempdir alone when it is set; else TMPDIR, TEMP, TMP, the platform's
+	fallbacks and the working directory, from tempfile's own list when this Python has one, else rebuilt the same
+	way. `source` names where each came from, for the refusal message."""
+	if tempfile.tempdir is not None:
+		return [("tempfile.tempdir", os.fsdecode(tempfile.tempdir))]
+	dirs = None
+	lister = getattr(tempfile, "_candidate_tempdir_list", None)
+	if callable(lister):
+		try:
+			dirs = [os.fsdecode(d) for d in lister()]
+		except Exception:
+			dirs = None
+	if dirs is None:
+		dirs = [os.environ[name] for name in TEMP_VARS if os.environ.get(name)]
+		if os.name == "nt":
+			dirs += [os.path.expanduser(r"~\AppData\Local\Temp"), os.path.expandvars(r"%SYSTEMROOT%\Temp"),
+					 r"c:\temp", r"c:\tmp", r"\temp", r"\tmp"]
+		else:
+			dirs += ["/tmp", "/var/tmp", "/usr/tmp"]
+		try:
+			dirs.append(os.getcwd())
+		except OSError:
+			dirs.append(os.curdir)
+	try:
+		cwd = os.getcwd()
+	except OSError:
+		cwd = None
+	out = []
+	for d in dirs:
+		source = next((name for name in TEMP_VARS if os.environ.get(name) == d), None)
+		if source is None:
+			source = "the working directory" if d in (cwd, os.curdir) else "a fallback"
+		out.append((source, d))
+	return out
+
+
+def temp_bases(candidates=None, roots=None):
+	"""Yields, in order, the real path of each candidate (temp_candidates()) that is an existing folder, skipping
+	the others as tempfile does. Raises ScratchRefused at the first existing one that lies inside a protected
+	folder (`roots`, by default protected_roots()), never skipping on to the next, so a TMP that points into the
+	package or its project is refused rather than quietly replaced. It only reads (real paths, is-a-folder):
+	nothing is written and tempfile.gettempdir() is never called, so a refused folder never sees a file."""
+	guard = None
+	for source, folder in (temp_candidates() if candidates is None else candidates):
+		if not folder:
+			continue
+		real = real_plain(folder)
+		if not os.path.isdir(real):
+			continue
+		if guard is None:
+			guard = protected_roots() if roots is None else roots
+		for root in guard:
+			if inside(real, root):
+				raise ScratchRefused("the temp folder %s (from %s) lies inside %s; point TMPDIR, TEMP and TMP "
+									 "elsewhere, or pass --scratch <dir>" % (ascii_path(real), source, ascii_path(root)))
+		yield real
+
+
+def temp_base(roots=None):
+	"""The first of temp_bases(): the system temp folder as a plain real path, found without writing anything.
+	Raises ScratchRefused when it lies inside a protected folder, or when no candidate is a folder."""
+	for base in temp_bases(roots=roots):
+		return base
+	raise ScratchRefused("%s; %s" % (NO_TEMP, hint()))
+
+
+def explicit_base(raw, hooks_dir=None):
+	"""The folder given with --scratch, as a plain real path, checked before anything is written: an existing
+	folder outside every scratch_roots() folder and in no board-shaped folder. A relative path is taken from the
+	working directory, an MSYS path (/c/...) as its drive path. A link or a junction, on the way or as the folder
+	itself, is followed: every check, every scratch folder and the guarded removal use the real path it reaches,
+	so what is checked is where the writes land. Raises ScratchRefused otherwise. The system temp folder is not
+	looked at."""
+	text = "" if raw is None else str(raw)
+	if not text:
+		raise ScratchRefused("--scratch needs a folder")
+	given = paths.msys_to_windows(text)
+	real = real_plain(given)
+	for root in scratch_roots(hooks_dir):
+		if inside(real, root):
+			raise ScratchRefused("the --scratch folder %s lies inside %s; pick one outside the hooks package and "
+								 ".claude/tickets" % (ascii_path(given), ascii_path(root)))
+	if board_shaped(real):
+		raise ScratchRefused("the --scratch folder %s lies in a board or a hooks package (%s); pick another folder"
+							 % (ascii_path(given), ascii_path(real)))
+	if not os.path.isdir(real):
+		raise ScratchRefused("the --scratch folder %s is missing or not a folder; create it first" % ascii_path(given))
+	return real
+
+
+def use_scratch(raw):
+	"""Makes the folder given with --scratch (explicit_base()) the parent of every scratch folder, instead of the
+	system temp folder. Raises ScratchRefused, before anything is written, when it is not acceptable."""
+	global EXPLICIT
+	EXPLICIT = explicit_base(raw)
+	return EXPLICIT
 
 
 def scratch_base():
-	"""The system temp folder (tempfile.gettempdir(), from TMP / TEMP) as a plain real path, the parent of every
-	scratch folder. Raises ScratchRefused when there is none, or when it lies inside a protected folder (TMP
-	pointing into the package or its project, or tempfile's last-resort fallback to the working directory)."""
-	try:
-		base = unverbatim(os.path.realpath(unverbatim(tempfile.gettempdir())))
-	except (OSError, ValueError) as exc:
-		raise ScratchRefused("no usable temp folder (%s); point TMP at a writable folder" % type(exc).__name__)
-	for root in protected_roots():
-		if inside(base, root):
-			raise ScratchRefused("the temp folder %s lies inside %s; point TMP elsewhere"
-								 % (ascii_path(base), ascii_path(root)))
-	return base
+	"""The parent of every scratch folder as a plain real path, found without writing anything: the --scratch
+	folder when one was given (use_scratch()), else the system temp folder (temp_base())."""
+	return EXPLICIT or temp_base()
+
+
+def new_folder(base):
+	"""A new, empty tickets-selftest-<random> folder directly in `base`: one os.mkdir per try, at most MKDIR_TRIES
+	tries, and a further try only when the name already exists. Any other OSError means `base` cannot hold a
+	folder and is raised at once. Not tempfile.mkdtemp(): on Windows it retries a PermissionError for os.TMP_MAX
+	names, which never ends in a folder whose ACL denies creating one."""
+	clash = None
+	for _ in range(MKDIR_TRIES):
+		path = os.path.join(base, SCRATCH_PREFIX + os.urandom(6).hex())
+		try:
+			os.mkdir(path, 0o700)
+			return path
+		except FileExistsError as exc:
+			clash = exc
+	raise clash
+
+
+def make_scratch(roots=None):
+	"""(base, a new tickets-selftest-* folder directly in it), from new_folder(). With --scratch only that folder
+	is tried. Otherwise each temp_bases() folder in turn (`roots` as there), as tempfile.gettempdir() tries them:
+	one that cannot hold a folder is skipped after one try, and the first existing one inside a protected folder
+	refuses before anything is made. Raises ScratchRefused when no folder can be made."""
+	bases = [EXPLICIT] if EXPLICIT else temp_bases(roots=roots)
+	first = None
+	for base in bases:
+		try:
+			return base, new_folder(base)
+		except (OSError, ValueError) as exc:
+			first = first or (base, exc)
+	if first is None:
+		raise ScratchRefused("%s; %s" % (NO_TEMP, hint()))
+	raise ScratchRefused("cannot create a scratch folder in %s (%s); %s"
+						 % (ascii_path(first[0]), type(first[1]).__name__, hint()))
 
 
 @contextmanager
 def scratch_root():
-	"""A fresh directory tickets-selftest-* directly under the system temp folder, removed afterwards even when a
-	check fails or raises. Nothing is written inside this package or its project. Raises ScratchRefused when the
-	temp folder is unusable or lies inside them."""
-	base = scratch_base()
-	try:
-		tmp = tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=base)
-	except (OSError, ValueError) as exc:
-		raise ScratchRefused("cannot create a scratch folder in %s (%s); point TMP at a writable folder"
-							 % (ascii_path(base), type(exc).__name__))
+	"""A fresh directory tickets-selftest-* directly under the scratch base (the --scratch folder, else the system
+	temp folder), removed afterwards even when a check fails or raises. Nothing is written in a protected folder:
+	the base is checked before the folder is made in it. Raises ScratchRefused when no safe base is usable."""
+	base, tmp = make_scratch()
 	try:
 		yield tmp
 	finally:
@@ -197,20 +382,21 @@ def preflight():
 		try:
 			write_text(os.path.join(tmp, "a", "b", "c.txt"), "x")
 		except (OSError, ValueError) as exc:
-			raise ScratchRefused("cannot write in a scratch folder under %s (%s); point TMP at a writable folder"
-								 % (ascii_path(os.path.dirname(tmp)), type(exc).__name__))
+			raise ScratchRefused("cannot write in a scratch folder under %s (%s); %s"
+								 % (ascii_path(os.path.dirname(tmp)), type(exc).__name__, hint()))
 
 
 def decline_reason(tmp, base):
 	"""Why remove_scratch() must not delete `tmp`, or None when it may: `tmp` must be a real directory (not a
-	link or a junction) named tickets-selftest-* directly under `base`, and outside every protected folder."""
+	link or a junction) named tickets-selftest-* directly under `base`, and outside every protected folder
+	(outside_package())."""
 	is_junction = getattr(os.path, "isjunction", None)
 	if canonical(os.path.dirname(tmp)) != canonical(base):
-		return "not directly under the temp folder"
+		return "not directly under the scratch base"
 	if not os.path.basename(tmp).startswith(SCRATCH_PREFIX):
 		return "not a %s* folder" % SCRATCH_PREFIX
 	if not outside_package(tmp):
-		return "inside this package or its project"
+		return "inside a protected folder"
 	if os.path.islink(tmp) or (is_junction is not None and is_junction(tmp)):
 		return "a link, not a folder"
 	if not os.path.isdir(tmp):
@@ -221,7 +407,7 @@ def decline_reason(tmp, base):
 def remove_scratch(tmp, base):
 	"""Deletes `tmp`, the folder scratch_root() created, and nothing else (decline_reason()). Whenever it leaves
 	the folder, declined or not removable (a file still held open), it names it on stderr; the folder stays in
-	the temp folder, never in the project. Returns True when `tmp` is gone."""
+	the scratch base (never in a protected folder). Returns True when `tmp` is gone."""
 	if not os.path.lexists(tmp):
 		return True
 	why = decline_reason(tmp, base)
