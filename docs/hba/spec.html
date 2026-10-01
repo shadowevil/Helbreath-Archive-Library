@@ -506,7 +506,9 @@ primary <code>name.hba</code> plus ordered sidecar data files <code>name.hbap1</
     positions in the primary, right after volume-0 data. For a single-file archive physical
     == logical.</li>
   <li>Each sidecar <code>name.hbapK</code> is raw volume-K data only (no header/footer). A
-    blob never straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts.</li>
+    blob never straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts. So the
+    cap is a target, not a bound: a blob larger than the cap occupies a volume of its own that
+    exceeds it.</li>
   <li>Logical-to-physical map: volume 0 = <code>[data_offset, data_offset + c0)</code> in the
     primary where <code>c0 = trailer_offset - data_offset</code>; volume K = the next
     <code>sidecar_len[K]</code> bytes, physically at offset 0 of <code>name.hbapK</code>.</li>

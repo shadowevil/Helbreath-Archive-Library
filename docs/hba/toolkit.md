@@ -108,7 +108,9 @@ Spanned sets (spec.md sect. 8, 11): every command that saves keeps a spanned set
 cap recorded in its parts table, unless the data now fits in the primary, when it writes one
 file. Both writers reserve 1 MiB of the primary for the parts table, so a cap must exceed about
 1 MiB plus the directory (a smaller one is refused: "part size ... is too small to hold the
-archive directory").
+archive directory"). The cap is a target: a blob never straddles two volumes, so a blob larger
+than the cap gets a volume of its own that exceeds it (general.hba split at 1.5 MB has files up
+to 4.1 MB).
 
 Interrupted saves: a save writes every file to "<file>.tmp" before swapping any into place. If
 it is interrupted between swaps, the set is mixed and every reader refuses it; a failing command

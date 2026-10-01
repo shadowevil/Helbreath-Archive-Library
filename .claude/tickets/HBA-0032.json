@@ -1,7 +1,7 @@
 {
   "id": "HBA-0032",
   "summary": "Spec does not require a record's meta/path slice to lie inside its own section; native unchecked",
-  "status": "open",
+  "status": "wont_do",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,13 +12,14 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:02:34Z",
-  "updated": "2026-09-30T22:02:34Z",
+  "updated": "2026-10-01T00:07:33Z",
   "links": {
     "commits": [],
     "files": [],
     "tickets": [
-      "HBA-0022"
+      "HBA-0022",
+      "HBA-0018"
     ]
   },
-  "body": "Spec sects. 5 and 6 never say that an index record's meta slice must lie inside the meta region, or its path slice inside the path blob. Since HBA-0022, `Hba.Core` refuses at open a record whose slice reaches outside its own section (before, it was bounded only by the file, so it could read bytes of a neighbouring section). `hb::hba`'s behaviour is unchecked. Only a writer bug can produce such a record, because the trailer hash covers the directory.\n\n**Done when:** spec sects. 5/6 (or the sect. 10 validation list) state that each record's meta and path slices lie inside their sections, native enforces it like dotnet, and a selftest or harness case covers it.\n\nSource: dotnet agent report on HBA-0022, 2026-09-30.\n"
+  "body": "Spec sects. 5 and 6 never say that an index record's meta slice must lie inside the meta region, or its path slice inside the path blob. Since HBA-0022, `Hba.Core` refuses at open a record whose slice reaches outside its own section (before, it was bounded only by the file, so it could read bytes of a neighbouring section). `hb::hba`'s behaviour is unchecked. Only a writer bug can produce such a record, because the trailer hash covers the directory.\n\n**Done when:** spec sects. 5/6 (or the sect. 10 validation list) state that each record's meta and path slices lie inside their sections, native enforces it like dotnet, and a selftest or harness case covers it.\n\nSource: dotnet agent report on HBA-0022, 2026-09-30.\n\n**2026-09-30:** duplicate of HBA-0018, filed by mistake; closed in its favour. The new fact (Hba.Core enforces the bound since 962cf4c; native unchecked) is recorded there.\n"
 }

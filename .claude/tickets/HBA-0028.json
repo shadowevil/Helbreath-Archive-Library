@@ -1,7 +1,7 @@
 {
   "id": "HBA-0028",
   "summary": "An interrupted spanned save leaves a mixed set that no tool can open or finish; add a checked roll-forward",
-  "status": "in_progress",
+  "status": "done",
   "severity": "medium",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,9 +12,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T20:38:13Z",
-  "updated": "2026-09-30T22:01:02Z",
+  "updated": "2026-10-01T00:07:22Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "f5e54d6"
+    ],
     "files": [
       "docs/hba/spec.md"
     ],
@@ -22,5 +24,5 @@
       "HBA-0017"
     ]
   },
-  "body": "A spanned save interrupted between its per-file swaps (a kill, or a swap failing because another process holds a sidecar without delete sharing) leaves a mixed set: every file is whole, but it is a mix of old and new volumes. Both readers reject such a set (section 11 lengths, content hashes) and neither can open it, so no tool can re-save it. Measured by the dotnet agent, 2026-09-30, Release: 43 mixed sets out of 75 spanned kills, all rejected, none torn. As of HBA-0017 the remaining complete `.tmp` files are kept and the error names them (spec.md sect. 8), and renaming them by hand completes the new set (done by hand in 14 cases). Neither library finishes the set automatically.\n\n**Done when:** a documented way to finish an interrupted set exists, for example a `repair`/`finish-save` command in both CLIs or a roll-forward at the next save, that swaps in the surviving `.tmp` files only after checking they form a complete, verifying set. The spec says who may do it (never a plain reader), and a kill-test reproduction shows it recovers.\n\nSource: dotnet agent report on HBA-0017, 2026-09-30.\n\n**Verification note, 2026-09-30 (test agent):** on a mixed set, `verify` in both CLIs says only \"data part 's.hbapK' is the wrong size ... corrupt or incomplete\", with no hint that `<file>.tmp` siblings can finish the set. The wording should point at them once roll-forward exists.\n"
+  "body": "A spanned save interrupted between its per-file swaps (a kill, or a swap failing because another process holds a sidecar without delete sharing) leaves a mixed set: every file is whole, but it is a mix of old and new volumes. Both readers reject such a set (section 11 lengths, content hashes) and neither can open it, so no tool can re-save it. Measured by the dotnet agent, 2026-09-30, Release: 43 mixed sets out of 75 spanned kills, all rejected, none torn. As of HBA-0017 the remaining complete `.tmp` files are kept and the error names them (spec.md sect. 8), and renaming them by hand completes the new set (done by hand in 14 cases). Neither library finishes the set automatically.\n\n**Done when:** a documented way to finish an interrupted set exists, for example a `repair`/`finish-save` command in both CLIs or a roll-forward at the next save, that swaps in the surviving `.tmp` files only after checking they form a complete, verifying set. The spec says who may do it (never a plain reader), and a kill-test reproduction shows it recovers.\n\nSource: dotnet agent report on HBA-0017, 2026-09-30.\n\n**Verification note, 2026-09-30 (test agent):** on a mixed set, `verify` in both CLIs says only \"data part 's.hbapK' is the wrong size ... corrupt or incomplete\", with no hint that `<file>.tmp` siblings can finish the set. The wording should point at them once roll-forward exists.\n\n**Verified, 2026-09-30 (test agent, f5e54d6):** 240 random-time kills in Release (120 per saving CLI, 158 landed mid-save): 41 untouched, 62 finished, 17 mixed, 4 old+tmp, 4 finished with stale old sidecars (verify OK, removed by the next save), 0 torn files. All 17 mixed sets were refused by both CLIs' verify with the hint as the last line, finished by the OTHER CLI's `finish-save --json`, and then byte-identical to an uninterrupted save. Debug with `HBA_TEST_SWAP_PAUSE_MS`: hbacli killed after k = 1, 2, 4, 6, 9, 12 swaps (clear) and 1, 2, 3 (encrypted: `key-required` without the key), all finished by hbacs; hbacli finish-save itself killed after 1 and 3 swaps, re-runs finished. Refusals in both CLIs with no byte changed: `no-tmp`, `current-set-verifies`, `candidates-invalid` (flipped, truncated or missing `.tmp`; wrong key), `key-required`. JSON keys exactly ok/finished/swapped/removed/reason with ok == finished; a failed swap gives exit 1, no JSON, names the files already swapped, and a re-run finishes. The spec says who may do it (sect. 8: an explicit repair only). xcheck section `finish` passes in Debug and Release.\n"
 }

@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0043",
+  "summary": "hbacli split --part-size: misleading errors for non-numeric and negative values; finish-save human output differs between CLIs",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "dotnet",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T00:07:22Z",
+  "updated": "2026-10-01T00:07:22Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0027",
+      "HBA-0028"
+    ]
+  },
+  "body": "`hbacli split --part-size` accepts bad values with misleading text: `abc` gives `error: invalid stoull argument`, and `-5` wraps and gives `--part-size 18446744073709551611 is larger than the most a set can record`. `hbacs` answers both with `split needs --part-size <bytes> (0 writes a single file)`. Both exit 1 and change nothing (test agent, f5e54d6, 2026-09-30). Related, same report: the human-readable `finish-save` output differs between the CLIs (hbacli prints `finished <path>: N file(s) swapped, M removed` then `swapped <file>` lines; hbacs prints `swapped X.tmp -> X` lines); the JSON is identical and the toolkit doc does not specify the human form.\n\n**Done when:** hbacli rejects non-numeric and negative `--part-size` values with a message like hbacs's, the human `finish-save` output is the same in both CLIs (or toolkit.md says they differ), and the harness asserts both.\n\nSource: test agent report on HBA-0027/0028, 2026-09-30.\n"
+}

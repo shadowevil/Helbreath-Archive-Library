@@ -351,7 +351,9 @@ addresses data by a single contiguous logical offset space starting at `data_off
   positions in the primary, sitting right after volume-0 data (not after all data). For a
   single-file archive physical == logical, so this is the same as sections 1-10.
 - Each sidecar `name.hbapK` is raw `volume-K data` only (no header/footer). A blob never
-  straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts.
+  straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts. So the cap is
+  a target, not a bound: a blob larger than the cap occupies a volume of its own that
+  exceeds it.
 - Index records still store LOGICAL data offsets. A reader maps a logical offset to a
   (file, physical offset) using: volume 0 = `[data_offset, data_offset + c0)` in the
   primary where `c0 = trailer_offset - data_offset`; volume K = the next
