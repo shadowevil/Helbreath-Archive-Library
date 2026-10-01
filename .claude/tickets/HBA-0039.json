@@ -1,7 +1,7 @@
 {
   "id": "HBA-0039",
   "summary": "Re-save recompresses entries that were stored raw on purpose (open() marks every non-audio entry compressible)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -13,9 +13,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:52:16Z",
-  "updated": "2026-10-01T02:39:03Z",
+  "updated": "2026-10-01T02:39:16Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "9c9a3b2"
+    ],
     "files": [],
     "tickets": [
       "HBA-0036",
