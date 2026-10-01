@@ -1,51 +1,57 @@
-## Spanned sets stay spanned, interrupted saves can be finished, hbacs reads only what it needs, and a mounted archive is a snapshot
-
-### Project
-
-**Changed**
-- `docs/hba/spec.md` sect. 8 (mirrored in `spec.html`): "Concurrency" rewritten for readers that hold their files (HBA-0026); new "Re-saving a spanned set" (keep spanned at part_size_bytes, one file when the data fits in the primary; HBA-0027) and "Finishing an interrupted save (roll-forward)" (explicit repair only; candidates = `.tmp` else final; proceed only when the current set fails and the candidates verify; the four refusals; a failed swap is an error; the `finish-save` hint; HBA-0028). Sect. 11's `part_size_bytes` is now the default cap of a re-save, and the cap is stated as a target: a blob larger than it gets an oversize volume of its own (seen on general.hba split at 1.5 MB: files up to 4.1 MB; HBA-0044).
-- `tools/xcheck/xcheck.py` (HBA-0023): error text is asserted (the entry named, or "corrupt"/"truncated"/"missing" for damage, "key" for key errors); damage runs on clear, dictionary, encrypted and spanned archives, with a stored-raw and a zstd target (in a sidecar when spanned), six truncations and short or missing sidecars; list/stats/inspect/tree on a set with corrupt entries must equal the intact set and agree across the CLIs; a 256 MB peak-working-set ceiling on damaged inputs (`--damage-mem-mb`, measured per child); new sections keys (no key, wrong key, 31-byte keyfile), spanned (split, every mutation keeps the cap, re-split, join), finish (mixed sets finished by each CLI, the four refusals change no byte, a re-run completes, encrypted needs the key) and selftest (Debug); image, spritesheet and audio entries in the matrix; `--hbacli`/`--hbacs` to run copies; `--regen-golden` now writes only missing golden archives (`--regen-all` rewrites). Result: Debug 6068 checks, Release 6067, 0 failed; highest CLI peak 110 MB. Not covered, recorded: entry-level lies under a valid trailer hash (no xxh3-128 in Python's standard library).
-- `tools/xcheck/golden/`: `native-spanned.hba` and `dotnet-spanned.hba` (+ `.hbap1`), written by the current writers at cap 1064960; the six existing archives and the recorded inputs are unchanged.
-- `docs/hba/toolkit.md`: `split`, `finish-save`, spanned-set and holding-files behaviour, the harness sections. `docs/hba/conversion.md`: `hbacs splittest <dir>`.
-- Ticket system 1.2.0 -> 1.2.1 (HBA-0040, Ticket Master's patch shipping our B35): `.claude/hooks/tickets/` replaced (the self-test writes nothing in the copy it runs from; live hook behaviour unchanged, still log-only) and the skill's version row; the tool folder is byte-identical. Read-only review PASS for both. The self-test ran on the staged copy with TMP in PM scratch: 308 assertions, 0 failures, scratch left empty; the installed hooks are byte-identical to it. identify: 1.2.1, 14/14 product files, 24/24 optional files, skill settings-only. An installed 1.2.1 self-test refuses a TMP inside the project, so under hba-lib's in-repo scratch rule it is run from a staged copy.
+## Saves copy unchanged entries instead of recompressing them, check what they copy, and refuse a corrupt archive
 
 ### Native
 
 **Fixed**
-- add, remove, move, compact and train-dict keep a spanned set spanned at its recorded part size; `save()` no longer rewrites it as one file and deletes its sidecars (HBA-0027). On a copy of the real minimaps set (4 sidecars, 99 MiB cap) all five kept 4 sidecars within the cap; compact 30.6 s spanned against 30.8 s as one file, Release, median of 5 (re-compressing about 450 MB dominates; HBA-0036).
-- zstd-decode and decrypt failures name the entry's path (`... for <path>`) on materialize, extract and open (HBA-0035).
-- A mounted archive no longer reads a re-saved file with its old index: `mount()` opens every volume once (read and delete sharing, no write sharing) and `materialize()` reads through those handles with positional reads, safe from several threads (new `mounted_file.{h,cpp}`). Repro, Release, entries failing after another process re-saved a mounted archive: `remove` 1 of 43 -> 0, `train-dict` 43 of 43 -> 0, spanned minimaps `remove` 187 of 188 -> 0; no misreads before or after. Debug selftest case 11 covers it (HBA-0026).
-- `materialize()` on an `open()`ed (not mounted) archive indexed an empty vector (undefined behaviour); it now returns the entry's verified payload.
+- A re-save no longer recompresses every entry: `save()` copies the stored blob of each entry it does not touch (spec sect. 8, "Unchanged entries"), so an entry stored raw on purpose stays raw (HBA-0039) and `hbacli remove` on the minimaps set (188 entries, 451 MB stored, 4 sidecars) went from 45.4 s and 2355 MB peak to 1.85 s and 111 MB in Release, 1.91 s Debug (measured, median of 5; recompression was 81-90% of the old save) (HBA-0036).
+- `archive::open()` of a spanned set holds every volume and re-checks their identity with retries, like `mount()` (HBA-0034).
 
 **Added**
-- `hb::hba::finish_save(path, key)` (with `finish_save_result`, `finish_save_refusal`, `refusal_code`) and `hbacli finish-save [--json]`: the checked roll-forward of spec sect. 8 (HBA-0028). Kill tests: Debug with a pause after each swap, 12 of 12 kill points recovered (clear and encrypted), an interrupted finish-save re-run 2 of 2; Release, 80 random-time kills, 0 failures (4 mixed sets, all finished; the rest `no-tmp` or `current-set-verifies`, nothing changed).
-- `hbacli split <archive> --part-size <bytes>` (0 = one file, at most 0xFFFFFFFF) and `archive::set_part_size_bytes`; `save()` writes the shape `part_size_bytes()` names. The in-memory archive keeps its cap after a save that fits in one file.
-- Failures on a set with `.tmp` siblings end with the `finish-save` hint line, including the library's "save is incomplete" error.
-- A Debug-only `HBA_TEST_SWAP_PAUSE_MS` hook between swaps, for kill tests; selftest cases 12-14.
-- `mount()` checks, once all volumes are open, that each name still holds the file it opened, and retries up to 5 times 50 ms apart before failing with "mount again". Under continuous spanned re-saves: Release 26,756 mounts, 107 retried, 0 failed, 1.5 M reads without a failure (measured, 30 s).
+- `archive::edit(path, key)`: opens for mutation without decoding payloads; `hbacli` add, remove, move, compact and split use it.
+- `archive::recompress_all()`: the explicit recompress, which re-decides compression per entry; `train-dict` uses it.
+- `include/hba/profile.h` (`phase_times()`), `src/phase_timer.h`, `src/profile.cpp` and `hbacli <command> --profile`: per-phase save timings (read, hash, verify, compress, write, flush, reread, swap) on stderr.
+- `hbacli remove <archive> <path> [<path> ...]`: several entries in one save; a missing path fails before saving, a repeated path is removed once.
+- Debug selftest: a corrupt entry (raw, zstd, encrypted, in a sidecar) refuses add, remove-of-another, move, compact, split, recompress and encryption-off with every file byte-identical and no `.tmp`; two corrupt entries are both named; removing or replacing both in one save succeeds.
 
 **Changed**
-- A mounted archive holds its files open (1 handle plus 1 per sidecar; the game's 7 archives hold 11) until the last copy is destroyed. Writing into them in place (copy over, robocopy) is refused while mounted; our save's POSIX rename still replaces them, and deleting a held sidecar still works. The `MoveFileExW` fallback cannot replace a mounted file (error 5); it is unreachable on NTFS.
-- `materialize()` is about 10% faster (measured, medians: general 156 -> 139 ms, tiles 437 -> 390 ms, minimaps 2160 -> 1927 ms Release; Debug alike).
-- **Binary-breaking for Helbreath:** the private layout of `hb::hba::archive` changed (`volume_ref::file` is now a shared handle; new private `mount_once`). No signature changed, but `archive.h` must be taken with the new `hba.lib`.
+- A save verifies every blob it copies before writing any `.tmp` (decode and content hash, up to 4 threads - `verify_threads_max` in `archive.cpp` - decoded bytes dropped), and throws `std::runtime_error` naming every failing entry by its on-disk path; nothing is written and every file stays as it was (user decision, 2026-09-30; spec sect. 8). Blobs already decoded by `open()` are not checked twice; re-sealed and recompressed entries are collected into the same refusal. The check costs about 0.8 s on minimaps (verify phase, measured) and raises the peak from 11 MB to 111 MB (33 MB with one thread, 2.2 s).
+- An encryption change re-seals each blob and keeps its compressed form.
+- **Binary-breaking for Helbreath:** the layout of `hb::hba::archive` changed again and `open()` now holds the archive's files; `archive.h` and the new `profile.h` must be taken with the new `hba.lib`.
 
 ### .NET
 
 **Fixed**
-- Saving an archive opened from a spanned set (`Archive.Save`, hbacs add/remove/train-dict) keeps it spanned at its recorded `part_size_bytes` instead of rewriting it as one file (HBA-0027). hbacs add on the minimaps copy: 32.4 s spanned against 33.4 s before (one file), Release, median of 5; no measurable cost.
-- Saving an encrypted archive after a `Move` failed ("decrypt failed ... authentication failed"): the decrypt used the entry's new path as AAD; it now uses the path the blob was written under. In the Workbench, moving a folder in an encrypted archive could not be saved.
+- `Archive.Save` / `SaveSplit` copy the stored blob of every entry they do not touch through a streaming `DurableFile.Writer`, so stored-raw entries stay raw (HBA-0039) and `hbacs add` / `remove` on minimaps went from about 39 s and 2.3 GB to about 3-5 s and 88 MB (measured, median of 5, two series; flush on this disk swings 0.4-2.9 s) (HBA-0036).
 
 **Added**
-- `Archive.FinishSave`, `FinishSaveResult`, `FinishSaveRefusal` and `Archive.FindSaveTempFiles` (new `FinishSave.cs`), and hbacs `finish-save [--json]` (HBA-0028). Kill tests on minimaps copies: 53 kills (38 Release, 15 Debug), 0 torn files, 25 mixed sets all finished byte-identical to an uninterrupted save, 8 `current-set-verifies` with nothing changed; 27/27 deterministic cases in Debug and Release.
-- hbacs `split --part-size <bytes>` (0 = one file, at most 4294967295), in Release too; failures on a set with `.tmp` siblings end with the `finish-save` hint.
-- `Archive.Verify()` (every failure, entries from disk only) and `Archive : IDisposable`. An opened archive holds its files open, shared for read, write and delete; the Workbench should `Dispose()` an archive it closes or reloads (HBA-0022).
+- `CorruptEntriesException : IOException` with `Entries` as `(Path, Error)` sorted by path, in `Verify()` wording.
+- `Save(..., bool recompress = false)` and `SaveSplit(..., bool recompress = false)`: the explicit recompress.
+- `Hba.Core.Profile` (`Enabled`, `PhaseTimes()`) and `hbacs <command> --profile`.
+- `hbacs remove <archive> <path> [<path> ...]`: several paths in one save; a missing path fails before saving, a repeated path is removed once.
 
 **Changed**
-- `Archive.Open` reads only the header, footer and directory; payloads are read per entry from the file(s) on demand (new `Payload.cs`). `hbacs list`/`stats`/`inspect`/`tree` peak at 26.6 MB on the spanned minimaps set (was 457 MB) and take 61 ms (was 244 ms), Release; general.hba 26.4 MB (was 60.6 MB). Debug alike. All measured, median of 7 (HBA-0022).
-- `hbacs verify` reads one entry at a time through reused buffers: 77.7 MB peak on minimaps (was 2082 MB) and 1648 ms (was 3147 ms), Release; general.hba 43.8 MB (was 190 MB). Every failure is still reported (HBA-0022).
-- After a save, entries from disk read from the saved file(s) (a "save as" reads from the new path), and a save no longer leaves every entry resident. A file replaced by rename does not affect an open archive; a file rewritten in place makes reads fail through the size or hash check.
-- Open refuses an index record whose path or meta slice reaches outside its own section.
-- **Behaviour change for the Workbench:** `Archive.PartSizeBytes` is settable and chooses the shape `Save` writes (0 = one file); `SaveSplit` records its cap there; `IsSpanned` follows the last save. `Save` refuses a spanned set whose parts table records a cap of 0 until one is set (HBA-0042). The Workbench should offer `FinishSave` when `Open` fails and `FindSaveTempFiles` finds files.
-- The mid-set save failure message points at `finish-save`; Debug `hbacs splittest` takes an output directory instead of writing to the system temp.
+- A save checks every blob it carries over (decrypt, decompress, content hash) from the single read that feeds the copy, one entry at a time in reused buffers; a corrupt entry makes it throw `CorruptEntriesException` naming every corrupt entry, remove its `.tmp` files and leave every final file and the `Archive` object as they were (user decision, 2026-09-30; spec sect. 8). The check is 1.7-3.7 s on minimaps (measured; managed zstd, single thread; HBA-0050).
+- **Workbench must act:** catch `CorruptEntriesException` before a general `IOException` handler; a `catch (InvalidDataException)` around `Save` or `TrainDictionary` no longer sees corrupt entries; recovery is removing or replacing every listed entry in one save.
+- `Archive.TrainDictionary` throws `CorruptEntriesException` listing all corrupt entries (was `InvalidDataException` for the first) and leaves the dictionary unchanged.
+- Save progress is byte-weighted and reaches 1.0 only after the last file is proven; content edits go through the `Raw` setter.
+- The re-read proof compares length and an XXH3-128 digest taken while writing (hb::hba compares byte for byte); recorded in spec sect. 8.
 
-Summary: A mutation keeps a spanned set spanned, an interrupted spanned save can be finished with `finish-save` in both CLIs, hbacs and Hba.Core read only the directory for metadata and one entry at a time for verify, and a mounted `hb::hba` archive keeps reading its own snapshot while another process re-saves it; the cross-check harness covers all of it. (2026-09-30)
+**Removed**
+- Internal `Payload.CopyStored` and `Archive.RecryptEntry`, replaced by `ReadStored` / `DecodeStored` / `ResealEntry`.
+
+### Test
+
+**Added**
+- `tools/xcheck/xcheck.py`: `check_blobs_kept` asserts that every untouched entry's stored bytes, size and flags survive each mutation (matrix, spanned, re-split); the damage section asserts that `add` and a single `remove` on a set with corrupt entries exit 1, name them and change no byte, in both CLIs, and that `remove <t0> <t1>` then succeeds and verifies. Result: Debug 6244 checks, Release 6243, 0 failed; highest CLI peak 92 MB.
+
+- Independent verification on copies of the real minimaps set and general.hba, both CLIs, Debug and Release: after every mutation both CLIs verify OK, the stored blob bytes of all untouched entries are identical, the set stays spanned at its cap; two and five corrupt entries are all named by every mutating command with every file SHA-256 identical and no `.tmp`; cross-CLI 7-step chains 32/32; stays-raw on a synthetic set 36/36 (no real entry is stored raw). Measured medians: `hbacli` 1.6-3.1 s and 102-112 MB, `hbacs` 2.5-5.3 s and 85-88 MB (flush noise dominates the spread); a refused save takes 0.7 s (`hbacli`) and 1.7-2.0 s (`hbacs`). Not tested: encrypted real archives, the pre-change baseline.
+
+### Project
+
+**Changed**
+- `docs/hba/spec.md` sect. 8 (mirrored in `spec.html`): new "Unchanged entries" (blob copy; the cases that re-encode; an encryption change keeps the compressed form; a save verifies every blob it copies, may check several at once, and refuses naming every failing entry; opening stays lazy) and the two re-read proofs.
+- `docs/hba/toolkit.md`: saves copy and check, `remove` with several paths, `--profile`, measured save times, holding files for `mount()`, `open()` and `edit()`.
+- Ticket system 1.2.1 -> 1.2.2 (HBA-0049): `tickets.py` (exclusive create, temp-then-replace writes, import), hooks self-test `--scratch`; read-only review PASS; self-test 365 assertions, 0 failures, staged and installed; identify 14/14, 24/24; `.gitignore` ignores `.claude/tickets/*.tmp`.
+- Filed HBA-0045 to HBA-0048 and HBA-0050 to HBA-0052 (all low).
+
+Summary: Native and .NET saves copy unchanged blobs and verify them before any swap, refusing on corruption; the spec, harness and toolkit doc follow, and the ticket system is 1.2.2. (2026-09-30)

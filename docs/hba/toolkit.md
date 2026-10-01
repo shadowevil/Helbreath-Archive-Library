@@ -89,7 +89,7 @@ every command. Commands as built (run either tool with no arguments for its usag
 - add <archive> <path> <file> [--type data|image|spritesheet|audio]
 - extract <archive> <path> <out>
 - extract-all <archive> <outdir>                     (hbacli only)
-- remove <archive> <path>
+- remove <archive> <path> [<path> ...]
 - move <archive> <old-prefix> <new-prefix>           (hbacli only)
 - list / tree <archive>                              (metadata only, no payload decode)
 - inspect <archive> <path>                           (entry record + meta)
@@ -112,6 +112,19 @@ archive directory"). The cap is a target: a blob never straddles two volumes, so
 than the cap gets a volume of its own that exceeds it (general.hba split at 1.5 MB has files up
 to 4.1 MB).
 
+Saves copy what did not change (spec.md sect. 8, "Unchanged entries"): add, remove, move,
+compact and split copy the stored blob of every entry they do not touch, without decoding it,
+so a save costs the copy, a check and what changed. The check: every copied entry is decoded
+and its content hash verified before anything is swapped, and nothing is re-encoded. A save
+that finds a corrupt entry fails, names every corrupt entry and changes nothing. To make such an
+archive saveable, remove (or replace) all the corrupt entries in one command:
+`remove <archive> <path> [<path> ...]` (one save; a path that does not exist fails the command
+before anything is saved; a path given twice is removed once). Measured on the 451 MB minimaps
+set: `hbacli` about 1.9 s and 111 MB peak (4 checking threads), `hbacs` about 3-5 s and 88 MB
+(one thread); before blob copy both took 26-45 s and up to 2.3 GB. Opening stays lazy (list, stats and the game's mount do
+not check every entry). `train-dict` recompresses every entry against the new dictionary. 
+`hbacli <command> --profile` and `hbacs <command> --profile` print the time spent per phase (read, verify, write, flush, reread, swap) to stderr.
+
 Interrupted saves: a save writes every file to "<file>.tmp" before swapping any into place. If
 it is interrupted between swaps, the set is mixed and every reader refuses it; a failing command
 then ends with `hint: '.tmp' files next to this archive may finish an interrupted save; run:
@@ -122,7 +135,8 @@ nothing and says why. `--json` prints `{"ok", "finished", "swapped", "removed", 
 `candidates-invalid`, `key-required` (exit 1). A failed swap is an error (exit 1, no JSON) that
 names the files already swapped; running it again completes the set.
 
-Holding files: an `hb::hba` mount keeps every volume open (read and delete sharing, no write
+Holding files: an `hb::hba` archive, however it was opened (`mount()`, `open()`, `edit()`),
+keeps every volume open (read and delete sharing, no write
 sharing) until the last copy of the archive is gone, so it reads its own snapshot while another
 process re-saves the set, and copying over a mounted file in place is refused. An `Hba.Core`
 archive also holds its files (shared for read, write and delete; call `Dispose()`), reading

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0039",
   "summary": "Re-save recompresses entries that were stored raw on purpose (open() marks every non-audio entry compressible)",
-  "status": "open",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -13,14 +13,16 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:52:16Z",
-  "updated": "2026-09-30T23:34:38Z",
+  "updated": "2026-10-01T02:39:16Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "9c9a3b2"
+    ],
     "files": [],
     "tickets": [
       "HBA-0036",
       "HBA-0027"
     ]
   },
-  "body": "`hb::hba::archive::open()` marks every non-audio entry as compressible, so an entry that was stored raw on purpose (by the writer's or the caller's choice) is zstd-compressed by the next re-save of the archive. The bytes stay valid and verify, but the writer's choice is not kept; measured by the native agent, 2026-09-30: a Debug `splitwrite` set of incompressible-by-choice entries went from 13 MB to 97 KB on re-save. Hba.Core's behaviour is not checked. Relates to HBA-0036 (re-saves re-encode every entry).\n\n**Done when:** a re-save keeps each unchanged entry's stored form (raw stays raw, compressed blobs are copied without decode/re-encode where the format allows), in both libraries, checked by the harness (an entry's flags and stored_size unchanged across a mutation of another entry).\n\nSource: native agent report on HBA-0027, 2026-09-30.\n\n**2026-09-30 (dotnet agent, HBA-0027/0028 report):** Hba.Core does the same: its open marks every non-audio entry compressible again, so a re-save compresses blobs stored uncompressed (the Debug `splitwrite` corpus went from 13 MB to 97 KB and, being small enough, became one file under the sect. 8 exception). The spec is silent on whether a re-save keeps a stored-raw choice; the fix needs a spec line first.\n"
+  "body": "`hb::hba::archive::open()` marks every non-audio entry as compressible, so an entry that was stored raw on purpose (by the writer's or the caller's choice) is zstd-compressed by the next re-save of the archive. The bytes stay valid and verify, but the writer's choice is not kept; measured by the native agent, 2026-09-30: a Debug `splitwrite` set of incompressible-by-choice entries went from 13 MB to 97 KB on re-save. Hba.Core's behaviour is not checked. Relates to HBA-0036 (re-saves re-encode every entry).\n\n**Done when:** a re-save keeps each unchanged entry's stored form (raw stays raw, compressed blobs are copied without decode/re-encode where the format allows), in both libraries, checked by the harness (an entry's flags and stored_size unchanged across a mutation of another entry).\n\nSource: native agent report on HBA-0027, 2026-09-30.\n\n**2026-09-30 (dotnet agent, HBA-0027/0028 report):** Hba.Core does the same: its open marks every non-audio entry compressible again, so a re-save compresses blobs stored uncompressed (the Debug `splitwrite` corpus went from 13 MB to 97 KB and, being small enough, became one file under the sect. 8 exception). The spec is silent on whether a re-save keeps a stored-raw choice; the fix needs a spec line first.\n\n**Result, 2026-09-30:** both writers copy the stored blob of every untouched entry (spec sect. 8, 'Unchanged entries'), so a stored-raw entry stays raw. Verified: xcheck `check_blobs_kept` in matrix, spanned and re-split (Debug 6244/6244, Release 6243/6243); test agent, synthetic set of 6 raw + 6 zstd entries, each CLI mutating each CLI's set: flags, stored sizes and blob bytes unchanged, 36/36. No real shipping entry is stored raw.\n"
 }

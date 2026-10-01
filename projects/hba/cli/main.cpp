@@ -1,5 +1,6 @@
 #include "hba/archive.h"
 #include "hba/codec.h"
+#include "hba/profile.h"
 
 #include "shared/util/claude_testing.h"
 
@@ -7,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -48,7 +51,7 @@ Usage:
   hbacli inspect  <archive.hba> <path> [--json] [--keyfile <k>]
   hbacli extract  <archive.hba> <path> <outfile> [--keyfile <k>]
   hbacli extract-all <archive.hba> <outdir> [--keyfile <k>]
-  hbacli remove   <archive.hba> <path> [--keyfile <k>]
+  hbacli remove   <archive.hba> <path> [<path> ...] [--keyfile <k>]   Remove the entries in one save
   hbacli move     <archive.hba> <old-prefix> <new-prefix> [--keyfile <k>]
   hbacli train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
   hbacli compact  <archive.hba> [--keyfile <k>]
@@ -57,8 +60,15 @@ Usage:
   hbacli split    <archive.hba> --part-size <bytes> [--keyfile <k>]   Re-save as a spanned set (0 = one file)
   hbacli finish-save <archive.hba> [--json] [--keyfile <k>]           Finish an interrupted save from its .tmp files
 
+Any command takes --profile: it prints where its time went (read, decode, a save's check of the
+entries it copies, encode, write, flush, re-read proof, swap) to stderr when it ends.
+
 An encrypted archive requires the same --keyfile on every later command. A spanned set stays
 spanned at its recorded part size through every command that saves it; 'split' changes that.
+add, remove, move, compact and split copy every entry they do not change as it is stored, and
+check each entry they copy: if one is corrupt the command fails, names every corrupt entry and
+changes nothing. Removing or replacing the corrupt entries, all of them in one command, makes the
+archive saveable again. train-dict recompresses every entry.
 )";
 
 // The line that ends an error about a set with '.tmp' files next to it (spec sect. 8, "Finishing
@@ -279,10 +289,14 @@ int cmd_create(const fs::path& archive_path, bool encrypt, key_span key)
 	return 0;
 }
 
+// add, remove, move, compact and split edit() the archive: only its directory is read, and the save
+// copies the stored blob of every entry the command does not change (spec sect. 8, "Unchanged
+// entries"), so the cost is the copy plus what changed, plus the save's check of every blob it
+// copies: a corrupt entry makes the save throw, naming each one, with nothing written.
 int cmd_add(const fs::path& archive_path, const std::string& entry_path, const fs::path& file,
             entry_type type, key_span key)
 {
-	archive arc = archive::open(archive_path, key);
+	archive arc = archive::edit(archive_path, key);
 	entry item;
 	item.path = entry_path;
 	item.raw = read_file(file);
@@ -451,23 +465,47 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 	return 0;
 }
 
-int cmd_remove(const fs::path& archive_path, const std::string& entry_path, key_span key)
+// Removes every path in one save, which is how an archive with several corrupt entries is made
+// saveable again (the save refuses while one it copies is corrupt). A path that is not in the
+// archive fails the command before anything is saved; one given twice counts once.
+int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_paths, key_span key)
 {
-	archive arc = archive::open(archive_path, key);
-	if (!arc.remove(entry_path))
+	archive arc = archive::edit(archive_path, key);
+	bool all_found = true;
+	for (const std::string& entry_path : entry_paths)
 	{
-		std::cerr << std::format("not found: {}\n", entry_path);
+		if (!arc.contains(entry_path))
+		{
+			std::cerr << std::format("not found: {}\n", entry_path);
+			all_found = false;
+		}
+	}
+	if (!all_found)
+	{
 		return 1;
 	}
+	std::vector<std::string> removed;
+	for (const std::string& entry_path : entry_paths)
+	{
+		if (arc.remove(entry_path))
+		{
+			removed.push_back(entry_path);
+		}
+	}
 	arc.save(archive_path, key);
-	std::cout << std::format("removed {}\n", entry_path);
+	for (const std::string& entry_path : removed)
+	{
+		std::cout << std::format("removed {}\n", entry_path);
+	}
 	return 0;
 }
 
 int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const std::string& new_prefix,
              key_span key)
 {
-	archive arc = archive::open(archive_path, key);
+	// An encrypted entry is bound to its path, so each moved one is decrypted and sealed again
+	// under a fresh nonce by the save; nothing is decompressed.
+	archive arc = archive::edit(archive_path, key);
 	const std::size_t moved = arc.move(old_prefix, new_prefix);
 	arc.save(archive_path, key);
 	std::cout << std::format("moved {} entr{} : {} -> {}\n", moved, moved == 1 ? "y" : "ies",
@@ -477,9 +515,13 @@ int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const 
 
 int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span key)
 {
+	// Training reads every payload, so the archive is open()ed (decoded and verified) once. A save
+	// would by itself encode again only the entries compressed against the old dictionary; the
+	// explicit recompress makes it compress every entry against the new one.
 	archive arc = archive::open(archive_path, key);
 	const std::size_t size = arc.train_dictionary(capacity);
-	arc.save(archive_path, key); // re-saves every entry compressed against the new dictionary
+	(void)arc.recompress_all();
+	arc.save(archive_path, key);
 	if (size == 0)
 	{
 		std::cout << "no dictionary trained (corpus too small); archive left without one\n";
@@ -491,8 +533,9 @@ int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span 
 
 int cmd_compact(const fs::path& archive_path, key_span key)
 {
-	// save() always writes a clean, dead-space-free file, so compact == open + save.
-	archive arc = archive::open(archive_path, key);
+	// save() always writes a clean, dead-space-free file, so compact == edit + save: every live
+	// blob is copied as stored, in index order.
+	archive arc = archive::edit(archive_path, key);
 	arc.save(archive_path, key);
 	std::cout << std::format("compacted {} ({} entries)\n", archive_path.string(), arc.size());
 	return 0;
@@ -592,9 +635,9 @@ int cmd_verify(const fs::path& archive_path, std::string_view archive_arg, bool 
 
 int cmd_split(const fs::path& archive_path, std::uint64_t part_size, key_span key)
 {
-	// open() verifies every entry, then the archive is written in the new shape: a spanned set at
-	// part_size, or one file (sidecars removed) for 0. Later commands keep that shape.
-	archive arc = archive::open(archive_path, key);
+	// The archive is written in the new shape: a spanned set at part_size, or one file (sidecars
+	// removed) for 0. Later commands keep that shape. The blobs are copied as stored.
+	archive arc = archive::edit(archive_path, key);
 	std::vector<fs::path> files{archive_path};
 	if (part_size == 0)
 	{
@@ -806,9 +849,8 @@ constexpr int split_blob_count = 250;
 	return e;
 }
 
-// Incompressible synthetic content (xorshift noise), for tests whose sizes must survive a re-save:
-// open() marks every non-audio entry compressible, and split_blob's pattern then shrinks to almost
-// nothing.
+// Incompressible synthetic content (xorshift noise), for tests whose sizes must not depend on
+// whether an entry is compressed (compress stays on, and zstd cannot shrink it).
 [[nodiscard]] entry noise_blob(int i)
 {
 	entry e;
@@ -824,6 +866,89 @@ constexpr int split_blob_count = 250;
 	}
 	e.meta = std::monostate{};
 	return e;
+}
+
+// One entry's stored blob as a single-file archive holds it, read straight from the file's bytes
+// (header and index record offsets: spec sect. 2 and 4), so a test can compare what a save wrote
+// with what was there before.
+struct stored_blob
+{
+	std::uint16_t flags = 0;
+	std::uint64_t stored_size = 0;
+	std::vector<std::uint8_t> nonce;
+	std::vector<std::uint8_t> bytes;
+
+	[[nodiscard]] bool operator==(const stored_blob&) const = default;
+};
+
+[[nodiscard]] std::map<std::string, stored_blob> stored_blobs(const fs::path& path)
+{
+	const std::vector<std::uint8_t> bytes = read_file(path);
+	const auto get = [&bytes](std::size_t at, std::size_t width)
+	{
+		std::uint64_t value = 0;
+		for (std::size_t i = width; i-- > 0;)
+		{
+			value = (value << 8) | bytes[at + i];
+		}
+		return value;
+	};
+	const std::size_t paths_at = static_cast<std::size_t>(get(80, 8));
+	const std::size_t index_at = static_cast<std::size_t>(get(96, 8));
+	const std::size_t count = static_cast<std::size_t>(get(120, 4));
+	std::map<std::string, stored_blob> out;
+	for (std::size_t i = 0; i < count; ++i)
+	{
+		const std::size_t record = index_at + i * hb::hba::entry_record_size;
+		const std::size_t data_at = static_cast<std::size_t>(get(record + 24, 8));
+		const std::size_t path_at = paths_at + static_cast<std::size_t>(get(record + 48, 4));
+		stored_blob blob;
+		blob.stored_size = get(record + 32, 8);
+		blob.flags = static_cast<std::uint16_t>(get(record + 56, 2));
+		blob.nonce.assign(bytes.begin() + static_cast<std::ptrdiff_t>(record + 66),
+		                  bytes.begin() + static_cast<std::ptrdiff_t>(record + 78));
+		blob.bytes.assign(bytes.begin() + static_cast<std::ptrdiff_t>(data_at),
+		                  bytes.begin() + static_cast<std::ptrdiff_t>(data_at + blob.stored_size));
+		out[std::string(bytes.begin() + static_cast<std::ptrdiff_t>(path_at),
+		                bytes.begin() + static_cast<std::ptrdiff_t>(path_at + get(record + 52, 2)))] = std::move(blob);
+	}
+	return out;
+}
+
+// Where one entry's stored blob lies in a single-file archive.
+struct blob_span
+{
+	std::uint64_t offset = 0;
+	std::uint64_t size = 0;
+};
+
+[[nodiscard]] blob_span stored_span(const fs::path& path, std::string_view entry_path)
+{
+	const std::vector<std::uint8_t> bytes = read_file(path);
+	const auto get = [&bytes](std::size_t at, std::size_t width)
+	{
+		std::uint64_t value = 0;
+		for (std::size_t i = width; i-- > 0;)
+		{
+			value = (value << 8) | bytes[at + i];
+		}
+		return value;
+	};
+	const std::size_t paths_at = static_cast<std::size_t>(get(80, 8));
+	const std::size_t index_at = static_cast<std::size_t>(get(96, 8));
+	const std::size_t count = static_cast<std::size_t>(get(120, 4));
+	for (std::size_t i = 0; i < count; ++i)
+	{
+		const std::size_t record = index_at + i * hb::hba::entry_record_size;
+		const std::size_t path_at = paths_at + static_cast<std::size_t>(get(record + 48, 4));
+		const std::string_view name(reinterpret_cast<const char*>(bytes.data()) + path_at,
+		                            static_cast<std::size_t>(get(record + 52, 2)));
+		if (name == entry_path)
+		{
+			return {get(record + 24, 8), get(record + 32, 8)};
+		}
+	}
+	throw std::runtime_error(std::format("selftest: no entry {}", entry_path));
 }
 
 int cmd_splitwrite(const fs::path& path, std::uint64_t part_max_bytes)
@@ -1150,6 +1275,7 @@ int cmd_selftest()
 		refuses("train_dictionary", [&] { (void)mounted.train_dictionary(default_dictionary_capacity); });
 		refuses("set_dictionary", [&] { mounted.set_dictionary({}); });
 		refuses("set_encryption", [&] { mounted.set_encryption(hb::hba::encryption_algo::aes_256_gcm); });
+		refuses("recompress_all", [&] { (void)mounted.recompress_all(); });
 		refuses("add", [&] { mounted.add(split_blob(1)); });
 		refuses("put", [&] { mounted.put(split_blob(1)); });
 		refuses("remove", [&] { (void)mounted.remove("data/config.json"); });
@@ -1763,12 +1889,494 @@ int cmd_selftest()
 		std::cout << std::format("  zstd and decrypt failures name the entry: {}\n", named_ok ? "ok" : "FAIL");
 	}
 
+	// 15) a re-save copies the stored blob of every entry it does not have to encode again (spec
+	// sect. 8, "Unchanged entries"; HBA-0036, HBA-0039): same flags, stored_size, nonce and bytes,
+	// through edit() and through open(), so an entry stored raw on purpose stays raw. What must be
+	// encoded again is: a moved encrypted entry (fresh nonce, compressed form kept), an entry whose
+	// dictionary was removed, everything after recompress_all(), and every entry re-sealed when
+	// encryption is turned on.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_copy.hba";
+		std::error_code ec;
+		constexpr std::uint16_t zstd = hb::hba::entry_flag_zstd;
+		constexpr std::uint16_t dict = hb::hba::entry_flag_dict;
+		constexpr std::uint16_t encrypted = hb::hba::entry_flag_encrypted;
+		// Everything in `before` except the paths in `changed` is in `after`, blob for blob.
+		const auto unchanged = [](const std::map<std::string, stored_blob>& before,
+		                          const std::map<std::string, stored_blob>& after,
+		                          std::initializer_list<std::string_view> changed)
+		{
+			for (const auto& [path, blob] : before)
+			{
+				if (std::ranges::find(changed, std::string_view(path)) != changed.end())
+				{
+					continue;
+				}
+				const auto it = after.find(path);
+				if (it == after.end() || !(it->second == blob))
+				{
+					std::cout << std::format("  blob not copied as stored: {}\n", path);
+					return false;
+				}
+			}
+			return true;
+		};
+		const auto reads_back = [](const fs::path& file, const archive& expected, key_span k)
+		{
+			const archive got = archive::open(file, k);
+			bool same = got.size() == expected.size();
+			for (const entry* item : expected.entries())
+			{
+				const entry* round = got.find(item->path);
+				same = same && round != nullptr && round->raw == expected.materialize(item->path);
+			}
+			return same;
+		};
+
+		// split_blob is compressible but stored raw on purpose; the samples are compressed.
+		archive source = build_sample_archive();
+		for (int i = 0; i < 6; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		source.save(base, {});
+		const auto first = stored_blobs(base);
+		bool copy_ok = first.at("data/blob/001").flags == 0 && (first.at("sprites/icon").flags & zstd) != 0;
+
+		for (const bool lazy : {true, false})
+		{
+			source.save(base, {});
+			archive arc = lazy ? archive::edit(base, {}) : archive::open(base, {});
+			copy_ok = copy_ok && arc.find("data/blob/001")->raw.empty() == lazy;
+			(void)arc.remove("data/blob/000");
+			arc.put(split_blob(2)); // same path, same content: still replaced, so encoded by its own flag
+			arc.put(noise_blob(1));
+			(void)arc.move("sprites/entities", "sprites/moved"); // clear archive: a move copies too
+			arc.save(base, {});
+			auto after = stored_blobs(base);
+			copy_ok = copy_ok && after.count("data/blob/000") == 0 && after.count("data/noise/001") == 1 &&
+			          after.count("sprites/moved/boar") == 1 && after.at("data/blob/001").flags == 0;
+			after["sprites/entities/boar"] = after["sprites/moved/boar"];
+			copy_ok = copy_ok && unchanged(first, after, {"data/blob/000"}) && reads_back(base, arc, {});
+			arc.save(base, {}); // the same object again, from the files it still holds
+			copy_ok = copy_ok && reads_back(base, arc, {});
+		}
+		std::cout << std::format("  re-save copies unchanged blobs, raw stays raw (edit and open): {}\n",
+		                         copy_ok ? "ok" : "FAIL");
+
+		// recompress_all: the explicit recompress compresses what was stored raw.
+		source.save(base, {});
+		archive recompressed = archive::edit(base, {});
+		bool recompress_ok = recompressed.recompress_all() == source.size();
+		recompressed.save(base, {});
+		recompress_ok = recompress_ok && (stored_blobs(base).at("data/blob/001").flags & zstd) != 0 &&
+		                stored_blobs(base).at("sound/music/town.ogg").flags == 0 && reads_back(base, source, {});
+
+		// Dictionary removed: only the blobs compressed against it are encoded again.
+		archive with_dict = source;
+		for (int i = 0; i < 8; ++i)
+		{
+			entry e;
+			e.path = std::format("sprites/pad/{}", i);
+			e.raw.assign(2048, static_cast<std::uint8_t>(i * 17 + 3));
+			with_dict.add(std::move(e));
+		}
+		bool dict_ok = with_dict.train_dictionary(default_dictionary_capacity) > 0;
+		with_dict.save(base, {});
+		const auto dict_before = stored_blobs(base);
+		archive without_dict = archive::edit(base, {});
+		without_dict.set_dictionary({});
+		without_dict.save(base, {});
+		const auto dict_after = stored_blobs(base);
+		for (const auto& [path, blob] : dict_before)
+		{
+			// (A tiny payload that only shrank with the dictionary is now stored raw.)
+			const stored_blob& now = dict_after.at(path);
+			dict_ok = dict_ok && (now.flags & dict) == 0 && ((blob.flags & dict) != 0 ? now.bytes != blob.bytes : now == blob);
+		}
+		dict_ok = dict_ok && (dict_before.at("sprites/icon").flags & dict) != 0 &&
+		          (dict_after.at("sprites/icon").flags & zstd) != 0 && archive::open(base, {}).dictionary().empty() &&
+		          reads_back(base, with_dict, {});
+		std::cout << std::format("  recompress_all and a removed dictionary encode again, the rest is copied: {}\n",
+		                         recompress_ok && dict_ok ? "ok" : "FAIL");
+
+		// Encrypted: a move re-seals the moved entries under fresh nonces and copies the others. A
+		// plain archive turned encrypted keeps each compressed form. A new key re-seals everything.
+		std::array<std::uint8_t, hb::hba::aead_key_size> key{};
+		hb::hba::random_bytes(key);
+		std::array<std::uint8_t, hb::hba::aead_key_size> other_key{};
+		hb::hba::random_bytes(other_key);
+		archive secret = source;
+		secret.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		secret.save(base, key);
+		const auto sealed = stored_blobs(base);
+		archive moved = archive::edit(base, key);
+		bool seal_ok = moved.move("data/blob", "data/renamed") == 6;
+		moved.save(base, key);
+		const auto resealed = stored_blobs(base);
+		seal_ok = seal_ok && unchanged(sealed, resealed,
+		                               {"data/blob/000", "data/blob/001", "data/blob/002", "data/blob/003",
+		                                "data/blob/004", "data/blob/005"});
+		for (int i = 0; i < 6; ++i)
+		{
+			const stored_blob& was = sealed.at(std::format("data/blob/{:03}", i));
+			const stored_blob& now = resealed.at(std::format("data/renamed/{:03}", i));
+			seal_ok = seal_ok && now.flags == was.flags && now.stored_size == was.stored_size && now.nonce != was.nonce &&
+			          now.bytes != was.bytes;
+		}
+		seal_ok = seal_ok && reads_back(base, moved, key);
+		moved.save(base, other_key); // another key: every entry sealed again, same sizes
+		const auto rekeyed = stored_blobs(base);
+		for (const auto& [path, blob] : resealed)
+		{
+			seal_ok = seal_ok && rekeyed.at(path).flags == blob.flags && rekeyed.at(path).stored_size == blob.stored_size &&
+			          rekeyed.at(path).nonce != blob.nonce;
+		}
+		seal_ok = seal_ok && reads_back(base, moved, other_key);
+
+		source.save(base, {});
+		archive turned_on = archive::edit(base, {});
+		turned_on.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		turned_on.save(base, key);
+		for (const auto& [path, blob] : stored_blobs(base))
+		{
+			seal_ok = seal_ok && blob.flags == (first.at(path).flags | encrypted) &&
+			          blob.stored_size == first.at(path).stored_size + hb::hba::aead_tag_size;
+		}
+		seal_ok = seal_ok && reads_back(base, source, key);
+		archive turned_off = archive::edit(base, key);
+		turned_off.set_encryption(hb::hba::encryption_algo::none);
+		turned_off.save(base, {});
+		seal_ok = seal_ok && unchanged(first, stored_blobs(base), {}); // back to the very same blobs
+		std::cout << std::format("  encrypted move, new key, encryption on and off re-seal without recompressing: {}\n",
+		                         seal_ok ? "ok" : "FAIL");
+
+		// A file system without a rename that replaces open files (forced by the test hook): the save
+		// closes the archive's own handles on the files it replaces. An open()ed archive saves again
+		// from memory; an edit()ed one says its files are gone.
+		bool fallback_ok = true;
+		{
+			archive spanned_source;
+			for (int i = 0; i < split_blob_count; ++i)
+			{
+				spanned_source.add(noise_blob(i));
+			}
+			const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, {});
+			_putenv_s("HBA_TEST_NO_POSIX_RENAME", "1");
+			try
+			{
+				archive lazy = archive::edit(base, {});
+				(void)lazy.remove(noise_blob(0).path);
+				lazy.save(base, {});
+				fallback_ok = fallback_ok && files.size() >= 3 && reads_back(base, archive::open(base, {}), {}) &&
+				              archive::open(base, {}).size() == spanned_source.size() - 1;
+				bool refused = false;
+				try
+				{
+					lazy.save(base, {});
+				}
+				catch (const std::exception& error)
+				{
+					refused = std::string_view(error.what()).find("no longer holds open") != std::string_view::npos;
+				}
+				archive full = archive::open(base, {});
+				(void)full.remove(noise_blob(1).path);
+				full.save(base, {});
+				full.save(base, {}); // its files are released: encoded from the payloads in memory
+				fallback_ok = fallback_ok && refused && reads_back(base, full, {}) &&
+				              archive::open(base, {}).size() == spanned_source.size() - 2;
+			}
+			catch (const std::exception& error)
+			{
+				std::cout << std::format("  fallback save failed: {}\n", error.what());
+				fallback_ok = false;
+			}
+			_putenv_s("HBA_TEST_NO_POSIX_RENAME", "");
+			for (int v = 0; v < 16; ++v)
+			{
+				fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+			}
+		}
+		std::cout << std::format("  save over its own files without replace-while-open: {}\n", fallback_ok ? "ok" : "FAIL");
+
+		ok = ok && copy_ok && recompress_ok && dict_ok && seal_ok && fallback_ok;
+	}
+
+	// 16) a save verifies every blob it copies and refuses on a corrupt one (spec sect. 8,
+	// "Unchanged entries"; HBA-0036): add, remove of another entry, move, compact, split and an
+	// explicit recompress all fail naming the corrupt entry, whether it is stored raw, compressed
+	// or encrypted, with every file byte-identical afterwards and no .tmp left. Two corrupt entries
+	// are both named, and removing or replacing both in one save makes the archive verify again.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_refuse.hba";
+		std::error_code ec;
+		const auto file_of = [&base](int v) { return v == 0 ? base : fs::path(base) += std::format("p{}", v); };
+		const auto cleanup = [&]
+		{
+			for (int v = 0; v < 16; ++v)
+			{
+				fs::remove(file_of(v), ec);
+				fs::remove(fs::path(file_of(v)) += ".tmp", ec);
+			}
+		};
+		// The bytes of every file of the set, and of any .tmp next to one.
+		const auto snapshot = [&]
+		{
+			std::map<std::string, std::vector<std::uint8_t>> files;
+			for (int v = 0; v < 16; ++v)
+			{
+				for (const fs::path& file : {file_of(v), fs::path(file_of(v)) += ".tmp"})
+				{
+					if (fs::exists(file, ec))
+					{
+						files[file.filename().string()] = read_file(file);
+					}
+				}
+			}
+			return files;
+		};
+		const auto flip = [](const fs::path& file, std::size_t at)
+		{
+			std::vector<std::uint8_t> bytes = read_file(file);
+			bytes[at] ^= 0x01;
+			write_file(file, bytes);
+		};
+		// Flips one byte in the middle of an entry's stored blob (single-file archive).
+		const auto corrupt = [&](std::string_view entry_path)
+		{
+			const blob_span at = stored_span(base, entry_path);
+			flip(base, static_cast<std::size_t>(at.offset + at.size / 2));
+		};
+		// The save in `mutate` is refused: its error names every path in `named` and none in
+		// `not_named`, carries no finish-save hint, and leaves the set as it was, with no .tmp.
+		const auto refused = [&](std::string_view what, key_span k, const std::function<void(archive&)>& mutate,
+		                         std::initializer_list<std::string_view> named,
+		                         std::initializer_list<std::string_view> not_named = {})
+		{
+			const auto before = snapshot();
+			bool good = false;
+			try
+			{
+				archive arc = archive::edit(base, k);
+				mutate(arc);
+			}
+			catch (const std::runtime_error& error)
+			{
+				const std::string_view text = error.what();
+				good = text.find("the save is refused") != std::string_view::npos &&
+				       text.find("finish-save") == std::string_view::npos;
+				for (const std::string_view path : named)
+				{
+					good = good && text.find(std::format("\n  {}: ", path)) != std::string_view::npos;
+				}
+				for (const std::string_view path : not_named)
+				{
+					good = good && text.find(std::format("\n  {}: ", path)) == std::string_view::npos;
+				}
+			}
+			const auto after = snapshot();
+			good = good && after == before &&
+			       std::ranges::none_of(after, [](const auto& file) { return file.first.ends_with(".tmp"); });
+			if (!good)
+			{
+				std::cout << std::format("  not refused cleanly: {}\n", what);
+			}
+			return good;
+		};
+		// The five mutating CLI commands as the library calls they make, plus the explicit recompress.
+		const auto all_refused = [&](key_span k, std::initializer_list<std::string_view> named)
+		{
+			bool good = refused("add", k, [&](archive& arc) { arc.put(noise_blob(9)); arc.save(base, k); }, named);
+			good = refused("remove", k, [&](archive& arc) { (void)arc.remove("data/blob/004"); arc.save(base, k); }, named) && good;
+			good = refused("move", k, [&](archive& arc) { (void)arc.move("sound", "audio"); arc.save(base, k); }, named) && good;
+			good = refused("move of the corrupt entries", k,
+			               [&](archive& arc) { (void)arc.move("data", "moved"); (void)arc.move("sprites", "moved/sprites"); arc.save(base, k); },
+			               named) && good; // named by the path they have on disk
+			good = refused("compact", k, [&](archive& arc) { arc.save(base, k); }, named) && good;
+			good = refused("split", k, [&](archive& arc) { (void)arc.save_split(base, 2ull * 1024 * 1024, k); }, named) && good;
+			good = refused("split to one file", k, [&](archive& arc) { arc.set_part_size_bytes(0); arc.save(base, k); }, named) && good;
+			good = refused("recompress", k, [&](archive& arc) { (void)arc.recompress_all(); arc.save(base, k); }, named) && good;
+			return good;
+		};
+
+		// split_blob is stored raw; the samples' sprites are compressed.
+		archive source = build_sample_archive();
+		for (int i = 0; i < 6; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		const std::vector<std::uint8_t> key(hb::hba::aead_key_size, 0x5C);
+		constexpr std::string_view raw_victim = "data/blob/001";
+		constexpr std::string_view zstd_victim = "sprites/icon";
+
+		cleanup();
+		source.save(base, {});
+		bool shape_ok = stored_blobs(base).at(std::string(raw_victim)).flags == 0 &&
+		                (stored_blobs(base).at(std::string(zstd_victim)).flags & hb::hba::entry_flag_zstd) != 0;
+		corrupt(raw_victim);
+		const bool raw_ok = all_refused({}, {raw_victim});
+
+		source.save(base, {});
+		corrupt(zstd_victim);
+		const bool zstd_ok = all_refused({}, {zstd_victim});
+
+		archive sealed = source;
+		sealed.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		sealed.save(base, key);
+		shape_ok = shape_ok && (stored_blobs(base).at(std::string(raw_victim)).flags & hb::hba::entry_flag_encrypted) != 0;
+		corrupt(raw_victim);
+		bool encrypted_ok = all_refused(key, {raw_victim});
+		// Turning the encryption off re-seals every blob; the corrupt one is still named.
+		encrypted_ok = refused("encryption off", key,
+		                       [&](archive& arc) { arc.set_encryption(hb::hba::encryption_algo::none); arc.save(base, {}); },
+		                       {raw_victim}) && encrypted_ok;
+		std::cout << std::format("  a save refuses on a corrupt entry (raw, zstd, encrypted), nothing changed: {}\n",
+		                         shape_ok && raw_ok && zstd_ok && encrypted_ok ? "ok" : "FAIL");
+
+		// Two corrupt entries: both are named; removing only one still names the other; removing
+		// both, or removing one and replacing the other, in one save gives an archive that verifies.
+		bool both_ok = true;
+		for (const bool encrypt : {false, true})
+		{
+			const key_span k = encrypt ? key_span(key) : key_span{};
+			(encrypt ? sealed : source).save(base, k);
+			corrupt(raw_victim);
+			corrupt(zstd_victim);
+			both_ok = all_refused(k, {raw_victim, zstd_victim}) && both_ok;
+			// Turning encryption on (or off) re-seals every blob, and names both as well.
+			both_ok = refused("encryption changed", k,
+			                  [&](archive& arc)
+			                  {
+				                  arc.set_encryption(encrypt ? hb::hba::encryption_algo::none : hb::hba::encryption_algo::aes_256_gcm);
+				                  arc.save(base, encrypt ? key_span{} : key_span(key));
+			                  },
+			                  {raw_victim, zstd_victim}) && both_ok;
+			both_ok = refused("remove of one of two", k,
+			                  [&](archive& arc) { (void)arc.remove(raw_victim); arc.save(base, k); }, {zstd_victim},
+			                  {raw_victim}) && both_ok;
+			const auto damaged = snapshot();
+			try
+			{
+				{
+					archive arc = archive::edit(base, k);
+					both_ok = arc.remove(raw_victim) && arc.remove(zstd_victim) && both_ok;
+					arc.save(base, k);
+					const archive healed = archive::open(base, k); // open() verifies every entry
+					both_ok = both_ok && healed.size() == source.size() - 2 && !healed.contains(raw_victim) &&
+					          healed.find("data/blob/002")->raw == split_blob(2).raw;
+				}
+				write_file(base, damaged.at(base.filename().string())); // damaged again (nothing holds it now)
+				archive replacing = archive::edit(base, k);
+				(void)replacing.remove(zstd_victim);
+				replacing.put(split_blob(1));
+				replacing.save(base, k);
+				const archive replaced = archive::open(base, k);
+				both_ok = both_ok && replaced.size() == source.size() - 1 &&
+				          replaced.find(raw_victim)->raw == split_blob(1).raw;
+			}
+			catch (const std::exception& error)
+			{
+				std::cout << std::format("  healing save failed: {}\n", error.what());
+				both_ok = false;
+			}
+			both_ok = both_ok && !fs::exists(fs::path(base) += ".tmp", ec);
+		}
+		std::cout << std::format("  two corrupt entries are both named; removing or replacing both saves and verifies: {}\n",
+		                         both_ok ? "ok" : "FAIL");
+
+		// A spanned set with a corrupt blob in a sidecar: refused, every file of the set unchanged.
+		cleanup();
+		archive spanned_source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			spanned_source.add(noise_blob(i));
+		}
+		const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, {});
+		bool spanned_ok = files.size() >= 3;
+		if (spanned_ok)
+		{
+			flip(files[1], 100); // inside the first blob of sidecar 1
+			std::string victim;
+			const archive mounted = archive::mount(base, {});
+			for (const entry* item : mounted.entries())
+			{
+				try
+				{
+					(void)mounted.materialize(item->path);
+				}
+				catch (const std::exception&)
+				{
+					victim = item->path;
+				}
+			}
+			spanned_ok = !victim.empty() &&
+			             refused("remove from a spanned set", {},
+			                     [&](archive& arc) { (void)arc.remove(noise_blob(0).path); arc.save(base, {}); }, {victim}) &&
+			             refused("split of a spanned set", {},
+			                     [&](archive& arc) { (void)arc.save_split(base, 8ull * 1024 * 1024, {}); }, {victim});
+			archive arc = archive::edit(base, {});
+			(void)arc.remove(victim);
+			arc.save(base, {});
+			spanned_ok = spanned_ok && archive::open(base, {}).size() == spanned_source.size() - 1;
+		}
+		std::cout << std::format("  a spanned set with a corrupt sidecar blob is refused, then saved without it: {}\n",
+		                         spanned_ok ? "ok" : "FAIL");
+
+		// The check runs once per save for an edit()ed archive and not at all for an open()ed one,
+		// whose blobs open() already verified.
+		const auto verify_runs = [&](bool lazy)
+		{
+			archive arc = lazy ? archive::edit(base, {}) : archive::open(base, {});
+			hb::hba::set_phase_timing(true);
+			arc.save(base, {});
+			std::uint64_t runs = 0;
+			for (const hb::hba::phase_time& phase : hb::hba::phase_times())
+			{
+				if (phase.name == "verify")
+				{
+					runs = phase.calls;
+				}
+			}
+			hb::hba::set_phase_timing(false);
+			return runs;
+		};
+		const bool once_ok = verify_runs(true) == 1 && verify_runs(false) == 0;
+		std::cout << std::format("  an edit()ed save checks its copies once, an open()ed one not again: {}\n",
+		                         once_ok ? "ok" : "FAIL");
+		cleanup();
+
+		ok = ok && shape_ok && raw_ok && zstd_ok && encrypted_ok && both_ok && spanned_ok && once_ok;
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
 	return ok ? 0 : 1;
 }
 #endif
+
+int run(std::span<const std::string_view> args);
+
+// --profile: the library's phase totals for the command, then what they leave of its wall time
+// (process start-up excluded). On stderr, so --json output on stdout stays pure.
+void print_profile(std::chrono::steady_clock::duration wall)
+{
+	const double wall_ms = std::chrono::duration<double, std::milli>(wall).count();
+	double accounted = 0;
+	std::cerr << std::format("profile: {:<10} {:>10} {:>14} {:>7}\n", "phase", "ms", "bytes", "calls");
+	for (const hb::hba::phase_time& phase : hb::hba::phase_times())
+	{
+		if (phase.calls == 0)
+		{
+			continue;
+		}
+		accounted += phase.milliseconds;
+		std::cerr << std::format("profile: {:<10} {:>10.1f} {:>14} {:>7}\n", phase.name, phase.milliseconds,
+		                         phase.bytes, phase.calls);
+	}
+	std::cerr << std::format("profile: {:<10} {:>10.1f}\n", "other", wall_ms - accounted);
+	std::cerr << std::format("profile: {:<10} {:>10.1f}\n", "total", wall_ms);
+}
 
 } // namespace
 
@@ -1780,7 +2388,22 @@ int main(int argc, char* argv[])
 		std::cout << usage;
 		return 1;
 	}
+	if (!has_flag(args, "--profile"))
+	{
+		return run(args);
+	}
+	hb::hba::set_phase_timing(true);
+	const auto start = std::chrono::steady_clock::now();
+	const int result = run(args);
+	print_profile(std::chrono::steady_clock::now() - start);
+	return result;
+}
 
+namespace
+{
+
+int run(std::span<const std::string_view> args)
+{
 	const std::string_view command = args[0];
 	try
 	{
@@ -1845,7 +2468,25 @@ int main(int argc, char* argv[])
 		}
 		if (command == "remove" && args.size() >= 3)
 		{
-			return cmd_remove(fs::path(args[1]), std::string(args[2]), key);
+			// Every argument after the archive that is not an option (or --keyfile's value) is a path.
+			std::vector<std::string> entry_paths;
+			for (std::size_t i = 2; i < args.size(); ++i)
+			{
+				if (args[i] == "--keyfile")
+				{
+					++i;
+				}
+				else if (!args[i].starts_with("--"))
+				{
+					entry_paths.emplace_back(args[i]);
+				}
+			}
+			if (entry_paths.empty())
+			{
+				std::cout << usage;
+				return 1;
+			}
+			return cmd_remove(fs::path(args[1]), entry_paths, key);
 		}
 		if (command == "move" && args.size() >= 4)
 		{
@@ -1912,3 +2553,5 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 }
+
+} // namespace

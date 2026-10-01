@@ -18,7 +18,7 @@ Usage:
   hbacs tree     <archive.hba> [--keyfile <k>]
   hbacs inspect  <archive.hba> <path> [--json] [--keyfile <k>]
   hbacs extract  <archive.hba> <path> <outfile> [--keyfile <k>]
-  hbacs remove   <archive.hba> <path> [--keyfile <k>]
+  hbacs remove   <archive.hba> <path> [<path> ...] [--keyfile <k>]
   hbacs train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
   hbacs stats    <archive.hba> [--json] [--keyfile <k>]
   hbacs verify   <archive.hba> [--json] [--keyfile <k>]
@@ -29,6 +29,10 @@ Usage:
 Every command that saves keeps a spanned set spanned at its recorded part size; 'split' changes
 the part size ('--part-size 0' writes one file). 'finish-save' completes a save that was
 interrupted between its file swaps, from the '.tmp' files it kept, once they verify.
+
+A command that saves checks every entry it carries over and refuses, changing nothing, if any is
+corrupt; it names each one. 'remove' takes several paths, so all of them can be removed in one save.
+Any command takes --profile: it prints where a save's time went (to stderr).
 """;
 
 const int DefaultDictionaryCapacity = 112640;
@@ -43,6 +47,10 @@ if (args.Length == 0)
     Console.WriteLine(usage);
     return 1;
 }
+
+bool profile = HasFlag(args, "--profile");
+long profileStart = System.Diagnostics.Stopwatch.GetTimestamp();
+if (profile) Profile.Enabled = true;
 
 try
 {
@@ -168,10 +176,26 @@ try
 
         case "remove" when args.Length >= 3:
         {
+            // Every path after the archive is removed in one save. All of them must exist: a missing
+            // one fails the command before anything is saved. A path given twice is removed once.
+            var paths = new List<string>();
+            for (int i = 2; i < args.Length; i++)
+            {
+                if (args[i] == "--keyfile") { i++; continue; }
+                if (args[i] == "--profile") continue;
+                if (!paths.Contains(args[i])) paths.Add(args[i]);
+            }
+            if (paths.Count == 0) { Console.WriteLine(usage); return 1; }
             using var arc = Archive.Open(args[1], key);
-            if (!arc.Remove(args[2])) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
+            var missing = paths.Where(p => !arc.Contains(p)).ToList();
+            if (missing.Count > 0)
+            {
+                foreach (string p in missing) Console.Error.WriteLine($"not found: {p}");
+                return 1;
+            }
+            foreach (string p in paths) arc.Remove(p);
             arc.Save(args[1], key);
-            Console.WriteLine($"removed {args[2]}");
+            foreach (string p in paths) Console.WriteLine($"removed {p}");
             return 0;
         }
 
@@ -180,7 +204,9 @@ try
             using var arc = Archive.Open(args[1], key);
             int capacity = int.TryParse(OptionValue(args, "--capacity"), out int c) ? c : DefaultDictionaryCapacity;
             int size = arc.TrainDictionary(capacity);
-            arc.Save(args[1], key);
+            // A save alone would encode again only the entries compressed with the dictionary this
+            // replaces (spec sect. 8) and copy the rest; recompress puts every entry through the new one.
+            arc.Save(args[1], key, recompress: true);
             Console.WriteLine(size == 0
                 ? "no dictionary trained (corpus too small); archive left without one"
                 : $"trained a {size}-byte dictionary and recompressed the archive");
@@ -539,9 +565,31 @@ try
 }
 catch (Exception ex)
 {
+    // A save refused for corrupt entries (CorruptEntriesException) lands here too: its message names
+    // each entry on a line of its own, and it removed its '.tmp' files, so the hint below is printed
+    // only if '.tmp' files of some earlier save really stand next to the archive.
     Console.Error.WriteLine($"error: {ex.Message}");
     if (args.Length >= 2 && archiveCommands.Contains(args[0])) PrintFinishSaveHint(Console.Error, args[1]);
     return 1;
+}
+finally
+{
+    if (profile) PrintProfile(System.Diagnostics.Stopwatch.GetElapsedTime(profileStart).TotalMilliseconds);
+}
+
+// --profile: the library's save phase totals for the command, then what they leave of its wall time
+// (opening the archive, reading the input file, process start-up).
+static void PrintProfile(double wallMs)
+{
+    Console.Error.WriteLine($"profile: {"phase",-10} {"ms",10} {"bytes",14} {"calls",7}");
+    double accounted = 0;
+    foreach (var (name, ms, bytes, calls) in Profile.PhaseTimes())
+    {
+        Console.Error.WriteLine($"profile: {name,-10} {ms,10:0.0} {bytes,14} {calls,7}");
+        accounted += ms;
+    }
+    Console.Error.WriteLine($"profile: {"other",-10} {wallMs - accounted,10:0.0}");
+    Console.Error.WriteLine($"profile: {"total",-10} {wallMs,10:0.0}");
 }
 
 // Spec sect. 8: a tool that fails to open or verify a set with a '.tmp' next to any of its files says

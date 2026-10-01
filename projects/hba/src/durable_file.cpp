@@ -1,8 +1,12 @@
 #include "durable_file.h"
 
+#include "mounted_file.h"
+#include "phase_timer.h"
+
 #include "shared/util/claude_testing.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -27,6 +31,7 @@ namespace
 {
 
 constexpr std::size_t write_chunk = 16u << 20; // WriteFile takes a DWORD length
+constexpr std::size_t copy_chunk = 4u << 20;   // buffer for a segment copied from a source file
 constexpr std::size_t proof_chunk = 1u << 20;  // re-read buffer
 constexpr int swap_attempts = 20;
 constexpr std::chrono::milliseconds swap_retry_delay{50};
@@ -60,9 +65,58 @@ private:
 	throw std::runtime_error(std::format("hba: {} failed for {} (Win32 error {})", what, path.string(), error));
 }
 
-// The re-read proof: the file at path holds exactly bytes. Read through a new handle after the
-// flush, so it checks what the file system accepted, not the writer's buffers.
-void prove_contents(const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
+void write_all(HANDLE out, const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
+{
+	const phase_timer timer(phase::write, bytes.size());
+	std::size_t done = 0;
+	while (done < bytes.size())
+	{
+		const DWORD want = static_cast<DWORD>(std::min(bytes.size() - done, write_chunk));
+		DWORD wrote = 0;
+		if (!WriteFile(out, bytes.data() + done, want, &wrote, nullptr))
+		{
+			throw_win32("write", path, GetLastError());
+		}
+		if (wrote != want)
+		{
+			throw std::runtime_error(std::format("hba: short write to {} ({} of {} bytes)", path.string(), wrote, want));
+		}
+		done += wrote;
+	}
+}
+
+void write_zeros(HANDLE out, const std::filesystem::path& path, std::uint64_t count)
+{
+	static constexpr std::array<std::uint8_t, 4096> zeros{};
+	while (count > 0)
+	{
+		const std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(count, zeros.size()));
+		write_all(out, path, std::span<const std::uint8_t>(zeros.data(), want));
+		count -= want;
+	}
+}
+
+// The segments must be in ascending order, not overlap and end inside the file: the layout the
+// writer and the proof both walk.
+void check_layout(const std::filesystem::path& path, std::span<const file_segment> segments, std::uint64_t file_size)
+{
+	std::uint64_t cursor = 0;
+	for (const file_segment& segment : segments)
+	{
+		if (segment.offset < cursor || segment.size > file_size || segment.offset > file_size - segment.size ||
+		    (segment.source == nullptr && segment.bytes.size() != segment.size))
+		{
+			throw std::runtime_error(std::format("hba: internal output layout mismatch for {}", path.string()));
+		}
+		cursor = segment.offset + segment.size;
+	}
+}
+
+// The re-read proof: the file at path holds exactly the planned bytes. Read through a new handle
+// after the flush, so it checks what the file system accepted, not the writer's buffers. A copied
+// segment is compared with a second read of its source.
+void prove_contents(const std::filesystem::path& path, std::span<const file_segment> segments,
+                    std::uint64_t file_size)
 {
 	file_handle in(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
 	                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
@@ -75,29 +129,72 @@ void prove_contents(const std::filesystem::path& path, std::span<const std::uint
 	{
 		throw_win32("size for the re-read proof", path, GetLastError());
 	}
-	if (static_cast<std::uint64_t>(size.QuadPart) != bytes.size())
+	if (static_cast<std::uint64_t>(size.QuadPart) != file_size)
 	{
 		throw std::runtime_error(std::format("hba: re-read proof failed for {}: {} bytes on disk, {} written",
-		                                     path.string(), size.QuadPart, bytes.size()));
+		                                     path.string(), size.QuadPart, file_size));
 	}
-	std::vector<std::uint8_t> buffer(std::min(bytes.size(), proof_chunk));
-	std::size_t done = 0;
-	while (done < bytes.size())
+
+	std::vector<std::uint8_t> buffer(proof_chunk);
+	std::vector<std::uint8_t> expected; // a copied segment's bytes, read from its source again
+	std::uint64_t position = 0;
+	// Reads the next count bytes of the file in chunks and hands each to matches(chunk, done), where
+	// done is how many of the count came before it. (The second read of a copied segment's source
+	// is timed as a read, the rest as the re-read.)
+	const auto compare_run = [&](std::uint64_t count, auto&& matches)
 	{
-		const DWORD want = static_cast<DWORD>(std::min(bytes.size() - done, proof_chunk));
-		DWORD got = 0;
-		if (!ReadFile(in.get(), buffer.data(), want, &got, nullptr))
+		std::uint64_t done = 0;
+		while (done < count)
 		{
-			throw_win32("re-read", path, GetLastError());
+			const DWORD want = static_cast<DWORD>(std::min<std::uint64_t>(count - done, proof_chunk));
+			DWORD got = 0;
+			{
+				const phase_timer timer(phase::reread, want);
+				if (!ReadFile(in.get(), buffer.data(), want, &got, nullptr))
+				{
+					throw_win32("re-read", path, GetLastError());
+				}
+			}
+			if (got != want || !matches(std::span<const std::uint8_t>(buffer.data(), want), done))
+			{
+				throw std::runtime_error(std::format(
+					"hba: re-read proof failed for {}: the bytes on disk differ from those written near offset {}",
+					path.string(), position + done));
+			}
+			done += want;
 		}
-		if (got != want || std::memcmp(buffer.data(), bytes.data() + done, want) != 0)
+		position += count;
+	};
+	const auto is_zero = [](std::span<const std::uint8_t> chunk, std::uint64_t)
+	{
+		return std::ranges::all_of(chunk, [](std::uint8_t byte) { return byte == 0; });
+	};
+	const auto same = [](std::span<const std::uint8_t> chunk, const std::uint8_t* wanted)
+	{
+		const phase_timer timer(phase::reread);
+		return std::memcmp(chunk.data(), wanted, chunk.size()) == 0;
+	};
+	for (const file_segment& segment : segments)
+	{
+		compare_run(segment.offset - position, is_zero);
+		if (segment.source == nullptr)
 		{
-			throw std::runtime_error(std::format(
-				"hba: re-read proof failed for {}: the bytes on disk differ from those written near offset {}",
-				path.string(), done));
+			compare_run(segment.size, [&](std::span<const std::uint8_t> chunk, std::uint64_t done)
+			{
+				return same(chunk, segment.bytes.data() + done);
+			});
 		}
-		done += want;
+		else
+		{
+			compare_run(segment.size, [&](std::span<const std::uint8_t> chunk, std::uint64_t done)
+			{
+				expected.resize(chunk.size());
+				segment.source->read_at(segment.source_offset + done, expected);
+				return same(chunk, expected.data());
+			});
+		}
 	}
+	compare_run(file_size - position, is_zero);
 }
 
 // Another process holding a file for a moment (a reader mid-read, a virus scanner on a fresh
@@ -105,6 +202,19 @@ void prove_contents(const std::filesystem::path& path, std::span<const std::uint
 [[nodiscard]] bool is_transient(DWORD error)
 {
 	return error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED || error == ERROR_LOCK_VIOLATION;
+}
+
+// Debug-only test hook: HBA_TEST_NO_POSIX_RENAME=1 skips the FileRenameInfoEx rename, so a test on
+// NTFS takes the path a file system without it takes.
+[[nodiscard]] bool test_no_posix_rename()
+{
+#ifdef DEF_CLAUDE_TESTING
+	wchar_t value[8]{};
+	const DWORD length = GetEnvironmentVariableW(L"HBA_TEST_NO_POSIX_RENAME", value, static_cast<DWORD>(std::size(value)));
+	return length == 1 && value[0] == L'1';
+#else
+	return false;
+#endif
 }
 
 // One rename attempt; returns ERROR_SUCCESS or the Win32 error.
@@ -119,25 +229,33 @@ void prove_contents(const std::filesystem::path& path, std::span<const std::uint
 // 2026-09-30 (HBA-0017). MoveFileExW remains the fallback for file systems or Windows versions
 // without FileRenameInfoEx.
 [[nodiscard]] DWORD rename_once(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
-                                std::vector<std::byte>& info_buffer)
+                                std::vector<std::byte>& info_buffer, const std::function<void()>& before_fallback)
 {
-	file_handle source(CreateFileW(tmp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-	                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-	if (!source.valid())
+	if (!test_no_posix_rename())
 	{
-		return GetLastError();
+		file_handle source(CreateFileW(tmp.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+		if (!source.valid())
+		{
+			return GetLastError();
+		}
+		if (SetFileInformationByHandle(source.get(), FileRenameInfoEx, info_buffer.data(),
+		                               static_cast<DWORD>(info_buffer.size())))
+		{
+			return ERROR_SUCCESS;
+		}
+		const DWORD error = GetLastError();
+		if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION)
+		{
+			return error;
+		}
 	}
-	if (SetFileInformationByHandle(source.get(), FileRenameInfoEx, info_buffer.data(),
-	                               static_cast<DWORD>(info_buffer.size())))
+	// MoveFileExW cannot replace a file that anything holds open, the saving archive's own source
+	// handles included: let the caller close those first.
+	if (before_fallback)
 	{
-		return ERROR_SUCCESS;
+		before_fallback();
 	}
-	const DWORD error = GetLastError();
-	if (error != ERROR_INVALID_PARAMETER && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION)
-	{
-		return error;
-	}
-	source.close();
 	if (MoveFileExW(tmp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 	{
 		return ERROR_SUCCESS;
@@ -154,8 +272,10 @@ std::filesystem::path temp_path_for(const std::filesystem::path& final_path)
 	return result;
 }
 
-void write_durable(const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
+void write_durable(const std::filesystem::path& path, std::span<const file_segment> segments,
+                   std::uint64_t file_size)
 {
+	check_layout(path, segments, file_size);
 	// No sharing while it is written: nothing else may read a half-written temp.
 	file_handle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
 	                            nullptr));
@@ -165,27 +285,38 @@ void write_durable(const std::filesystem::path& path, std::span<const std::uint8
 	}
 	try // from here the file is ours: any failure deletes it
 	{
-		std::size_t done = 0;
-		while (done < bytes.size())
+		std::vector<std::uint8_t> buffer; // a copied segment passes through here, a chunk at a time
+		std::uint64_t position = 0;
+		for (const file_segment& segment : segments)
 		{
-			const DWORD want = static_cast<DWORD>(std::min(bytes.size() - done, write_chunk));
-			DWORD wrote = 0;
-			if (!WriteFile(out.get(), bytes.data() + done, want, &wrote, nullptr))
+			write_zeros(out.get(), path, segment.offset - position);
+			if (segment.source == nullptr)
 			{
-				throw_win32("write", path, GetLastError());
+				write_all(out.get(), path, segment.bytes);
 			}
-			if (wrote != want)
+			else
 			{
-				throw std::runtime_error(std::format("hba: short write to {} ({} of {} bytes)", path.string(), wrote, want));
+				std::uint64_t done = 0;
+				while (done < segment.size)
+				{
+					buffer.resize(static_cast<std::size_t>(std::min<std::uint64_t>(segment.size - done, copy_chunk)));
+					segment.source->read_at(segment.source_offset + done, buffer);
+					write_all(out.get(), path, buffer);
+					done += buffer.size();
+				}
 			}
-			done += wrote;
+			position = segment.offset + segment.size;
 		}
-		if (!FlushFileBuffers(out.get()))
+		write_zeros(out.get(), path, file_size - position);
 		{
-			throw_win32("flush to device", path, GetLastError());
+			const phase_timer timer(phase::flush, file_size);
+			if (!FlushFileBuffers(out.get()))
+			{
+				throw_win32("flush to device", path, GetLastError());
+			}
 		}
 		out.close();
-		prove_contents(path, bytes);
+		prove_contents(path, segments, file_size);
 	}
 	catch (...)
 	{
@@ -195,8 +326,10 @@ void write_durable(const std::filesystem::path& path, std::span<const std::uint8
 	}
 }
 
-void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path& final_path)
+void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
+                  const std::function<void()>& before_fallback)
 {
+	const phase_timer timer(phase::swap);
 	// FILE_RENAME_INFO ends in the variable-length target name; it is given as a full path.
 	const std::wstring target = std::filesystem::absolute(final_path).native();
 	const std::size_t name_bytes = target.size() * sizeof(wchar_t);
@@ -210,7 +343,7 @@ void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path&
 	DWORD error = ERROR_SUCCESS;
 	for (int attempt = 1;; ++attempt)
 	{
-		error = rename_once(tmp, final_path, info_buffer);
+		error = rename_once(tmp, final_path, info_buffer, before_fallback);
 		if (error == ERROR_SUCCESS)
 		{
 			return;

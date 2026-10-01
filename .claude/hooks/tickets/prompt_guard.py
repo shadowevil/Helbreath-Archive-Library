@@ -6,8 +6,10 @@ first.
 Rows go to build/hooks/tickets/hits.jsonl. Only an id in hooklib/policy.py ENFORCE (none as shipped) prints
 anything: an additionalContext reminder, never a block. Any error prints nothing and exits 0.
 
-	python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test   (runs every rule module's self-test; it writes
-	nothing inside this folder or its project, so a staged copy can be tested before install)
+	python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test [--scratch <dir>]   (runs every rule
+	module's self-test; it writes nothing inside this folder, so a staged copy can be tested before install,
+	and nothing in its project unless --scratch puts its throwaway folders in <dir> there, outside this folder
+	and .claude/tickets, instead of in the system temp folder)
 """
 import os
 import sys

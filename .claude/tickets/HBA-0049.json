@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0049",
+  "summary": "Upgrade the ticket system to 1.2.2 (self-test --scratch, safer writer)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "workflow",
+    "tooling",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T01:40:18Z",
+  "updated": "2026-10-01T01:45:34Z",
+  "links": {
+    "commits": [
+      "4ffbe77"
+    ],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket system 1.2.2 is released (tag tickets-v1.2.2). A patch: no config or schema change; tickets.py and the hooks changed. It ships our B38 (`prompt_guard.py --self-test --scratch <dir>`, so the installed self-test runs under the in-repo-scratch rule) and B39 (a refused TMP gets no probe file), an import mode (B40, migrations only) and a safer writer (B41: `new` creates exclusively and takes the next id on a race, `set` writes temp-then-replace, line-ending characters in a summary or target are refused).\n\nSteps as given: export 1.2.2 to scratch; stop the viewer, take `tools/tickets/` whole, validate, restart; run the staged hooks self-test with `--scratch`, have the staged hooks folder reviewed by a separate read-only agent, replace `.claude/hooks/tickets/`, run the installed self-test (expect 365 assertions, 0 failures); add `.claude/tickets/*.tmp` to `.gitignore`; set the skill's version row to 1.2.2; `release.py identify` shows 1.2.2 with 14/14 product and 24/24 optional files; commit; tell Ticket Master.\n\n**Done when:** identify reports 1.2.2 (14/14, 24/24), validate passes, the installed self-test passes with `--scratch`, the change is committed and Ticket Master is told the version and commit.\n\nSource: cross-session message from Ticket Master, 2026-09-30.\n\n**Applied, 2026-09-30:** 1.2.2 installed. Only `tickets.py` taken in the tool folder (Ticket Master's correction: a whole-folder copy would replace our icons). Staged hooks self-test with `--scratch`: 365 assertions, 0 failures. A separate read-only agent reviewed the six changed hook files, the skill row and `tickets.py`: pass on all three (hooks still log-only; low notes only). Installed self-test with `--scratch working\\.claude-working\\pm\\st-scratch`: 365 assertions, 0 failures. `validate`: 49 tickets OK. `release.py identify`: 1.2.2, 14/14 product, 24/24 optional. `.gitignore` gained `.claude/tickets/*.tmp`; viewer restarted and healthy on 18500.\n"
+}

@@ -19,3 +19,6 @@ working/
 # build/ above already covers the ticket viewer's runtime state (build/tickets/: pid + log).
 # Python bytecode (the ticket tools import each other).
 __pycache__/
+
+# Ticket CLI's short-lived write files (1.2.2); a killed write can leave one behind.
+.claude/tickets/*.tmp
