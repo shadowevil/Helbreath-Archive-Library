@@ -23,17 +23,24 @@ Two standing rules apply to these files wherever they are installed:
 The step lists are in the ticket system's `docs/ADOPTING.md` (a new install) and `docs/UPGRADING.md` (an
 existing copy). In short:
 
-1. Copy `payload/dot-claude/hooks/tickets/` to `<repo>/.claude/hooks/tickets/`, the whole folder. On an
+1. For the review, run the self-test on the staged copy, before anything is installed. It must end in
+   `0 failure(s)`, and it writes nothing inside the staged folder (see "The self-test writes nothing" below):
+
+       python -I -S -B <staged copy>/prompt_guard.py --self-test
+
+   `<staged copy>` is the staged `hooks/tickets` folder, wherever it sits: for example
+   `<export>/payload/dot-claude/hooks/tickets`, or any folder you copied it to.
+2. Copy `payload/dot-claude/hooks/tickets/` to `<repo>/.claude/hooks/tickets/`, the whole folder. On an
    upgrade, replace the folder but keep your own `hooklib/policy.py` if you have enforced a rule.
-2. Merge `settings.snippet.json` into `<repo>/.claude/settings.json` by hand: add its three entries to the
+3. Merge `settings.snippet.json` into `<repo>/.claude/settings.json` by hand: add its three entries to the
    `hooks` object next to any hooks you already have. Never replace your `settings.json` with it.
    `settings.snippet.json` itself is not read by Claude Code.
-3. Gitignore `build/hooks/` (the runtime files) and `__pycache__/` (see "bytecode" below).
-4. Run the self-test from the installed path. It must end in `0 failure(s)`:
+4. Gitignore `build/hooks/` (the runtime files) and `__pycache__/` (see "bytecode" below).
+5. Run the self-test again, from `<repo>` on the installed path. It must end in `0 failure(s)`:
 
-       python -I -S .claude/hooks/tickets/prompt_guard.py --self-test
+       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test
 
-5. Check the config keys below. Nothing else is edited: the hooks read everything from the project.
+6. Check the config keys below. Nothing else is edited: the hooks read everything from the project.
 
 A project that already has its own `.claude/hooks/` (and its own `hooklib/`) keeps it. These hooks live in
 their own folder and import only from it (see "namespacing").
@@ -131,17 +138,47 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
   only when that folder holds `.claude/hooks/tickets/`, else the project this file sits in. A session that
   cd'd into a subfolder therefore never grows a stray `build/hooks/tickets/` there.
 - **Runtime files** (gitignored, under `build/`): `build/hooks/tickets/hits.jsonl` (rotates to `.1` at 5 MB)
-  and `build/hooks/tickets/prompt_clock.json` (the previous prompt: `ts`, `iso`, `session`, `kind`). The
-  self-test writes only under `build/hooks/tickets/selftest/` and removes it, with any parent it created.
+  and `build/hooks/tickets/prompt_clock.json` (the previous prompt: `ts`, `iso`, `session`, `kind`).
+- **The self-test writes nothing in the project, or in a staged copy.** A staged copy can sit in any folder.
+  Its throwaway projects are folders named `tickets-selftest-*` directly under the system temp folder
+  (`tempfile.gettempdir()`, from `TMP` / `TEMP`), one per case group, each removed when its group ends, also
+  when a case fails or raises.
+  - **Protected folders:** this package's own folder always, and the tree around it only when it has a known
+    shape: `<project>/.claude/hooks/tickets` (installed: the project) or `<export>/payload/dot-claude/hooks/tickets`
+    (an export: its `payload/`). A copy staged in any other folder protects only its own folder, so the
+    folders above it are never mistaken for a project.
+  - **Refusal:** if the temp folder lies inside a protected folder, or no scratch folder can be created and
+    written there, the self-test prints one line, `self-test: refused: <reason>`, writes nothing, and exits 2
+    (1 means a case failed). Point `TMP` and `TEMP` at another folder.
+  - **Paths are compared** on their real paths (8.3 short names and links resolved), and the installed or
+    exported shape is read from the package folder's real path too, so a start through an 8.3 name or a
+    junction is judged as the folder it reaches. The comparison is case-insensitive on
+    Windows, with no trailing separator (`\\host\share\` equals `\\host\share`, `C:\` equals `C:`). A
+    `\\?\` or `\\.\` prefix is dropped (`\\?\UNC\host\share` is `\\host\share`), and this machine's admin
+    shares (`\\localhost\c$\...`, `\\127.0.0.1\c$\...`, `\\<its hostname>\c$\...`) read as drive paths.
+    **Known limit:** other aliases of a protected folder are not recognised: a `subst` or mapped drive letter,
+    another share of the same folder, or another address of this machine. A `TMP` pointing into the
+    project through one of those gets past the refusal.
+  - **Removal is guarded:** it deletes only the folder it created, which must be a real directory with that
+    prefix, directly under the temp folder and outside every protected folder, never a link or a junction.
+    Whenever it leaves a folder it created, whether declined or not removable (a file still held open), it
+    names it on stderr (`self-test: left <folder>: <reason>`). That folder stays in the temp folder, never in
+    the project.
+  - **Leftovers:** a killed run (no `finally`) can leave a `tickets-selftest-*` folder in the temp folder; it
+    is safe to delete. Up to and including 1.2.0 the self-test used `build/hooks/tickets/selftest/`, so a
+    leftover there from an interrupted older run is safe to delete too.
 - **Bytecode.** `python -I` ignores every `PYTHON*` environment variable, `PYTHONDONTWRITEBYTECODE` included,
-  so `__pycache__/` appears under `.claude/hooks/tickets/` on the first run. Gitignore `__pycache__/`.
+  so a live hook call creates `__pycache__/` under `.claude/hooks/tickets/` on its first run. Gitignore
+  `__pycache__/`. The self-test never does: the documented command passes `-B`, and the entry points also
+  turn bytecode off before `--self-test` imports anything, so a staged copy stays byte-identical even
+  without `-B`.
 - **Known limit: the Windows clock race.** Two sessions in one project submitting prompts in the same instant
   can both read the same previous prompt, and on Windows `os.replace` can fail while another process holds
   the state file open (that write is dropped). The worst case is one missed or one extra probe, accepted
   because T1 is log-only and the window is milliseconds wide, so there is no locking.
 - **Commands.**
 
-      python -I -S .claude/hooks/tickets/prompt_guard.py --self-test
+      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test   (or write_guard.py / shell_guard.py)
       python .claude/hooks/tickets/replay.py [--show T1|T2|T2-miss] [--sample N] [--sweep] [--root <transcript dir> ...]
       python .claude/hooks/tickets/replay.py --probe 5          (times the live health probe; read-only GETs)
 
@@ -305,9 +342,19 @@ The hooks were first written and reviewed in one adopting project and moved here
 
 ## measured here (Ticket Master, 2026-09-30)
 
-- **Self-test** from an installed copy in a scratch project (`python -I -S .claude/hooks/tickets/prompt_guard.py
-  --self-test`, `CLAUDE_PROJECT_DIR` set): **279 assertions, 0 failures** (T1 104, T2 136, framework 39). The
-  count is the number of assertions actually made (`fixtures.Checker`), never a hand-kept constant.
+- **Self-test** from an installed copy in a scratch project (`python -I -S -B .claude/hooks/tickets/prompt_guard.py
+  --self-test`, with and without `CLAUDE_PROJECT_DIR`): **308 assertions, 0 failures** (T1 104, T2 136,
+  framework 68) on Windows, the same through `write_guard.py` and `shell_guard.py`. Elsewhere the framework
+  count is lower, because the Windows path-alias cases are skipped. The count is the number of assertions
+  actually made (`fixtures.Checker`), never a hand-kept constant.
+- **Self-test on a staged copy** (B35), a release export's `payload/dot-claude/hooks/tickets/prompt_guard.py`
+  run in place, through all three entry points and once without `-B`: 0 failures, and every file and folder
+  of the export identical before and after (listing and hashes). The same held for copies staged in plain
+  folders (`<scratch>/stage/tickets`, `<scratch>/hooks/tickets`), also with `TMP` inside the folder three
+  levels up. The installed run left the scratch project's listing identical too. With `TMP` inside the project
+  (plain, `\\?\`, `\\localhost\c$` and `\\?\UNC\localhost\c$` forms) or inside the package, every entry
+  point printed one `self-test: refused:` line and exited 2, and the project was unchanged. A forced failing
+  check and a forced raise each left no `tickets-selftest-*` folder behind in the temp folder.
 - **The wiring**, the exact `settings.snippet.json` strings through `bash -c`, with both
   `C:\Program Files\Git\bin\bash.exe` and `usr\bin\bash.exe`: exit 0 with the scripts present (one row each,
   empty stdout and stderr) and exit 0 with them missing (Python's "can't open file" on stderr only).

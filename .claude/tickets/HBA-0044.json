@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0044",
+  "summary": "split: a volume can exceed the cap (one oversize blob) and no command reports it",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "dotnet",
+    "feature"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T00:07:22Z",
+  "updated": "2026-10-01T00:07:22Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0027"
+    ]
+  },
+  "body": "A `split` cap smaller than a single blob yields volumes larger than the cap: general.hba split at 1500000 gives 7 of 16 sidecars between 1.75 and 4.1 MB and a 4.13 MB primary, each holding one blob larger than the cap; both CLIs agree (test agent, f5e54d6, 2026-09-30). Spec sect. 11 and toolkit.md now say the cap is a target, not a bound (done in this change set). What is left: no command shows the largest file of a set, so a user who splits for a hard size limit (a host that rejects files over N bytes) cannot see from the tool that the limit is exceeded.\n\n**Done when:** `split` (and `stats`) report the largest volume and warn when any volume exceeds the cap, in both CLIs, with the same JSON field.\n\nSource: test agent report on HBA-0027, 2026-09-30.\n"
+}

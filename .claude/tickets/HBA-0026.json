@@ -1,7 +1,7 @@
 {
   "id": "HBA-0026",
   "summary": "A mounted archive is not a snapshot: after another process re-saves it, materialize reads the new file with the old index",
-  "status": "open",
+  "status": "done",
   "severity": "medium",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,9 +11,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T20:03:35Z",
-  "updated": "2026-09-30T20:03:35Z",
+  "updated": "2026-09-30T22:22:24Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "ad8cfcb"
+    ],
     "files": [
       "projects/hba/src/archive.cpp"
     ],
@@ -21,5 +23,5 @@
       "HBA-0017"
     ]
   },
-  "body": "A mounted `hb::hba` archive is not a snapshot. `materialize()` reopens the volume files by name, so after another process's save replaces the files, the mount's old index is read against the new file. Measured by the native agent, 2026-09-30, Release: after `mount()`, `hbacli add` elsewhere left all 43 entries readable, because existing blobs do not move. After `hbacli remove` elsewhere, 5 of 43 entries failed (\"not a valid zstd frame\"). None were misread; the content hash check holds. The game (`asset_archives.cpp` in Helbreath) would get read errors until it mounts again, if an archive is re-saved while the game runs.\n\nOption (native): `mount()` keeps the volume handles open with delete sharing. Saves still succeed through the POSIX rename used since HBA-0017, and the mount keeps reading its old bytes as a true snapshot. That needs checking against the game's handle and lifetime assumptions.\n\n**Done when:** a mounted archive either keeps reading its own snapshot after the files are replaced, or the behaviour is documented for the game with a clear error; measured, and Helbreath SDL3 is told.\n\nSource: native agent report on HBA-0017, 2026-09-30.\n"
+  "body": "A mounted `hb::hba` archive is not a snapshot. `materialize()` reopens the volume files by name, so after another process's save replaces the files, the mount's old index is read against the new file. Measured by the native agent, 2026-09-30, Release: after `mount()`, `hbacli add` elsewhere left all 43 entries readable, because existing blobs do not move. After `hbacli remove` elsewhere, 5 of 43 entries failed (\"not a valid zstd frame\"). None were misread; the content hash check holds. The game (`asset_archives.cpp` in Helbreath) would get read errors until it mounts again, if an archive is re-saved while the game runs.\n\nOption (native): `mount()` keeps the volume handles open with delete sharing. Saves still succeed through the POSIX rename used since HBA-0017, and the mount keeps reading its old bytes as a true snapshot. That needs checking against the game's handle and lifetime assumptions.\n\n**Done when:** a mounted archive either keeps reading its own snapshot after the files are replaced, or the behaviour is documented for the game with a clear error; measured, and Helbreath SDL3 is told.\n\nSource: native agent report on HBA-0017, 2026-09-30.\n\n**Verified, 2026-09-30 (test agent, copies of the ad8cfcb build, Debug and Release):** Debug selftest PASS (case 11, \"mount is a snapshot across replacing saves, in-place writes refused\"). A verifying process (hbacli or hbacs) was suspended mid-read on the minimaps set while the other CLI removed an entry and re-saved it (sidecars deleted while held): after resuming, verify reported the old 188 entries, ok, 0 failures, in all 8 holder/remover/config combinations; a fresh verify then reports 187. Copying over a file held by a running hbacli verify fails with a sharing violation and all 5 files are unchanged (by design, a running hbacs holds its files write-shareable, so the same copy succeeds and its reads then fail by size/hash check, never misread: filed as a spec note). materialize (hbacli verify) medians, Release: general 126-141 ms, tiles 406 ms, minimaps 1938 ms, matching the changelog within noise. xcheck 2441/2441 Debug and Release at integration (PM). Helbreath SDL3 is told when the branch lands on master.\n"
 }

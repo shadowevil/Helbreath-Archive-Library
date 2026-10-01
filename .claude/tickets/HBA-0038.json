@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0038",
+  "summary": "hbacli selftest writes its scratch into the system temp folder",
+  "status": "wont_do",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "native",
+    "tooling"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:22:25Z",
+  "updated": "2026-10-01T00:07:33Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0020"
+    ]
+  },
+  "body": "`hbacli selftest` (Debug) writes its scratch archives into the system temp folder (test agent, 2026-09-30), against the project rule that scratch goes to `working/.claude-working/<role>/`, not the system temp. `hbacs splittest` had the same fault (HBA-0022 finding; being addressed with HBA-0027/0028).\n\n**Done when:** the selftest writes under a repo scratch folder (for example `working/.claude-working/native/selftest/`, or a folder passed on the command line) and removes only what it created; the Debug selftest still passes.\n\nSource: test agent report on HBA-0026, 2026-09-30.\n\n**2026-09-30:** duplicate of HBA-0020, filed by mistake; closed in its favour. The new fact (the test agent saw it again at ad8cfcb; `hbacs splittest` now takes a directory, f5e54d6) is recorded there.\n"
+}

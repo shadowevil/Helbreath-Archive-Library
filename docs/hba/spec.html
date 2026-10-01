@@ -396,6 +396,38 @@ the XXH3-64 of the path bytes.</p>
     rebuilding dict / meta / path / index / hash table / footer. There is no in-place append
     path in this implementation; every save is effectively a compaction.</li>
 </ul>
+<p><b>Saving</b> (writer practice, not part of the bytes). A save never writes an existing file in
+place: each output file is written in full to a sibling <code>&lt;file&gt;.tmp</code>, flushed, re-read,
+and only then swapped over its final name. Each final path holds its complete old or complete new
+contents; a spanned set interrupted between swaps can mix old and new volumes, which readers reject,
+never misread. Once any swap has happened the remaining <code>.tmp</code> files are kept and the error
+names them. Readers ignore <code>*.tmp</code>.</p>
+<p><b>Concurrency.</b> Because a save swaps whole files over the names, a reader that holds its files
+open with delete sharing (and without write sharing) keeps reading the snapshot it opened while the set
+is re-saved; the toolkit's mount does this for every volume. A reader that reopens files by name must
+re-read the directory first. A reader opening a spanned set checks, once all volumes are open, that each
+name still holds the file it opened, and retries if not.</p>
+<p><b>Re-saving a spanned set.</b> A save of an archive opened from a spanned set writes a spanned set
+again at the set's <code>part_size_bytes</code>, unless the caller explicitly asks for a single file or
+another cap. No mutation turns a spanned set into one file as a side effect, except when all the data
+now fits in the primary under the cap: then a single file is written, as a first split does, and the cap
+is no longer recorded on disk.</p>
+<p><b>Finishing an interrupted save (roll-forward)</b>, only by an explicit repair operation
+(<code>finish-save</code>), never by open, mount, read or an ordinary save:</p>
+<ol>
+  <li>The candidate for each file is its <code>.tmp</code> when one exists, else the file itself. The
+    candidate primary's parts table gives the sidecar count N.</li>
+  <li>Proceed only if at least one candidate is a <code>.tmp</code>, the current set fails to open or
+    verify (a set that still verifies is never replaced), and the candidate set passes a full verify
+    (header, trailer hash, sidecar lengths, every content hash; an encrypted set needs its key).
+    Otherwise change nothing and say which check failed.</li>
+  <li>Swap each <code>.tmp</code> candidate over its final name, in any order. A swap does not change the
+    candidate set, so an interrupted roll-forward can be run again. A failed swap or final verify is an
+    error that names the files already swapped and says a re-run completes it.</li>
+  <li>Remove sidecars beyond N (and their <code>.tmp</code>), then verify the finished set.</li>
+</ol>
+<p>Tools that fail to open or verify a set with a <code>.tmp</code> sibling of any of its files say so and
+point at <code>finish-save</code>.</p>
 <div class="note"><b>Memory note (implementation).</b> An archive opened from disk attaches a
 lazy decoder per entry rather than eagerly decompressing everything; a blob is materialized on
 first access to its raw bytes and can be dropped again. This is a runtime behaviour, not part
@@ -474,7 +506,9 @@ primary <code>name.hba</code> plus ordered sidecar data files <code>name.hbap1</
     positions in the primary, right after volume-0 data. For a single-file archive physical
     == logical.</li>
   <li>Each sidecar <code>name.hbapK</code> is raw volume-K data only (no header/footer). A
-    blob never straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts.</li>
+    blob never straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts. So the
+    cap is a target, not a bound: a blob larger than the cap occupies a volume of its own that
+    exceeds it.</li>
   <li>Logical-to-physical map: volume 0 = <code>[data_offset, data_offset + c0)</code> in the
     primary where <code>c0 = trailer_offset - data_offset</code>; volume K = the next
     <code>sidecar_len[K]</code> bytes, physically at offset 0 of <code>name.hbapK</code>.</li>
@@ -486,7 +520,7 @@ primary <code>name.hba</code> plus ordered sidecar data files <code>name.hbap1</
   <tbody>
     <tr><td class="off">0</td><td class="sz">2</td><td class="fn">version</td><td class="ty">u16</td><td>= 1</td></tr>
     <tr><td class="off">2</td><td class="sz">2</td><td class="fn">sidecar_count</td><td class="ty">u16</td><td>N (number of .hbapK files)</td></tr>
-    <tr><td class="off">4</td><td class="sz">4</td><td class="fn">part_size_bytes</td><td class="ty">u32</td><td>the cap the writer used (informational / UI)</td></tr>
+    <tr><td class="off">4</td><td class="sz">4</td><td class="fn">part_size_bytes</td><td class="ty">u32</td><td>the cap the writer used (UI, and the default cap when the set is saved again)</td></tr>
     <tr><td class="off">8</td><td class="sz">8&times;N</td><td class="fn">sidecar_len[]</td><td class="ty">u64[]</td><td>byte length of each sidecar, in order</td></tr>
   </tbody>
 </table>

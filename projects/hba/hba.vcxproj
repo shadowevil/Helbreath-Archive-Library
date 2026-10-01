@@ -31,13 +31,15 @@
   <Import Project="$(SolutionDir)external\zstd\zstd.props" />
   <ItemDefinitionGroup>
     <ClCompile>
-      <AdditionalIncludeDirectories>$(SolutionDir)projects\hba\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- $(SolutionDir)projects: shared/util/claude_testing.h (DEF_CLAUDE_TESTING, Debug-only test hooks) -->
+      <AdditionalIncludeDirectories>$(SolutionDir)projects\hba\include;$(SolutionDir)projects;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\archive.cpp" />
     <ClCompile Include="src\codec.cpp" />
     <ClCompile Include="src\durable_file.cpp" />
+    <ClCompile Include="src\mounted_file.cpp" />
     <ClCompile Include="src\hash.cpp">
       <!-- pulls in the vendored xxHash single-header (XXH_INLINE_ALL); third-party code
            builds at a relaxed warning level via this per-file setting, never via
@@ -66,6 +68,7 @@
     <ClInclude Include="include\hba\format.h" />
     <ClInclude Include="include\hba\hash.h" />
     <ClInclude Include="src\durable_file.h" />
+    <ClInclude Include="src\mounted_file.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(SolutionDir)external\zstd\zstd.vcxproj">

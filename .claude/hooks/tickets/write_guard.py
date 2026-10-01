@@ -4,7 +4,8 @@ rules/write/: T2, the ticket system's source is not changed locally (log-only; e
 Rows go to build/hooks/tickets/hits.jsonl. Only an id in hooklib/policy.py ENFORCE (none as shipped) prints
 anything: one PreToolUse deny merging every rule's reason. Any error prints nothing and exits 0.
 
-	python -I -S .claude/hooks/tickets/write_guard.py --self-test   (runs every rule module's self-test)
+	python -I -S -B .claude/hooks/tickets/write_guard.py --self-test   (runs every rule module's self-test; it writes
+	nothing inside this folder or its project, so a staged copy can be tested before install)
 """
 import os
 import sys
@@ -35,6 +36,7 @@ def main(enforce=None):
 
 if __name__ == "__main__":
 	if "--self-test" in sys.argv:
+		sys.dont_write_bytecode = True  # no __pycache__ in a staged copy, even without -B
 		from hooklib import selftest
 		sys.exit(selftest.main())
 	main()

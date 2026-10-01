@@ -54,9 +54,44 @@ Usage:
   hbacli compact  <archive.hba> [--keyfile <k>]
   hbacli stats    <archive.hba> [--json] [--keyfile <k>]
   hbacli verify   <archive.hba> [--json] [--keyfile <k>]
+  hbacli split    <archive.hba> --part-size <bytes> [--keyfile <k>]   Re-save as a spanned set (0 = one file)
+  hbacli finish-save <archive.hba> [--json] [--keyfile <k>]           Finish an interrupted save from its .tmp files
 
-An encrypted archive requires the same --keyfile on every later command.
+An encrypted archive requires the same --keyfile on every later command. A spanned set stays
+spanned at its recorded part size through every command that saves it; 'split' changes that.
 )";
+
+// The line that ends an error about a set with '.tmp' files next to it (spec sect. 8, "Finishing
+// an interrupted save"); the library ends its own incomplete-save error with the same line.
+constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next to this archive";
+
+[[nodiscard]] std::string pending_save_hint(std::string_view archive_arg)
+{
+	return std::format("{} may finish an interrupted save; run: finish-save {}", pending_save_hint_marker, archive_arg);
+}
+
+// True when the primary or any of its sidecars has a ".tmp" sibling: P.tmp, then hbapK.tmp for
+// K = 1.. until neither hbapK nor hbapK.tmp exists.
+[[nodiscard]] bool has_tmp_sibling(const fs::path& primary)
+{
+	std::error_code ec;
+	if (fs::exists(fs::path(primary) += ".tmp", ec))
+	{
+		return true;
+	}
+	for (int k = 1;; ++k)
+	{
+		const fs::path sidecar = fs::path(primary) += std::format("p{}", k);
+		if (fs::exists(fs::path(sidecar) += ".tmp", ec))
+		{
+			return true;
+		}
+		if (!fs::exists(sidecar, ec))
+		{
+			return false;
+		}
+	}
+}
 
 [[nodiscard]] std::string_view type_name(entry_type type)
 {
@@ -501,7 +536,7 @@ int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 	return 0;
 }
 
-int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
+int cmd_verify(const fs::path& archive_path, std::string_view archive_arg, bool as_json, key_span key)
 {
 	// mount() validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
 	// then decoded on its own: materialize() checks the AEAD tag and content_hash and throws on
@@ -532,6 +567,10 @@ int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
 		nlohmann::ordered_json out = {{"entries", arc.size()}, {"ok", bad.empty()}, {"mismatched", bad},
 		                              {"failures", failures}};
 		std::cout << out.dump(2) << '\n';
+		if (!bad.empty() && has_tmp_sibling(archive_path))
+		{
+			std::cerr << pending_save_hint(archive_arg) << '\n'; // stdout stays pure JSON
+		}
 		return bad.empty() ? 0 : 1;
 	}
 	if (bad.empty())
@@ -543,6 +582,106 @@ int cmd_verify(const fs::path& archive_path, bool as_json, key_span key)
 	for (std::size_t i = 0; i < bad.size(); ++i)
 	{
 		std::cout << std::format("  {}: {}\n", bad[i], reasons[i]);
+	}
+	if (has_tmp_sibling(archive_path))
+	{
+		std::cout << pending_save_hint(archive_arg) << '\n';
+	}
+	return 1;
+}
+
+int cmd_split(const fs::path& archive_path, std::uint64_t part_size, key_span key)
+{
+	// open() verifies every entry, then the archive is written in the new shape: a spanned set at
+	// part_size, or one file (sidecars removed) for 0. Later commands keep that shape.
+	archive arc = archive::open(archive_path, key);
+	std::vector<fs::path> files{archive_path};
+	if (part_size == 0)
+	{
+		arc.set_part_size_bytes(0);
+		arc.save(archive_path, key);
+	}
+	else
+	{
+		files = arc.save_split(archive_path, part_size, key);
+	}
+	std::cout << std::format("split {} at part size {}: {} file(s):", archive_path.string(), part_size, files.size());
+	for (const fs::path& file : files)
+	{
+		std::cout << ' ' << file.filename().string();
+	}
+	std::cout << '\n';
+	return 0;
+}
+
+int cmd_finish_save(const fs::path& archive_path, bool as_json, key_span key)
+{
+	// The explicit repair operation of spec sect. 8, "Finishing an interrupted save". A refusal
+	// changes nothing and exits 1 with its reason code. A failed swap or final verify throws: main
+	// prints the error (which names what was swapped) and no JSON, and a re-run completes the set.
+	const hb::hba::finish_save_result result = hb::hba::finish_save(archive_path, key);
+	const std::string_view code = hb::hba::refusal_code(result.refusal);
+	if (as_json)
+	{
+		nlohmann::ordered_json swapped = nlohmann::ordered_json::array();
+		for (const fs::path& file : result.swapped)
+		{
+			swapped.push_back(file.filename().string());
+		}
+		nlohmann::ordered_json removed = nlohmann::ordered_json::array();
+		for (const fs::path& file : result.removed)
+		{
+			removed.push_back(file.filename().string());
+		}
+		nlohmann::ordered_json out = {{"ok", result.finished},
+		                              {"finished", result.finished},
+		                              {"swapped", swapped},
+		                              {"removed", removed},
+		                              {"reason", nullptr}};
+		if (!result.finished)
+		{
+			out["reason"] = std::string(code);
+		}
+		std::cout << out.dump(2) << '\n';
+		return result.finished ? 0 : 1;
+	}
+	if (result.finished)
+	{
+		std::cout << std::format("finished {}: {} file(s) swapped, {} removed\n", archive_path.string(),
+		                         result.swapped.size(), result.removed.size());
+		for (const fs::path& file : result.swapped)
+		{
+			std::cout << std::format("  swapped {}\n", file.filename().string());
+		}
+		for (const fs::path& file : result.removed)
+		{
+			std::cout << std::format("  removed {}\n", file.filename().string());
+		}
+		return 0;
+	}
+	std::string_view why;
+	switch (result.refusal)
+	{
+	case hb::hba::finish_save_refusal::no_tmp:
+		why = "no file of the set has a '.tmp' next to it; there is no interrupted save to finish";
+		break;
+	case hb::hba::finish_save_refusal::current_set_verifies:
+		why = "the archive opens and verifies as it is; its '.tmp' files are leftovers of a save that never "
+		      "swapped, and the next save removes them";
+		break;
+	case hb::hba::finish_save_refusal::candidates_invalid:
+		why = "the '.tmp' files and the files without one do not form a set that verifies";
+		break;
+	case hb::hba::finish_save_refusal::key_required:
+		why = "the set is encrypted; pass its --keyfile";
+		break;
+	default:
+		break;
+	}
+	std::cout << std::format("refused ({}): {}; nothing was changed\n", code, why);
+	if (!result.detail.empty())
+	{
+		std::cout << std::format("  first error: {}\n", result.detail);
 	}
 	return 1;
 }
@@ -664,6 +803,26 @@ constexpr int split_blob_count = 250;
 	}
 	e.meta = std::monostate{};
 	e.compress = false;
+	return e;
+}
+
+// Incompressible synthetic content (xorshift noise), for tests whose sizes must survive a re-save:
+// open() marks every non-audio entry compressible, and split_blob's pattern then shrinks to almost
+// nothing.
+[[nodiscard]] entry noise_blob(int i)
+{
+	entry e;
+	e.path = std::format("data/noise/{:03}", i);
+	e.raw.resize(40000 + static_cast<std::size_t>(i * 331) % 20000);
+	std::uint64_t state = 0x9E3779B97F4A7C15ull * static_cast<std::uint64_t>(i + 1);
+	for (std::uint8_t& byte : e.raw)
+	{
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		byte = static_cast<std::uint8_t>(state >> 32);
+	}
+	e.meta = std::monostate{};
 	return e;
 }
 
@@ -1241,6 +1400,369 @@ int cmd_selftest()
 		ok = ok && atomic_ok && sweep_ok && held_ok && midway_ok;
 	}
 
+	// 11) a mount is a snapshot (HBA-0026): it holds its volumes open with delete sharing, so a save
+	// over the same path (here by this process; another process meets the same sharing rules)
+	// replaces the files, and the mount keeps reading the set it opened, entry for entry. For a
+	// spanned set the new save first drops sidecars (the sweep deletes held ones), then a third save
+	// reuses those names. Writing into a mounted file in place is refused. A fresh mount sees the
+	// newest save. materialize() on an open()ed archive returns the verified in-memory payload.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_snapshot.hba";
+		const auto matches = [](const archive& reader, const archive& expected)
+		{
+			if (reader.size() != expected.size())
+			{
+				return false;
+			}
+			for (const entry* original : expected.entries())
+			{
+				if (reader.materialize(original->path) != original->raw)
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+		archive first;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			first.add(split_blob(i));
+		}
+		archive smaller; // every blob moves and the set shrinks to fewer sidecars
+		for (int i = 1; i < split_blob_count / 2; ++i)
+		{
+			entry changed = split_blob(i);
+			changed.raw.front() ^= 0xFF;
+			smaller.add(std::move(changed));
+		}
+		archive larger = first; // back to the first set's sidecar count, and one more entry
+		larger.put(split_blob(split_blob_count));
+
+		const auto first_files = first.save_split(base, 4ull * 1024 * 1024, {});
+		bool snapshot_ok = first_files.size() >= 3;
+		{
+			const archive mounted = archive::mount(base, {});
+			const archive copy = mounted; // shares the held files
+			const auto smaller_files = smaller.save_split(base, 4ull * 1024 * 1024, {});
+			std::error_code ec;
+			snapshot_ok = snapshot_ok && smaller_files.size() < first_files.size() &&
+			              !fs::exists(first_files.back(), ec); // the held last sidecar was swept
+			snapshot_ok = snapshot_ok && matches(mounted, first) && matches(archive::mount(base, {}), smaller);
+			const auto larger_files = larger.save_split(base, 4ull * 1024 * 1024, {});
+			snapshot_ok = snapshot_ok && larger_files.size() >= first_files.size() && matches(copy, first) &&
+			              matches(archive::mount(base, {}), larger);
+
+			std::ofstream in_place(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+			const bool fresh_refused = !in_place.is_open();
+			in_place.close();
+			const archive held = archive::mount(base, {});
+			std::ofstream held_in_place(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+			snapshot_ok = snapshot_ok && !fresh_refused && !held_in_place.is_open();
+		}
+		std::ofstream released(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+		snapshot_ok = snapshot_ok && released.is_open(); // the last mount is gone: its handles closed
+		released.close();
+
+		const archive full = archive::open(base, {});
+		snapshot_ok = snapshot_ok && matches(full, larger);
+		for (int v = 0; v < 16; ++v)
+		{
+			std::error_code ec;
+			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+		}
+		ok = ok && snapshot_ok;
+		std::cout << std::format("  mount is a snapshot across replacing saves, in-place writes refused: {}\n",
+		                         snapshot_ok ? "ok" : "FAIL");
+	}
+
+	// 12) a spanned set stays spanned through a re-save (spec sect. 8, "Re-saving a spanned set";
+	// HBA-0027): open, mutate and save() keeps the recorded cap and every sidecar under it. A set
+	// that shrinks under its cap is written as one file, but the archive object keeps the cap and
+	// splits again once it outgrows it. set_part_size_bytes(0) writes one file and drops the sidecars.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_resave.hba";
+		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
+		constexpr std::uint64_t cap = 4ull * 1024 * 1024;
+		std::error_code ec;
+		archive source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			source.add(noise_blob(i));
+		}
+		const auto files = source.save_split(base, cap, {});
+		archive loaded = archive::open(base, {});
+		bool resave_ok = files.size() >= 3 && loaded.spanned() && loaded.part_size_bytes() == cap;
+		(void)loaded.remove(noise_blob(0).path);
+		loaded.put(noise_blob(split_blob_count));
+		(void)loaded.move("data/noise", "data/moved");
+		loaded.save(base, {});
+		const archive again = archive::open(base, {});
+		resave_ok = resave_ok && again.spanned() && again.part_size_bytes() == cap && again.size() == loaded.size() &&
+		            again.contains("data/moved/001") && fs::exists(part_of(2), ec);
+		for (int k = 1; fs::exists(part_of(k), ec); ++k)
+		{
+			resave_ok = resave_ok && fs::file_size(part_of(k), ec) <= cap;
+		}
+
+		archive shrunk = archive::open(base, {});
+		for (int i = 20; i <= split_blob_count; ++i)
+		{
+			(void)shrunk.remove(std::format("data/moved/{:03}", i));
+		}
+		shrunk.save(base, {}); // fits under the cap: one file, as a first split would write
+		resave_ok = resave_ok && !archive::open(base, {}).spanned() && !fs::exists(part_of(1), ec) &&
+		            shrunk.part_size_bytes() == cap;
+		for (int i = 20; i < split_blob_count; ++i)
+		{
+			shrunk.put(noise_blob(i));
+		}
+		shrunk.save(base, {}); // the same object splits again once the data outgrows the cap
+		resave_ok = resave_ok && archive::open(base, {}).spanned() && fs::exists(part_of(1), ec);
+
+		archive single = archive::open(base, {});
+		single.set_part_size_bytes(0);
+		single.save(base, {});
+		const archive one = archive::open(base, {});
+		resave_ok = resave_ok && !one.spanned() && one.part_size_bytes() == 0 && one.size() == single.size() &&
+		            !fs::exists(part_of(1), ec);
+		fs::remove(base, ec);
+		ok = ok && resave_ok;
+		std::cout << std::format("  spanned set stays spanned at its cap through a re-save: {}\n", resave_ok ? "ok" : "FAIL");
+	}
+
+	// 13) finish_save (spec sect. 8, "Finishing an interrupted save"; HBA-0028). A save of a spanned
+	// set whose sidecar 1 is held open fails after swapping the primary: a mixed set that no reader
+	// takes. finish_save refuses, changing no byte, when there is no .tmp, when the current set still
+	// verifies (.tmp files of a save killed before its first swap), when a .tmp is corrupt, and when
+	// an encrypted set comes without its key. Otherwise it swaps the .tmp files in, removes the old
+	// set's extra sidecars and leaves exactly the new set; an interrupted run is simply run again.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_finish.hba";
+		const fs::path reference = fs::temp_directory_path() / "hba_selftest_finish_ref.hba";
+		constexpr std::uint64_t cap = 4ull * 1024 * 1024;
+		const auto temp_of = [](fs::path file) { return file += ".tmp"; };
+		const auto part_of = [](const fs::path& primary, int k) { return fs::path(primary) += std::format("p{}", k); };
+		const auto set_files = [&](const fs::path& primary)
+		{
+			std::vector<fs::path> out;
+			for (int k = 0; k < 16; ++k)
+			{
+				const fs::path file = (k == 0) ? primary : part_of(primary, k);
+				out.push_back(file);
+				out.push_back(temp_of(file));
+			}
+			return out;
+		};
+		const auto clear = [&]
+		{
+			std::error_code ec;
+			for (const fs::path& file : set_files(base))
+			{
+				fs::remove(file, ec);
+			}
+			for (const fs::path& file : set_files(reference))
+			{
+				fs::remove(file, ec);
+			}
+		};
+		const auto snapshot = [&]
+		{
+			std::map<std::string, std::vector<std::uint8_t>> bytes;
+			std::error_code ec;
+			for (const fs::path& file : set_files(base))
+			{
+				if (fs::exists(file, ec))
+				{
+					bytes[file.string()] = read_file(file);
+				}
+			}
+			return bytes;
+		};
+
+		archive old_set;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			old_set.add(split_blob(i));
+		}
+		archive new_set; // every blob changes, and the set needs fewer sidecars
+		for (int i = 1; i < 150; ++i)
+		{
+			entry changed = split_blob(i);
+			changed.raw.front() ^= 0xFF;
+			new_set.add(std::move(changed));
+		}
+		std::array<std::uint8_t, hb::hba::aead_key_size> key{};
+		hb::hba::random_bytes(key);
+
+		// Leaves base as the new set's primary over the old set's sidecars, the new sidecars waiting
+		// in .tmp files. True when the save failed that way and its error points at finish-save.
+		const auto make_mixed = [&](const archive& from, const archive& to, key_span k)
+		{
+			(void)from.save_split(base, cap, k);
+			std::ifstream held(part_of(base, 1), std::ios::binary);
+			try
+			{
+				(void)to.save_split(base, cap, k);
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find("run: finish-save") != std::string_view::npos;
+			}
+			return false;
+		};
+		const auto holds_new_set = [&](const archive& expected, key_span k, std::size_t sidecars)
+		{
+			std::error_code ec;
+			const archive got = archive::open(base, k);
+			bool same = got.size() == expected.size() && fs::exists(part_of(base, static_cast<int>(sidecars)), ec) &&
+			            !fs::exists(part_of(base, static_cast<int>(sidecars) + 1), ec);
+			for (const entry* item : expected.entries())
+			{
+				same = same && got.find(item->path) != nullptr && got.find(item->path)->raw == item->raw;
+			}
+			for (const fs::path& file : set_files(base))
+			{
+				same = same && (file.extension() != ".tmp" || !fs::exists(file, ec));
+			}
+			return same;
+		};
+
+		clear();
+		const std::size_t new_sidecars = new_set.save_split(reference, cap, {}).size() - 1;
+		const std::size_t old_sidecars = old_set.save_split(base, cap, {}).size() - 1;
+		bool finish_ok = new_sidecars >= 2 && old_sidecars > new_sidecars;
+
+		// No .tmp at all.
+		auto before = snapshot();
+		finish_ok = finish_ok && hb::hba::finish_save(base).refusal == hb::hba::finish_save_refusal::no_tmp &&
+		            snapshot() == before;
+
+		// The new set complete in .tmp files next to an intact old set: a save killed before its
+		// first swap. The old set still verifies, so it is kept.
+		for (std::size_t k = 0; k <= new_sidecars; ++k)
+		{
+			const fs::path from = (k == 0) ? reference : part_of(reference, static_cast<int>(k));
+			const fs::path to = temp_of((k == 0) ? base : part_of(base, static_cast<int>(k)));
+			write_file(to, read_file(from));
+		}
+		before = snapshot();
+		finish_ok = finish_ok &&
+		            hb::hba::finish_save(base).refusal == hb::hba::finish_save_refusal::current_set_verifies &&
+		            snapshot() == before;
+		std::cout << std::format("  finish_save refuses no-tmp and a set that verifies: {}\n", finish_ok ? "ok" : "FAIL");
+
+		// A mixed set whose waiting sidecar 1 is corrupt: the candidates do not verify.
+		clear();
+		bool corrupt_ok = make_mixed(old_set, new_set, {});
+		{
+			std::vector<std::uint8_t> bytes = read_file(temp_of(part_of(base, 1)));
+			bytes[bytes.size() / 2] ^= 0x01;
+			write_file(temp_of(part_of(base, 1)), bytes);
+		}
+		before = snapshot();
+		const hb::hba::finish_save_result invalid = hb::hba::finish_save(base);
+		corrupt_ok = corrupt_ok && invalid.refusal == hb::hba::finish_save_refusal::candidates_invalid &&
+		             !invalid.detail.empty() && !invalid.finished && invalid.swapped.empty() && snapshot() == before;
+		std::cout << std::format("  finish_save refuses a corrupt .tmp, nothing changed: {}\n", corrupt_ok ? "ok" : "FAIL");
+
+		// A mixed set finished, after a finish-save that stopped after its first swap (done here by
+		// hand): the re-run swaps the rest, removes the old set's extra sidecars, and a third run
+		// finds nothing to do.
+		clear();
+		bool finished_ok = make_mixed(old_set, new_set, {});
+		bool mixed_refused = false;
+		try
+		{
+			(void)archive::open(base, {});
+		}
+		catch (const std::exception&)
+		{
+			mixed_refused = true;
+		}
+		std::error_code ec;
+		fs::rename(temp_of(part_of(base, 1)), part_of(base, 1), ec);
+		const hb::hba::finish_save_result finished = hb::hba::finish_save(base);
+		finished_ok = finished_ok && mixed_refused && !ec && finished.finished &&
+		              finished.swapped.size() == new_sidecars - 1 &&
+		              finished.removed.size() == old_sidecars - new_sidecars &&
+		              holds_new_set(new_set, {}, new_sidecars) &&
+		              hb::hba::finish_save(base).refusal == hb::hba::finish_save_refusal::no_tmp;
+		std::cout << std::format("  finish_save finishes a mixed set, re-run after an interruption: {}\n",
+		                         finished_ok ? "ok" : "FAIL");
+
+		// Encrypted: refused without the key, finished with it.
+		clear();
+		archive old_encrypted = old_set;
+		old_encrypted.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		archive new_encrypted = new_set;
+		new_encrypted.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		bool key_ok = make_mixed(old_encrypted, new_encrypted, key);
+		before = snapshot();
+		key_ok = key_ok && hb::hba::finish_save(base).refusal == hb::hba::finish_save_refusal::key_required &&
+		         snapshot() == before;
+		const hb::hba::finish_save_result with_key = hb::hba::finish_save(base, key);
+		key_ok = key_ok && with_key.finished && with_key.swapped.size() == new_sidecars &&
+		         holds_new_set(new_encrypted, key, new_sidecars);
+		std::cout << std::format("  finish_save on an encrypted set: key required, then finished: {}\n",
+		                         key_ok ? "ok" : "FAIL");
+
+		clear();
+		ok = ok && finish_ok && corrupt_ok && finished_ok && key_ok;
+	}
+
+	// 14) a zstd or decrypt failure names the entry (HBA-0035): damage the zstd frame of sprites/icon
+	// (the second blob, at the 16-aligned offset after data/config.json) in a clear archive, and the
+	// first blob of an encrypted one; materialize() and open() must both name the path.
+	{
+		struct damage
+		{
+			const char* name;
+			bool encrypted;
+			std::size_t offset;
+			std::string_view path;
+		};
+		std::array<std::uint8_t, hb::hba::aead_key_size> key{};
+		hb::hba::random_bytes(key);
+		const damage cases[] = {{"zstd", false, 160, "sprites/icon"}, {"decrypt", true, 130, "data/config.json"}};
+		bool named_ok = true;
+		for (const damage& d : cases)
+		{
+			archive source = build_sample_archive();
+			const key_span k = d.encrypted ? key_span(key) : key_span{};
+			if (d.encrypted)
+			{
+				source.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+			}
+			source.save(temp, k);
+			std::vector<std::uint8_t> bytes = read_file(temp);
+			bytes[d.offset] ^= 0x5A;
+			write_file(temp, bytes);
+			const auto names_it = [&](auto&& load)
+			{
+				try
+				{
+					load();
+				}
+				catch (const std::exception& error)
+				{
+					return std::string_view(error.what()).ends_with(std::format(" for {}", d.path));
+				}
+				return false;
+			};
+			const archive mounted = archive::mount(temp, k);
+			const bool read_named = names_it([&] { (void)mounted.materialize(d.path); });
+			const bool open_named = names_it([&] { (void)archive::open(temp, k); });
+			if (!read_named || !open_named)
+			{
+				std::cout << std::format("  {} failure does not name {} (materialize {}, open {})\n", d.name, d.path,
+				                         read_named, open_named);
+				named_ok = false;
+			}
+		}
+		ok = ok && named_ok;
+		std::cout << std::format("  zstd and decrypt failures name the entry: {}\n", named_ok ? "ok" : "FAIL");
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
@@ -1348,7 +1870,27 @@ int main(int argc, char* argv[])
 		}
 		if (command == "verify" && args.size() >= 2)
 		{
-			return cmd_verify(fs::path(args[1]), json, key);
+			return cmd_verify(fs::path(args[1]), args[1], json, key);
+		}
+		if (command == "split" && args.size() >= 2)
+		{
+			const auto value = option_value(args, "--part-size");
+			if (!value)
+			{
+				throw std::runtime_error("split needs --part-size <bytes> (0 = one file)");
+			}
+			const std::uint64_t part_size = std::stoull(std::string(*value));
+			if (part_size > 0xFFFFFFFFull)
+			{
+				// The parts table records the cap as a u32 (spec sect. 11); a larger cap could not be kept.
+				throw std::runtime_error(std::format("--part-size {} is larger than the most a set can record, {}",
+				                                     part_size, 0xFFFFFFFFull));
+			}
+			return cmd_split(fs::path(args[1]), part_size, key);
+		}
+		if (command == "finish-save" && args.size() >= 2)
+		{
+			return cmd_finish_save(fs::path(args[1]), json, key);
 		}
 
 		std::cout << usage;
@@ -1357,6 +1899,16 @@ int main(int argc, char* argv[])
 	catch (const std::exception& error)
 	{
 		std::cerr << std::format("error: {}\n", error.what());
+		// A command that failed on a set with '.tmp' files next to it points at finish-save (spec
+		// sect. 8). Not for commands that create a file or are finish-save itself, and not twice.
+		static constexpr std::array<std::string_view, 5> no_hint{"genkey", "create", "finish-save", "splitwrite",
+		                                                          "selftest"};
+		if (args.size() >= 2 && std::ranges::find(no_hint, command) == no_hint.end() &&
+		    std::string_view(error.what()).find(pending_save_hint_marker) == std::string_view::npos &&
+		    has_tmp_sibling(fs::path(args[1])))
+		{
+			std::cerr << pending_save_hint(args[1]) << '\n';
+		}
 		return 1;
 	}
 }

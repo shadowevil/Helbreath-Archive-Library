@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0042",
+  "summary": "Spec is silent on a spanned set whose parts table records part_size_bytes 0",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T23:34:38Z",
+  "updated": "2026-09-30T23:34:38Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0027"
+    ]
+  },
+  "body": "A spanned primary whose parts table records `part_size_bytes` 0 is not described by the spec: sect. 11 calls the field \"the cap the writer used\", and sect. 8 (HBA-0027) makes it the default cap of a re-save. `Hba.Core`'s `Save` refuses such a set (the caller must set a cap); the native writer's behaviour is unchecked. Neither toolkit writer produces a 0 there.\n\n**Done when:** spec sect. 8 or 11 says what a writer does with part_size_bytes 0 in a spanned set (refuse without an explicit cap, or pick a default), both writers do it, and a hand-made case covers it.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n"
+}

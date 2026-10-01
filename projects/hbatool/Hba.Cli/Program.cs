@@ -22,12 +22,21 @@ Usage:
   hbacs train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
   hbacs stats    <archive.hba> [--json] [--keyfile <k>]
   hbacs verify   <archive.hba> [--json] [--keyfile <k>]
+  hbacs split    <archive.hba> --part-size <bytes> [--keyfile <k>]
+  hbacs finish-save <archive.hba> [--json] [--keyfile <k>]
   hbacs convert-client <client-root> <out-root> [--level N] [--part-mb N] [--no-split]
+
+Every command that saves keeps a spanned set spanned at its recorded part size; 'split' changes
+the part size ('--part-size 0' writes one file). 'finish-save' completes a save that was
+interrupted between its file swaps, from the '.tmp' files it kept, once they verify.
 """;
 
 const int DefaultDictionaryCapacity = 112640;
 
 var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+
+// Commands whose failure on an archive gets the finish-save hint when '.tmp' files stand next to it.
+string[] archiveCommands = { "add", "list", "tree", "inspect", "extract", "remove", "train-dict", "stats", "verify", "split" };
 
 if (args.Length == 0)
 {
@@ -64,7 +73,7 @@ try
 
         case "add" when args.Length >= 4:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var type = ParseType(OptionValue(args, "--type") ?? "data");
             var e = new Entry { Path = args[2], Raw = File.ReadAllBytes(args[3]), Type = type };
             switch (type)
@@ -82,12 +91,13 @@ try
             return 0;
         }
 
-        // list, inspect and stats (and tree) read only the directory: RawSize, StoredSize and the
-        // flags come from the index records, so no payload is decoded and one corrupt entry cannot
-        // abort them. verify and extract are the commands that decode.
+        // list, inspect and stats (and tree) read only the directory: Archive.Open reads the header,
+        // footer and trailer, and RawSize, StoredSize and the flags come from the index records, so
+        // no payload is read or decoded and one corrupt entry cannot abort them. verify and extract
+        // are the commands that read payloads.
         case "list" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             if (json)
             {
                 var rows = arc.Entries().Select(e => new
@@ -107,7 +117,7 @@ try
 
         case "tree" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             Console.WriteLine(Path.GetFileName(args[1]));
             PrintTree(arc);
             return 0;
@@ -115,7 +125,7 @@ try
 
         case "inspect" when args.Length >= 3:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             if (json)
@@ -146,7 +156,7 @@ try
 
         case "extract" when args.Length >= 4:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             var dir = Path.GetDirectoryName(Path.GetFullPath(args[3]));
@@ -158,7 +168,7 @@ try
 
         case "remove" when args.Length >= 3:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             if (!arc.Remove(args[2])) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             arc.Save(args[1], key);
             Console.WriteLine($"removed {args[2]}");
@@ -167,7 +177,7 @@ try
 
         case "train-dict" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             int capacity = int.TryParse(OptionValue(args, "--capacity"), out int c) ? c : DefaultDictionaryCapacity;
             int size = arc.TrainDictionary(capacity);
             arc.Save(args[1], key);
@@ -179,7 +189,7 @@ try
 
         case "stats" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
+            using var arc = Archive.Open(args[1], key);
             long raw = 0, stored = 0; int compressed = 0, encrypted = 0;
             foreach (var e in arc.Entries())
             {
@@ -210,42 +220,87 @@ try
 
         case "verify" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1], key);
-            // Open validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
-            // then decoded on its own: the lazy loader checks the AEAD tag, the zstd frame and the
-            // content hash and throws on a failure, which is recorded against that entry so the
-            // scan reports every bad entry instead of stopping at the first (spec sect. 4).
-            var bad = new List<string>();
-            var failures = new List<(string path, string error)>();
-            foreach (var e in arc.Entries())
-            {
-                try
-                {
-                    _ = e.Raw;
-                }
-                catch (Exception ex)
-                {
-                    bad.Add(e.Path);
-                    failures.Add((e.Path, ex.Message));
-                }
-                finally
-                {
-                    e.Unload(); // keep the scan's memory at one entry, not the whole archive
-                }
-            }
+            using var arc = Archive.Open(args[1], key);
+            // Open validates the header, the trailer hash and the dictionary's AEAD tag. Verify then
+            // streams the entries one at a time (range, AEAD tag, zstd frame, content hash) and
+            // records each failure against its entry, so the scan reports every bad entry instead
+            // of stopping at the first (spec sect. 4).
+            var failures = arc.Verify();
+            var bad = failures.Select(f => f.Path).ToList();
             if (json)
             {
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     entries = arc.Count, ok = bad.Count == 0, mismatched = bad,
-                    failures = failures.Select(f => new { path = f.path, error = f.error })
+                    failures = failures.Select(f => new { path = f.Path, error = f.Error })
                 }, jsonOpts));
+                if (bad.Count > 0) PrintFinishSaveHint(Console.Error, args[1]); // stdout stays JSON
                 return bad.Count == 0 ? 0 : 1;
             }
             if (bad.Count == 0) { Console.WriteLine($"OK - {arc.Count} entries, trailer + all content hashes valid"); return 0; }
             Console.WriteLine($"FAIL - {bad.Count} of {arc.Count} entries failed verification:");
-            foreach (var f in failures) Console.WriteLine($"  {f.path}: {f.error}");
+            foreach (var f in failures) Console.WriteLine($"  {f.Path}: {f.Error}");
+            PrintFinishSaveHint(Console.Out, args[1]);
             return 1;
+        }
+
+        case "split" when args.Length >= 2:
+        {
+            // Re-saves the archive at a new part size: a spanned set at that cap, or one file for 0
+            // (sidecars removed). The only command that changes a set's shape (spec sect. 8).
+            string? sizeText = OptionValue(args, "--part-size");
+            if (sizeText == null || !long.TryParse(sizeText, out long partSize) || partSize < 0)
+            {
+                Console.Error.WriteLine("error: split needs --part-size <bytes> (0 writes a single file)");
+                return 1;
+            }
+            if (partSize > uint.MaxValue)
+            {
+                Console.Error.WriteLine($"error: --part-size {partSize} is above {uint.MaxValue}, the largest part_size_bytes the parts table records (a u32)");
+                return 1;
+            }
+            using var arc = Archive.Open(args[1], key);
+            var files = arc.SaveSplit(args[1], partSize == 0 ? long.MaxValue : partSize, key);
+            Console.WriteLine(files.Count == 1
+                ? $"saved {args[1]} as one file ({new FileInfo(files[0]).Length} bytes)"
+                : $"saved {args[1]} as {files.Count} files at a {partSize}-byte cap: " +
+                  string.Join(", ", files.Select(f => $"{Path.GetFileName(f)} ({new FileInfo(f).Length})")));
+            return 0;
+        }
+
+        case "finish-save" when args.Length >= 2:
+        {
+            // The explicit roll-forward of an interrupted save (spec sect. 8). A refusal changes nothing
+            // and exits 1 with its reason; a failed swap or final verify throws (the error line below,
+            // no JSON), and running finish-save again completes it.
+            var result = Archive.FinishSave(args[1], key);
+            string? reason = result.Reason switch
+            {
+                null => null,
+                FinishSaveRefusal.NoTmp => "no-tmp",
+                FinishSaveRefusal.CurrentSetVerifies => "current-set-verifies",
+                FinishSaveRefusal.CandidatesInvalid => "candidates-invalid",
+                FinishSaveRefusal.KeyRequired => "key-required",
+                _ => throw new InvalidOperationException($"unknown refusal {result.Reason}"),
+            };
+            if (json)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    ok = result.Finished, finished = result.Finished,
+                    swapped = result.Swapped.Select(Path.GetFileName), removed = result.Removed.Select(Path.GetFileName), reason
+                }, jsonOpts));
+                return result.Finished ? 0 : 1;
+            }
+            if (!result.Finished)
+            {
+                Console.Error.WriteLine($"finish-save refused ({reason}): {result.Detail}");
+                return 1;
+            }
+            foreach (var f in result.Swapped) Console.WriteLine($"  swapped {Path.GetFileName(f)}.tmp -> {Path.GetFileName(f)}");
+            foreach (var f in result.Removed) Console.WriteLine($"  removed {Path.GetFileName(f)}");
+            Console.WriteLine($"finished {args[1]}: {result.Swapped.Count} swapped, {result.Removed.Count} removed, verify OK");
+            return 0;
         }
 
 #if DEBUG
@@ -394,12 +449,13 @@ try
         }
 
 #if DEBUG
-        case "splittest":
+        case "splittest" when args.Length >= 2:
         {
             // Round-trips a synthetic archive through SaveSplit at a small cap: verifies every
             // part stays under the cap, every entry survives byte-for-byte across the volume
             // boundaries, and a missing sidecar is reported rather than silently mis-read.
-            string tmp = Path.Combine(Path.GetTempPath(), "hba_splittest");
+            // Writes test.hba and its parts into the directory given (the caller's scratch).
+            string tmp = args[1];
             Directory.CreateDirectory(tmp);
             string basePath = Path.Combine(tmp, "test.hba");
             var rnd = new Random(1234);
@@ -424,7 +480,7 @@ try
                 else Console.WriteLine($"  {Path.GetFileName(f),-14} {sz,12:N0} bytes");
             }
 
-            var re = Archive.Open(basePath);
+            using var re = Archive.Open(basePath);
             int bad = 0;
             foreach (var (p, data) in expected)
             {
@@ -437,8 +493,9 @@ try
 
             if (files.Count > 1)
             {
+                re.Dispose();
                 File.Delete(files[^1]);
-                try { Archive.Open(basePath); Console.WriteLine("FAIL: a missing part was not detected"); }
+                try { Archive.Open(basePath).Dispose(); Console.WriteLine("FAIL: a missing part was not detected"); }
                 catch (Exception ex) { Console.WriteLine($"missing-part detected OK: {ex.Message}"); }
             }
             return bad == 0 && !over ? 0 : 1;
@@ -462,7 +519,7 @@ try
 
         case "splitread" when args.Length >= 2:
         {
-            var arc = Archive.Open(args[1]);
+            using var arc = Archive.Open(args[1]);
             int bad = 0;
             for (int i = 0; i < 250; i++)
             {
@@ -483,7 +540,23 @@ try
 catch (Exception ex)
 {
     Console.Error.WriteLine($"error: {ex.Message}");
+    if (args.Length >= 2 && archiveCommands.Contains(args[0])) PrintFinishSaveHint(Console.Error, args[1]);
     return 1;
+}
+
+// Spec sect. 8: a tool that fails to open or verify a set with a '.tmp' next to any of its files says
+// so and points at finish-save. The line is the same in hbacli.
+static void PrintFinishSaveHint(TextWriter to, string archive)
+{
+    try
+    {
+        if (Archive.FindSaveTempFiles(archive).Count == 0) return;
+    }
+    catch (Exception)
+    {
+        return; // an unusable path: the error already printed says why
+    }
+    to.WriteLine($"hint: '.tmp' files next to this archive may finish an interrupted save; run: finish-save {archive}");
 }
 
 #if DEBUG

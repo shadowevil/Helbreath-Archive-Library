@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0033",
+  "summary": "Spanned sidecars carry no set identity, so volumes from two saves can be paired (caught only by content hashes)",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:02:34Z",
+  "updated": "2026-09-30T22:02:34Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0026",
+      "HBA-0028"
+    ]
+  },
+  "body": "Sidecars (`name.hbapK`) carry nothing that ties them to their primary: the primary's parts table records only their lengths. A reader that opens a spanned set while a save is swapping its volumes can pair volumes from two saves when the swapped sidecars keep equal lengths. Since HBA-0026 the mount narrows this (after opening every volume it checks each name still holds the file it opened, and retries), and any such pairing still fails the per-entry content hash, never misreads. The same gap limits HBA-0028's roll-forward to \"full verify of the candidates\" as its only proof that a set belongs together.\n\n**Done when:** decided: either a set identity in the format (for example a per-save random id in the parts table and a small sidecar header, which is an HBA1 minor-version change) or a recorded decision that content hashes are enough; if a format change, spec first, both sides, the harness.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n"
+}

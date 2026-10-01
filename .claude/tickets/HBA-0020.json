@@ -11,13 +11,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-09-30T19:00:05Z",
+  "updated": "2026-10-01T00:07:33Z",
   "links": {
     "commits": [],
     "files": [
       "projects/hba/cli/main.cpp"
     ],
-    "tickets": []
+    "tickets": [
+      "HBA-0038"
+    ]
   },
-  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n"
+  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n\n**2026-09-30 (from HBA-0038, a duplicate):** seen again by the test agent at ad8cfcb: the Debug selftest still writes into the system temp folder. `hbacs splittest` had the same fault and now takes an output directory (f5e54d6).\n"
 }

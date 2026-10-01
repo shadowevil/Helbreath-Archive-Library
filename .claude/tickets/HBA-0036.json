@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0036",
+  "summary": "A mutating save of the 451 MB minimaps set takes 26-35 s in both CLIs; profile and explain or reduce",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "perf",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T22:22:24Z",
+  "updated": "2026-09-30T22:52:16Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0027",
+      "HBA-0017"
+    ]
+  },
+  "body": "A mutating save of the real spanned minimaps set (188 entries, about 451 MB stored over a primary and 4 sidecars) takes 26-35 s: `hbacli remove` 31 s and `hbacs remove` 33 s, Release, standalone, idle scratch disk (measured by the test agent, 2026-09-30, builds 962cf4c/ad8cfcb). `verify` of the same set takes about 1.7-1.9 s, so reading everything is not the cost. Not isolated: the write and flush of about 450 MB plus the re-read proof (HBA-0017), re-compression of entries that should be copied as stored blobs, antivirus scanning of the new file, or the single-file rewrite of HBA-0027 (both saves wrote one 450 MB file).\n\n**Done when:** the save cost on minimaps is profiled in Debug and Release (after HBA-0027, as a spanned re-save), each phase measured (read, encode or copy, write, flush, re-read, swap), and it is either explained and documented or reduced; a save that does not change an entry copies its stored blob without decoding or re-encoding it, if it does not already.\n\nSource: test agent report on HBA-0022/HBA-0026, 2026-09-30.\n\n**Lead, 2026-09-30 (native agent, HBA-0027 measurements):** a compact of the spanned minimaps set takes 30.6-31.8 s in Release whether it writes one file or stays spanned, and the native agent attributes it to re-compressing about 450 MB on every re-save (\"recompressing 450 MB dominates\"; the phase split is not yet measured). Related finding: `open()` marks every non-audio entry compressible, so an entry stored raw on purpose is compressed on its next re-save (a 13 MB splitwrite set became 97 KB). A save that copies unchanged entries as stored blobs would remove most of this cost.\n"
+}

@@ -209,8 +209,14 @@ name_hash is xxhash3-64 of the path bytes.
   space, rebuild dict/meta/path/index/hashtable/footer. This is the only operation that
   reclaims space; everything else only appends.
 
-Concurrency: many readers may mmap a file at once. A writer takes exclusive access
-(append + atomic trailer rewrite); readers open a consistent snapshot via the footer.
+Concurrency: a writer never writes an existing file in place; it swaps a complete new
+file over the name (Saving, below). So a reader that holds its files open with delete
+sharing (and without write sharing) keeps reading the snapshot it opened while the set is
+re-saved; the toolkit's mount holds every volume of the set this way. A reader that
+reopens files by name must first re-read the directory. Because a spanned save swaps
+volumes one at a time, a reader opening a spanned set checks, once all volumes are open,
+that each name still holds the file it opened, and retries if not. Many readers may hold
+a set at once.
 
 Saving (writer practice, not part of the bytes; both toolkit writers do this): a save never
 writes into an existing archive file in place. Each output file (the primary, and each
@@ -227,6 +233,42 @@ names each final file still waiting for its ".tmp" (renaming each over its final
 completes the new set). A later successful save may remove orphaned "<file>.tmp" siblings
 of the set it saves, plus sidecars beyond the new sidecar_count. Scope: process death (crash,
 kill); a power loss can still lose the directory entry of the last swap.
+
+Re-saving a spanned set (writer practice): a save of an archive that was opened from a
+spanned set writes a spanned set again, with the set's part_size_bytes (section 11) as its
+cap, unless the caller explicitly asks for a single file or a different cap. Mutations
+(add, replace, remove, move, compact, dictionary training) never turn a spanned set into
+one file as a side effect. The sidecar count may change; sidecars beyond the new count are
+removed as above. One exception: when all the data now fits in the primary under the cap,
+the writer writes a single file (no parts table), as a first split does; the cap is then
+no longer recorded on disk, and a later save that grows the archive past it writes one
+file unless the caller asks for a cap again. (A parts table with sidecar_count 0 would keep
+the cap; it is not part of HBA1 minor 0.)
+
+Finishing an interrupted save (roll-forward). Only an explicit repair operation may do this
+(the toolkit CLIs' `finish-save`). Opening, mounting, reading and ordinary saves never
+rename a ".tmp" into place. For a primary P:
+1. The candidate for each file F of the set is "F.tmp" when it exists, else F itself. The
+   candidate primary ("P.tmp" or P) defines the set: its parts table gives the sidecar
+   count N (0 for a single file), and the candidates for P, P's hbap1 .. hbapN are the
+   candidate set.
+2. Proceed only if all of these hold, else change nothing and report which failed:
+   (a) at least one candidate is a ".tmp";
+   (b) the current set (the final files alone) fails to open or fails a full verify, so a
+       set that still verifies is never replaced (its ".tmp" files are leftovers of a save
+       killed before its first swap; the next save removes them);
+   (c) the candidate set passes a full verify: header validation and trailer hash (section
+       10), section 11 lengths measured on the candidates, and every entry's content hash
+       (section 4). An encrypted set needs its key; without it, refuse.
+3. Swap each ".tmp" candidate over its final name with the same replacing rename a save
+   uses, in any order. A swap does not change the candidate set, so an interrupted
+   roll-forward can simply be run again. A swap that fails, or a final verify that fails,
+   is an error (not a refusal): it names the files already swapped and says that running
+   the roll-forward again completes it.
+4. Remove sidecars (and their ".tmp") with index greater than N, as a save does, then
+   verify the finished set from its final names.
+Tools that fail to open or verify a set with a ".tmp" sibling of any of its files say so
+in the error and point at `finish-save`.
 
 
 ## 9. Encryption
@@ -309,7 +351,9 @@ addresses data by a single contiguous logical offset space starting at `data_off
   positions in the primary, sitting right after volume-0 data (not after all data). For a
   single-file archive physical == logical, so this is the same as sections 1-10.
 - Each sidecar `name.hbapK` is raw `volume-K data` only (no header/footer). A blob never
-  straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts.
+  straddles a volume boundary; boundaries fall on 16-byte-aligned blob starts. So the cap is
+  a target, not a bound: a blob larger than the cap occupies a volume of its own that
+  exceeds it.
 - Index records still store LOGICAL data offsets. A reader maps a logical offset to a
   (file, physical offset) using: volume 0 = `[data_offset, data_offset + c0)` in the
   primary where `c0 = trailer_offset - data_offset`; volume K = the next
@@ -321,7 +365,8 @@ footer `parts_len`):
     off  size  field            notes
     0    2     version          u16   = 1
     2    2     sidecar_count     u16   N (number of .hbapK files)
-    4    4     part_size_bytes   u32   the cap the writer used (informational / UI)
+    4    4     part_size_bytes   u32   the cap the writer used (UI, and the default cap
+                                          when the set is saved again, section 8)
     8    8*N   sidecar_len[]     u64   byte length of each sidecar, in order
 
 Open-time validation: the sum `c0 + sum(sidecar_len)` must equal `data_used`; every

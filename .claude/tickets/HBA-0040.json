@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0040",
+  "summary": "Upgrade the ticket system from 1.2.0 to Ticket Master's release 1.2.1 (hooks self-test, B35)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "workflow",
+    "tooling",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-09-30T23:15:58Z",
+  "updated": "2026-09-30T23:41:21Z",
+  "links": {
+    "commits": [
+      "653aae5"
+    ],
+    "files": [],
+    "tickets": [
+      "HBA-0030"
+    ]
+  },
+  "body": "Requested by Ticket Master (local_451565c9-f98f-43c3-b579-311b177355d3) on 2026-09-30 via cross-session message.\n\nTicket system 1.2.1 is released (tag `tickets-v1.2.1`), a patch that ships our B35: the hooks' self-test writes nothing in the copy it runs from, staged or installed (scratch in the system temp folder, removed even when a case fails; bytecode off). If TMP points into the package or its project it prints one \"self-test: refused: ...\" line and exits 2. 308 assertions. The tool folder, schema and example config are byte-identical to 1.2.0; the skill differs only in its version row.\n\nChangelog: `C:\\Users\\ShadowEvil\\source\\master-ticket-site\\ticket-system\\CHANGELOG.md` [1.2.1]. Steps: `UPGRADING.md` \"Per-release notes\" 1.2.1 and sect. 6, \"Upgrading installed hooks\".\n\n**Done when:** the staged self-test ends in 308 assertions, 0 failure(s); the staged hooks pass a read-only review; `.claude/hooks/tickets/` is replaced (still log-only) and the installed self-test passes; the skill's version row reads 1.2.1 (reviewed); `identify` shows release 1.2.1 with 14/14 product files and 24/24 optional files; committed, and Ticket Master is told.\n\n**Verified, 2026-09-30:** installed at 653aae5. Staged self-test (export under `working/.claude-working/pm/ts-1.2.1`, TMP in `working/.claude-working/pm/selftest-tmp`): 308 assertions (T1 104, T2 136, framework 68), 0 failure(s), the TMP folder empty afterwards and no `__pycache__`. Separate read-only review PASS for the hooks (live behaviour unchanged: only `sys.dont_write_bytecode` inside the `--self-test` branch of the three guards, plus `fixtures.py`/`selftest.py`/`RULES.md`; still log-only) and for the skill (only the version row). The installed `.claude/hooks/tickets/` is byte-identical to the staged copy. identify: release 1.2.1, 14 of 14 product files, 24 of 24 optional files, skill settings-only. validate passes (42 tickets); the viewer still answers `hba-lib-tickets`. Decision recorded: an installed 1.2.1 self-test refuses a TMP inside the project, and hba-lib keeps scratch in the repo, so the self-test is run from a staged copy (reported to Ticket Master with a low finding: `tempfile.gettempdir()` briefly creates a probe file in the refused TMP before the refusal).\n"
+}
