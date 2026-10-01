@@ -1,22 +1,21 @@
-## Spanned sets stay spanned, interrupted saves can be finished, hbacs reads only what it needs, and a mounted archive is a snapshot
+## Saves copy unchanged entries instead of recompressing them, check what they copy, and refuse a corrupt archive
 
 **Fixed**
-- Adding, removing, moving, compacting or training a dictionary on a split archive keeps it split at its recorded part size, instead of turning it into one large file.
-- A mounted archive keeps reading its own content when another program re-saves it; before, some or all entries failed to read until it was mounted again.
-- Saving an encrypted archive after moving entries in it no longer fails.
-- `hbacli` names the entry when a damaged compressed or encrypted entry fails to read.
+- Adding, removing, moving, compacting or splitting no longer recompresses the whole archive: on a 451 MB split archive `hbacli` takes about 2 s instead of 45 s, and `hbacs` about 3-5 s instead of 39 s.
+- Those commands use about 110 MB (`hbacli`) and 90 MB (`hbacs`) on that archive instead of 2.3 GB.
+- An entry that was stored uncompressed on purpose stays uncompressed when the archive is saved again.
 
 **Added**
-- `finish-save <archive>` in both CLIs completes a split-archive save that was interrupted between its files, but only when the leftover files form a complete archive that verifies; otherwise it changes nothing and says why.
-- When a command fails on an archive with leftover `.tmp` files next to it, the error ends with a hint to run `finish-save`.
-- `split <archive> --part-size <bytes>` in both CLIs, in every build, re-saves an archive as a split set (or as one file with 0).
-- Hba.Core archives can be disposed, have a verify method that reports every failing entry, and can finish an interrupted save.
+- `remove <archive> <path> [<path> ...]` in both CLIs removes several entries in one save.
+- `--profile` on any command in both CLIs prints the time spent in each phase of a save.
+- Hba.Core reports corrupt entries found by a save as one error that lists every entry and its cause, and has an explicit recompress option on save.
+- The C++ library can open an archive for editing without decoding its payloads, and has an explicit recompress-all.
 
 **Changed**
-- `hbacs list`, `stats`, `inspect` and `tree` read only the archive's directory: on a 451 MB split archive they use 27 MB instead of 457 MB and run four times faster.
-- `hbacs verify` checks one entry at a time: 78 MB instead of 2 GB on the same archive.
-- An archive opened with Hba.Core keeps its files open and reads payloads from them when needed, instead of loading everything into memory; its save writes the shape its part size names.
-- A mounted archive keeps its files open until it is released: copying over it in place is refused while it is mounted, and reading entries is about 10% faster.
-- The C++ library's `archive.h` must be taken together with the new library: the archive object's layout changed.
+- Every save checks each entry it carries over, and if one is corrupt it fails, names every corrupt entry and changes nothing on disk; removing or replacing all of them in one command makes the archive saveable again.
+- Opening, listing and mounting stay fast and do not check every entry; `verify` does.
+- Training a dictionary is now the one command that recompresses every entry.
+- The C++ library's headers must be taken together with the new library: the archive object's layout changed, and an opened archive now keeps its files open.
+- Hba.Core callers that caught an invalid-data error around a save must catch the new corrupt-entries error instead.
 
-Summary: Split archives stay split and an interrupted save can be finished safely, hbacs no longer loads a whole archive into memory to list or verify it, and a mounted archive is no longer broken by another program's save. (2026-09-30)
+Summary: Saving a large archive takes seconds instead of most of a minute, and a save now refuses to carry a corrupt entry along instead of copying it silently. (2026-09-30)

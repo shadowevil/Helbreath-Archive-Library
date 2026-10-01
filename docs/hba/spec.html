@@ -407,6 +407,17 @@ open with delete sharing (and without write sharing) keeps reading the snapshot 
 is re-saved; the toolkit's mount does this for every volume. A reader that reopens files by name must
 re-read the directory first. A reader opening a spanned set checks, once all volumes are open, that each
 name still holds the file it opened, and retries if not.</p>
+<p><b>Unchanged entries.</b> A save copies the stored blob of an entry whose content and transform have
+not changed (same flags, sizes, content hash and nonce) without decoding or re-encoding it: a raw entry
+stays raw, and a save costs the copy plus what changed. A writer re-encodes an entry only when its
+content was replaced, when it is encrypted and its path changed (decrypt and re-encrypt under a fresh
+nonce; the compressed form is kept), when its shared dictionary is replaced or removed, when the
+archive's encryption changes, or when the caller asks for a recompress. A save verifies every blob it
+copies: before any swap, each is decoded and its content hash checked, with
+nothing re-encoded and memory bounded by a few entries (a writer may check several at once). An entry
+the save re-encodes or re-seals is checked too. If any fails, the save fails, names every failing entry and changes nothing.
+Removing or replacing the corrupt entries (all of them in one save) makes the archive saveable again.
+Opening stays lazy.</p>
 <p><b>Re-saving a spanned set.</b> A save of an archive opened from a spanned set writes a spanned set
 again at the set's <code>part_size_bytes</code>, unless the caller explicitly asks for a single file or
 another cap. No mutation turns a spanned set into one file as a side effect, except when all the data

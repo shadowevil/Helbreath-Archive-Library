@@ -99,7 +99,8 @@ internal sealed class VolumeSet : IDisposable
         }
     }
 
-    private bool IsDisposed
+    // True once Dispose has closed the files for good: nothing can be read or copied from them.
+    public bool IsDisposed
     {
         get { lock (_gate) return _disposed; }
     }
@@ -227,7 +228,13 @@ internal static class Payload
     // Without scratch every stage is a fresh array of its exact size, and the result is the whole of
     // the last one (owned by the caller). With scratch the stages reuse its buffers, and the result is
     // valid only until the next decode through the same scratch.
-    public static ArraySegment<byte> Decode(Blob blob, string displayPath, DecodeScratch? scratch)
+    public static ArraySegment<byte> Decode(Blob blob, string displayPath, DecodeScratch? scratch) =>
+        DecodeStored(blob, displayPath, ReadStored(blob, displayPath, scratch), scratch, out _);
+
+    // Reads a blob's stored bytes, as they are on disk, without reversing any of the pipeline; the
+    // range is checked against its volume first (spec sect. 10). With scratch the bytes land in its
+    // stage buffer and are valid only until the next read through the same scratch.
+    public static ArraySegment<byte> ReadStored(Blob blob, string displayPath, DecodeScratch? scratch)
     {
         int volume;
         long physical;
@@ -246,8 +253,16 @@ internal static class Payload
         int stored = (int)blob.Stored;
         byte[] read = scratch?.Stage(stored) ?? new byte[stored];
         blob.Volumes.Read(volume, physical, read.AsSpan(0, stored));
-        var stage = new ArraySegment<byte>(read, 0, stored);
+        return new ArraySegment<byte>(read, 0, stored);
+    }
 
+    // The read pipeline over stored bytes already in memory (stage, as ReadStored returned them):
+    // decrypt, decompress, content hash. inner is the stage between the two layers - the compressed
+    // form (or the raw bytes of an entry stored raw) with the AEAD layer taken off - which a save
+    // that changes only the encryption writes back. It lies in stage or in a scratch buffer.
+    public static ArraySegment<byte> DecodeStored(Blob blob, string displayPath, ArraySegment<byte> stage,
+        DecodeScratch? scratch, out ArraySegment<byte> inner)
+    {
         if ((blob.Flags & Format.EntryFlagEncrypted) != 0)
         {
             try
@@ -271,6 +286,7 @@ internal static class Payload
                 throw new InvalidDataException($"decrypt failed for '{displayPath}': {ex.Message}", ex);
             }
         }
+        inner = stage;
 
         if ((blob.Flags & Format.EntryFlagZstd) != 0)
         {

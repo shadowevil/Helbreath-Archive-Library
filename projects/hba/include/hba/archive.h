@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -19,12 +20,15 @@
 // format is implemented: header, data region, meta region, path blob, index, hash table and
 // footer; per-entry zstd compression (optionally against a shared, trained dictionary);
 // per-entry AES-256-GCM authenticated encryption; and spanned sets (a primary .hba plus
-// .hbapN data sidecars). Two ways in: open() decodes and verifies every payload into memory
-// and is the one to modify and save; mount() reads only the directory and decodes single
-// entries on demand (materialize), and is read-only. Every read checks the header against
-// the footer (spec sect. 10) and each entry's content_hash (spec sect. 4). save() always
-// writes a clean file with no dead space (it is effectively a compact); there is no in-place
-// append.
+// .hbapN data sidecars). Three ways in: open() decodes and verifies every payload into memory;
+// edit() reads only the directory, decodes single entries on demand (materialize) and can be
+// modified and saved; mount() is edit() made read-only, for the game client. All three hold the
+// archive's files open and read them as one snapshot. Every read checks the header against the
+// footer (spec sect. 10) and each entry's content_hash (spec sect. 4). save() always writes a
+// clean file with no dead space (it is effectively a compact); there is no in-place append. A
+// save copies the stored blob of every entry it does not have to encode again (spec sect. 8,
+// "Unchanged entries") and verifies each blob it copies, so its cost is the copy, that check and
+// what changed. A save that finds a corrupt entry is refused and changes nothing.
 
 namespace hb::hba
 {
@@ -104,12 +108,25 @@ public:
 	// A fresh, empty archive with a newly generated random uuid.
 	archive();
 
-	// Loads an existing .hba file. Throws std::runtime_error on a bad magic, a header that is
-	// inconsistent with the footer (spec sect. 10), a failed trailer hash, any truncation, or
-	// any entry whose decoded bytes do not match its content_hash (spec sect. 4 read-side check;
-	// one bad entry fails the whole open). key (32 bytes) is required to open an encrypted
-	// archive and ignored otherwise.
+	// Loads an existing .hba file with every payload decoded into its entry's .raw. Throws
+	// std::runtime_error on a bad magic, a header that is inconsistent with the footer (spec
+	// sect. 10), a failed trailer hash, any truncation, or any entry whose decoded bytes do not
+	// match its content_hash (spec sect. 4 read-side check; one bad entry fails the whole open).
+	// key (32 bytes) is required to open an encrypted archive and ignored otherwise. Like a mount,
+	// the archive keeps the set's files open (read and delete sharing, no write sharing) until its
+	// last copy is destroyed, so a later save can copy the stored blobs of unchanged entries; see
+	// mount() for what that sharing allows.
 	[[nodiscard]] static archive open(const std::filesystem::path& path,
+	                                  std::span<const std::uint8_t> key = {});
+
+	// Opens an archive to modify and save it without decoding it: reads only the directory, as
+	// mount() does, and holds the files the same way, but add, put, remove, move, the dictionary
+	// and encryption setters and save all work. An entry read from disk has an empty .raw (its
+	// payload is read with materialize()); an entry added or replaced since has its payload in
+	// .raw. Nothing is verified up front, so edit() itself does not fail on a corrupt entry; the
+	// save does, unless the corrupt entries were removed or replaced first (see save). This is the
+	// cheap way to change a large archive; the toolkit CLI's mutating commands use it.
+	[[nodiscard]] static archive edit(const std::filesystem::path& path,
 	                                  std::span<const std::uint8_t> key = {});
 
 	// Writes a clean archive (no dead space) in the shape part_size_bytes() names: one .hba file
@@ -118,7 +135,33 @@ public:
 	// (spec sect. 8, "Re-saving a spanned set"), so no mutation turns it into one file as a side
 	// effect; set_part_size_bytes(0) asks for one file. key (32 bytes) is required when encryption
 	// is set (see set_encryption) and ignored otherwise. Throws on IO failure, and on a mounted()
-	// archive (read-only: its payloads are not in memory). Atomic per file; see save_split.
+	// archive (read-only). Atomic per file; see save_split.
+	//
+	// Unchanged entries (spec sect. 8): an entry read from disk whose content and transform have
+	// not changed is written by copying its stored blob from the files this archive holds, with
+	// the same flags, sizes, content hash and nonce: no decode, no encode, so raw stays raw and a
+	// compressed blob keeps its level. An entry is encoded again only when it was added or replaced
+	// (put); when it is encrypted and its path changed (decrypted and encrypted again under a fresh
+	// nonce, its compressed form kept); when it was compressed against a dictionary that has since
+	// been replaced or removed; when encryption is turned on or off or the key differs from the one
+	// the archive was read with (re-sealed, its compressed form kept); or after recompress_all().
+	//
+	// A corrupt entry is never carried along (spec sect. 8): before anything is written, every blob
+	// the save copies is read, run through the read pipeline (decrypt, decompress) and checked
+	// against its content hash, one entry at a time per thread on up to four threads, and the
+	// decoded bytes are dropped. A blob open() decoded is not checked again, and one the save
+	// decodes anyway (to encode it again or re-seal it) is checked by that. If any entry fails, the
+	// save throws std::runtime_error naming every failing entry (one "  <path>: <cause>" line
+	// each), writes no file and leaves every final file as it was. An entry that was removed or
+	// replaced is not copied, so it is not checked: removing or replacing the corrupt entries, all
+	// of them in one save, is how a damaged archive is made saveable again.
+	//
+	// Saving over the archive's own files works while it holds them: the swap replaces open files.
+	// On a file system that cannot do that, the save closes this archive's handles on the files it
+	// replaces just before the swap. An open()ed archive stays usable (its payloads are in memory;
+	// later saves encode them again); an edit()ed one must be read again, and any other archive
+	// object sharing those handles (a copy) fails its next read with an error saying so. Do not
+	// save while another thread reads this archive or a copy of it.
 	void save(const std::filesystem::path& path, std::span<const std::uint8_t> key = {}) const;
 
 	// Writes the archive across as many files as needed so no single file exceeds
@@ -136,7 +179,8 @@ public:
 	// before the first swap deletes the .tmp files and changes nothing. A failure after a swap
 	// keeps the remaining .tmp files (they are the complete new volumes) and the exception message
 	// names each final file still waiting for its .tmp; finish_save() (or renaming each over its
-	// final name) finishes the new set. save_split does not change part_size_bytes().
+	// final name) finishes the new set. save_split does not change part_size_bytes(). Unchanged
+	// entries are copied as stored, exactly as save() describes.
 	std::vector<std::filesystem::path> save_split(const std::filesystem::path& path,
 	                                              std::uint64_t part_max_bytes,
 	                                              std::span<const std::uint8_t> key = {}) const;
@@ -152,6 +196,13 @@ public:
 	// value a spanned set with that cap. The parts table records at most 0xFFFFFFFF.
 	void set_part_size_bytes(std::uint64_t part_size_bytes) { m_part_size_bytes = part_size_bytes; }
 
+	// Marks every entry read from disk to be encoded again by the next save, from its decoded
+	// payload: compressed at the default level against the current dictionary (when its .compress
+	// is set and that shrinks it), encrypted when encryption is on. The explicit recompress of
+	// spec sect. 8; dictionary training is followed by it to apply the new dictionary to every
+	// entry. Returns the number of entries marked. Throws on a mounted() archive.
+	std::size_t recompress_all();
+
 	// --- read-only, file-backed access (for the game client) -----------------------------
 	// Opens an archive for LAZY, low-memory reading: reads ONLY the directory/trailer from the
 	// file (not the bulk data), so mounting a 450 MB split archive costs kilobytes of RAM.
@@ -162,7 +213,7 @@ public:
 	// available without decoding any payload. Throws on a bad magic / a header inconsistent
 	// with the footer (spec sect. 10) / failed trailer hash / a missing or wrong-size sidecar.
 	// A mounted archive is read-only: save, save_split, train_dictionary, set_dictionary,
-	// set_encryption, add, put, remove and move throw std::runtime_error.
+	// set_encryption, recompress_all, add, put, remove and move throw std::runtime_error.
 	//
 	// A mount is a snapshot. It opens each file of the set once (the primary plus one handle per
 	// sidecar) and holds them until the last copy of the archive is destroyed; copies share the
@@ -181,15 +232,15 @@ public:
 	[[nodiscard]] static archive mount(const std::filesystem::path& path,
 	                                   std::span<const std::uint8_t> key = {});
 
-	// Reads and decodes a single entry's payload on demand, from the files the mount holds.
-	// Returns empty if the path is absent. Throws std::runtime_error if the decoded bytes do not
-	// match the entry's content_hash (spec sect. 4 read-side check); unverified bytes are never
-	// returned. Safe to call from several threads at once on one archive; their reads run in
-	// parallel. On a fully open()ed archive it returns a copy of the entry's .raw, which open()
-	// already verified.
+	// Reads and decodes a single entry's payload on demand, from the files a mount() or edit()
+	// holds. Returns empty if the path is absent. Throws std::runtime_error if the decoded bytes
+	// do not match the entry's content_hash (spec sect. 4 read-side check); unverified bytes are
+	// never returned. Safe to call from several threads at once on one archive; their reads run in
+	// parallel. For an entry whose payload is in memory (every entry of an open()ed archive, which
+	// open() already verified, and any entry added or replaced since) it returns a copy of .raw.
 	[[nodiscard]] std::vector<std::uint8_t> materialize(std::string_view path) const;
 
-	// True when opened via mount() (lazy, file-backed) rather than open() (fully in memory).
+	// True when opened via mount(): lazy, file-backed and read-only.
 	[[nodiscard]] bool mounted() const { return m_mounted; }
 
 	// Turns on per-entry authenticated encryption for subsequent saves. The key is never
@@ -201,6 +252,9 @@ public:
 
 	// Trains a shared zstd dictionary from the current compressible payloads and adopts it.
 	// Returns the resulting dictionary size in bytes (0 if the corpus was too small to train).
+	// On an edit()ed archive the payloads are decoded (and verified) for the training. The next
+	// save encodes again only the entries that were compressed against the old dictionary; call
+	// recompress_all() as well to compress every entry against the new one.
 	std::size_t train_dictionary(std::size_t capacity_bytes);
 
 	[[nodiscard]] const std::vector<std::uint8_t>& dictionary() const { return m_dictionary; }
@@ -234,32 +288,81 @@ private:
 
 	void rebuild_index();
 
-	// One attempt at mount(); mount() retries it when a save swaps the set's files meanwhile.
-	// sidecar_of(k) names the file that holds sidecar k (1-based): <path>pK for a mount, the
-	// ".tmp" candidates for finish_save().
+	// One attempt at reading a set's directory; mount_retrying() retries it when a save swaps the
+	// set's files meanwhile. sidecar_of(k) names the file that holds sidecar k (1-based): <path>pK
+	// normally, the ".tmp" candidates for finish_save(). The result is read-only (mounted()).
 	[[nodiscard]] static archive mount_once(const std::filesystem::path& path,
 	                                        const std::function<std::filesystem::path(int)>& sidecar_of,
 	                                        std::span<const std::uint8_t> key);
 
+	// mount_once with the retry: the shared first step of open(), edit() and mount().
+	[[nodiscard]] static archive mount_retrying(const std::filesystem::path& path,
+	                                            std::span<const std::uint8_t> key);
+
 	// One physical volume of a (possibly spanned) archive, for logical->file resolution.
 	struct volume_ref
 	{
-		std::shared_ptr<const detail::mounted_file> file; // the primary .hba or a .hbapN sidecar, held open
+		std::shared_ptr<detail::mounted_file> file; // the primary .hba or a .hbapN sidecar, held open
 		std::uint64_t logical_start = 0; // where this volume begins in the logical data stream
 		std::uint64_t byte_len = 0;      // volume byte length
 		std::uint64_t phys_base = 0;     // physical offset of logical_start within `file`
 	};
 
-	// The on-disk facts needed to read + decode one entry lazily (parallel to m_entries).
+	// Where one entry's payload is (parallel to m_entries): its stored blob in m_volumes with the
+	// on-disk facts needed to read, decode or copy it, its decoded bytes in the entry's .raw, or
+	// both (an open()ed entry).
 	struct lazy_record
 	{
+		bool on_disk = false;            // the fields below describe a stored blob in m_volumes
+		bool has_raw = false;            // the entry's .raw holds its decoded payload
+		bool reencode = false;           // recompress_all(): the next save encodes it again
 		std::uint64_t data_offset = 0;   // LOGICAL offset into the data stream
 		std::uint64_t stored_size = 0;   // on-disk (post-transform) byte length
 		std::uint64_t raw_size = 0;      // decoded byte length
 		std::uint16_t flags = 0;         // entry_flag_zstd / dict / encrypted
 		std::array<std::uint8_t, 12> nonce{}; // aead_nonce_size
 		content_digest content_hash{};
+		std::string stored_path;         // the path the blob was stored under (its AAD), when the
+		                                 // entry has been moved since; empty = the entry's path
 	};
+
+	// The record of an entry whose payload is only in memory (added or replaced).
+	[[nodiscard]] static lazy_record in_memory_record();
+
+	// Where entry `index`'s stored blob is: the held file and the physical offset in it. Checks
+	// that the blob lies inside its volume (spec sect. 10).
+	struct stored_location
+	{
+		detail::mounted_file* file = nullptr;
+		std::uint64_t offset = 0;
+	};
+	[[nodiscard]] stored_location locate(std::size_t index) const;
+
+	// The stored blob of entry `index`, read from the volume that holds it.
+	[[nodiscard]] std::vector<std::uint8_t> read_stored(std::size_t index) const;
+
+	// The decoded, verified payload of entry `index`, read from disk (the read-side check). An
+	// error names the entry by its path, or with name_as_stored by the path it has on disk (a save's
+	// refusal: an entry moved since it was read is still at its old path in the files).
+	[[nodiscard]] std::vector<std::uint8_t> decode_stored(std::size_t index, bool name_as_stored = false) const;
+
+	// The path entry `index` has in the files it was read from.
+	[[nodiscard]] const std::string& path_on_disk(std::size_t index) const
+	{
+		return m_records[index].stored_path.empty() ? m_entries[index].path : m_records[index].stored_path;
+	}
+
+	// A save's check of the blobs it copies (spec sect. 8, "Unchanged entries"): each of the entries
+	// `indices` is read, run through the read pipeline and checked against its content hash, and the
+	// decoded bytes are dropped. Returns every entry that failed with its cause; empty = all verify.
+	[[nodiscard]] std::vector<std::pair<std::size_t, std::string>> failing_blobs(
+		std::span<const std::size_t> indices) const;
+
+	// The dictionary the stored blobs were compressed against.
+	[[nodiscard]] const std::vector<std::uint8_t>& stored_dictionary() const
+	{
+		return m_dictionary_replaced ? m_stored_dictionary : m_dictionary;
+	}
 
 	std::vector<entry> m_entries;
 	std::unordered_map<std::string, std::size_t> m_index; // path -> position in m_entries
@@ -269,11 +372,14 @@ private:
 	bool m_spanned = false;                               // opened from a primary + .hbapN set
 	std::uint64_t m_part_size_bytes = 0;                  // split cap echoed from a spanned open
 
-	// Populated only for a mount()ed (lazy, file-backed) archive.
-	bool m_mounted = false;
-	std::vector<std::uint8_t> m_key;                      // retained for on-demand AEAD decrypt
+	bool m_mounted = false;                               // mount(): read-only
+	std::vector<lazy_record> m_records;                   // per-entry payload source, parallel to m_entries
+
+	// Populated only for an archive read from disk (open, edit, mount).
+	std::vector<std::uint8_t> m_key;                      // retained to decrypt stored blobs
 	std::vector<volume_ref> m_volumes;                    // logical->file volume map
-	std::vector<lazy_record> m_records;                   // per-entry on-disk facts
+	bool m_dictionary_replaced = false;                   // set_dictionary / train_dictionary ran
+	std::vector<std::uint8_t> m_stored_dictionary;        // then: the dictionary read from disk
 };
 
 } // namespace hb::hba

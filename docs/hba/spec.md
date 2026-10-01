@@ -222,6 +222,9 @@ Saving (writer practice, not part of the bytes; both toolkit writers do this): a
 writes into an existing archive file in place. Each output file (the primary, and each
 sidecar name.hbapK) is written in full to a sibling "<file>.tmp", flushed to the device,
 and only then swapped over its final name (replace when the target exists, else rename).
+Before the first swap each ".tmp" is read back and proven equal to what the writer meant
+to write: byte for byte (hb::hba; a copied blob against a second read of its source), or
+by its length and an XXH3-128 digest taken while writing (Hba.Core).
 Each final path therefore holds either its complete old contents or its complete new
 contents, whatever happens to the process. The guarantee is per file: a spanned set
 interrupted between swaps can mix old and new volumes, which a reader rejects (section 11
@@ -233,6 +236,32 @@ names each final file still waiting for its ".tmp" (renaming each over its final
 completes the new set). A later successful save may remove orphaned "<file>.tmp" siblings
 of the set it saves, plus sidecars beyond the new sidecar_count. Scope: process death (crash,
 kill); a power loss can still lose the directory entry of the last swap.
+
+Unchanged entries (writer practice): a save writes an entry whose content and transform
+have not changed since it was read by copying its stored blob - the on-disk bytes, with the
+same entry_flags, stored_size, raw_size, content_hash and nonce - without decoding or
+re-encoding it. So an entry stored raw stays raw, a compressed entry keeps the level it was
+written at, and the cost of a save is the copy plus what changed. A writer re-encodes an
+entry only when it must:
+- its content was replaced (add over an existing path, replace);
+- it is encrypted and its path changed: the AAD binds the path, so the blob is decrypted
+  and encrypted again under a fresh nonce; its compressed form is kept;
+- the shared dictionary it was compressed with is replaced or removed (dictionary training);
+- the archive's encryption changes (on, off, or another key): every blob is decrypted
+  and/or encrypted again; its compressed form is kept (raw stays raw, a zstd frame stays
+  the same frame);
+- the caller explicitly asks for a recompress: every entry is decoded, verified and encoded
+  again by the writer's current choice (which may compress an entry that was stored raw).
+A save verifies every blob it copies (user, 2026-09-30: a corrupt entry must not be carried
+along silently; the save refuses): before any ".tmp" is swapped, each copied blob is run
+through the read pipeline (decrypt, decompress) and its content_hash is checked (section 4),
+and the decoded bytes are discarded - nothing is re-encoded. Memory stays bounded by a few entries, not the archive: a writer may check several entries at once (hb::hba uses up to 4 threads; Hba.Core checks one at a time, from the same read that feeds the copy). An entry the save does re-encode or re-seal is decoded and checked in any case, and its failure is reported with the rest. If any
+entry fails, the save fails, names every failing entry, removes its ".tmp" files and leaves
+every final file as it was. An entry the save removes or replaces is not copied, so it is
+not checked: removing or replacing the corrupt entries (all of them in one save) is how a
+damaged archive is made saveable again. Opening stays lazy: an open or mount does not check
+every entry; each read does, and verify checks all.
+Blobs may move (offsets change; compact drops dead space); their bytes do not.
 
 Re-saving a spanned set (writer practice): a save of an archive that was opened from a
 spanned set writes a spanned set again, with the set's part_size_bytes (section 11) as its

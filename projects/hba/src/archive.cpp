@@ -5,15 +5,19 @@
 
 #include "durable_file.h"
 #include "mounted_file.h"
+#include "phase_timer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -35,6 +39,10 @@ constexpr std::uint32_t empty_slot = 0xFFFFFFFFu;
 // mount() retries a set that changed under it this many times, this far apart (about 0.2 s in all).
 constexpr int mount_attempts = 5;
 constexpr std::chrono::milliseconds mount_retry_delay{50};
+
+// A save checks the blobs it copies on up to this many threads (spec sect. 8, "Unchanged entries").
+// Each thread holds one entry's stored and decoded bytes at a time, so this also bounds the memory.
+constexpr unsigned verify_threads_max = 4;
 
 // Thrown inside mount_once when the files it opened may not be one set: a volume's name no longer
 // holds the file it opened, or a sidecar is missing or of the wrong length. mount() retries these;
@@ -78,9 +86,11 @@ public:
 // Reverses one entry's on-disk pipeline (decrypt, then decompress) and checks the result
 // against the record's content_hash (spec sect. 4, "Read-side check"). Throws on a mismatch, so
 // unverified bytes never leave the library. The AEAD tag does not replace this check. Shared by
-// open() and materialize() so the two read paths cannot drift.
+// every read path so they cannot drift. stored_path is the path the blob was stored under (its
+// AAD); path names the entry in errors. They differ only for an entry moved since it was read.
 [[nodiscard]] std::vector<std::uint8_t> decode_entry(std::vector<std::uint8_t> stage,
                                                      std::string_view path,
+                                                     std::string_view stored_path,
                                                      std::uint16_t flags,
                                                      std::span<const std::uint8_t> nonce,
                                                      const content_digest& content_hash,
@@ -93,13 +103,15 @@ public:
 	{
 		if ((flags & entry_flag_encrypted) != 0)
 		{
-			const std::vector<std::uint8_t> aad = build_entry_aad(path, content_hash);
+			const std::vector<std::uint8_t> aad = build_entry_aad(stored_path, content_hash);
+			const detail::phase_timer timer(detail::phase::decrypt, stage.size());
 			stage = aead_decrypt(key, nonce, stage, aad);
 		}
 		if ((flags & entry_flag_zstd) != 0)
 		{
 			const std::span<const std::uint8_t> dict =
 				((flags & entry_flag_dict) != 0) ? dictionary : std::span<const std::uint8_t>{};
+			const detail::phase_timer timer(detail::phase::decompress, raw_size);
 			stage = zstd_decompress(stage, static_cast<std::size_t>(raw_size), dict);
 		}
 	}
@@ -107,6 +119,7 @@ public:
 	{
 		throw std::runtime_error(std::format("{} for {}", error.what(), path));
 	}
+	const detail::phase_timer timer(detail::phase::hash, stage.size());
 	if (hash_content(stage) != content_hash)
 	{
 		throw std::runtime_error(std::format("hba: content hash mismatch for {} (corrupt entry)", path));
@@ -238,28 +251,6 @@ void serialize_meta(byte_writer& writer, const entry& item)
 	}
 }
 
-[[nodiscard]] std::vector<std::uint8_t> read_whole_file(const std::filesystem::path& path)
-{
-	std::ifstream in(path, std::ios::binary | std::ios::ate);
-	if (!in)
-	{
-		throw std::runtime_error(std::format("hba: cannot open {}", path.string()));
-	}
-	const std::streamoff length = in.tellg();
-	if (length < 0)
-	{
-		throw std::runtime_error(std::format("hba: cannot size {}", path.string()));
-	}
-	std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
-	in.seekg(0);
-	in.read(reinterpret_cast<char*>(bytes.data()), length);
-	if (in.fail())
-	{
-		throw std::runtime_error(std::format("hba: read failed for {}", path.string()));
-	}
-	return bytes;
-}
-
 // A single on-disk index record, straight off the wire (absolute offsets).
 struct raw_record
 {
@@ -276,58 +267,72 @@ struct raw_record
 	std::array<std::uint8_t, aead_nonce_size> nonce{};
 };
 
-// One entry's on-disk blob plus the facts the index needs, after the transform pipeline.
+// One entry's blob as a save writes it, plus the facts the index needs: either a copy of its
+// stored blob (source is set and nothing is held in memory), or bytes prepared here.
 struct prepared_entry
 {
-	std::vector<std::uint8_t> blob;
+	std::vector<std::uint8_t> blob;                // the bytes, unless the stored blob is copied
+	const detail::mounted_file* source = nullptr;  // copy: the file that holds the stored blob ...
+	std::uint64_t source_offset = 0;               // ... and where in it
+	std::uint64_t stored_size = 0;                 // the blob's on-disk size, either way
 	std::uint16_t flags = 0;
 	std::array<std::uint8_t, aead_nonce_size> nonce{};
 	std::uint64_t raw_size = 0;
 	content_digest hash{};
 };
 
-// Runs every payload through the transform pipeline (compress -> optional encrypt). Shared by
-// save and save_split so the two writers cannot drift.
-[[nodiscard]] std::vector<prepared_entry> transform_entries(const std::vector<entry>& entries,
-                                                            const std::vector<std::uint8_t>& dictionary,
-                                                            bool encrypting,
-                                                            std::span<const std::uint8_t> key)
+// The last step of the pipeline: stage (the raw or compressed payload) becomes p's blob, encrypted
+// under a fresh nonce and the entry's path when the archive is encrypted.
+void seal_blob(prepared_entry& p, std::vector<std::uint8_t> stage, std::string_view path, bool encrypting,
+               std::span<const std::uint8_t> key)
 {
-	std::vector<prepared_entry> prep(entries.size());
-	for (std::size_t i = 0; i < entries.size(); ++i)
+	if (encrypting)
 	{
-		const entry& item = entries[i];
-		prepared_entry& p = prep[i];
-		p.raw_size = item.raw.size();
-		p.hash = hash_content(item.raw);
+		random_bytes(p.nonce);
+		const std::vector<std::uint8_t> aad = build_entry_aad(path, p.hash);
+		const detail::phase_timer timer(detail::phase::encrypt, stage.size());
+		stage = aead_encrypt(key, p.nonce, stage, aad);
+		p.flags |= entry_flag_encrypted;
+	}
+	p.blob = std::move(stage);
+	p.stored_size = p.blob.size();
+}
 
-		std::vector<std::uint8_t> stage(item.raw.begin(), item.raw.end());
-		if (item.compress && !item.raw.empty())
+// Runs one payload through the whole transform pipeline (compress -> optional encrypt): the one
+// place a save encodes, for a new or replaced entry and for one it must encode again.
+[[nodiscard]] prepared_entry encode_payload(std::span<const std::uint8_t> raw, const content_digest& hash,
+                                            bool compress, std::string_view path,
+                                            const std::vector<std::uint8_t>& dictionary, bool encrypting,
+                                            std::span<const std::uint8_t> key)
+{
+	prepared_entry p;
+	p.raw_size = raw.size();
+	p.hash = hash;
+
+	std::vector<std::uint8_t> stage;
+	if (compress && !raw.empty())
+	{
+		const std::span<const std::uint8_t> dict =
+			dictionary.empty() ? std::span<const std::uint8_t>{}
+			                   : std::span<const std::uint8_t>(dictionary);
+		const detail::phase_timer timer(detail::phase::compress, raw.size());
+		std::vector<std::uint8_t> compressed = zstd_compress(raw, default_zstd_level, dict);
+		if (compressed.size() < raw.size()) // keep it only if it actually shrank
 		{
-			const std::span<const std::uint8_t> dict =
-				dictionary.empty() ? std::span<const std::uint8_t>{}
-				                   : std::span<const std::uint8_t>(dictionary);
-			std::vector<std::uint8_t> compressed = zstd_compress(item.raw, default_zstd_level, dict);
-			if (compressed.size() < item.raw.size()) // keep it only if it actually shrank
+			stage = std::move(compressed);
+			p.flags |= entry_flag_zstd;
+			if (!dictionary.empty())
 			{
-				stage = std::move(compressed);
-				p.flags |= entry_flag_zstd;
-				if (!dictionary.empty())
-				{
-					p.flags |= entry_flag_dict;
-				}
+				p.flags |= entry_flag_dict;
 			}
 		}
-		if (encrypting)
-		{
-			random_bytes(p.nonce);
-			const std::vector<std::uint8_t> aad = build_entry_aad(item.path, p.hash);
-			stage = aead_encrypt(key, p.nonce, stage, aad);
-			p.flags |= entry_flag_encrypted;
-		}
-		p.blob = std::move(stage);
 	}
-	return prep;
+	if ((p.flags & entry_flag_zstd) == 0)
+	{
+		stage.assign(raw.begin(), raw.end());
+	}
+	seal_blob(p, std::move(stage), path, encrypting, key);
+	return p;
 }
 
 // Builds the on-disk dictionary section (empty when there is no dictionary; encrypted as
@@ -372,14 +377,14 @@ struct prepared_entry
 	                   path.string());
 }
 
-// A mount()ed archive holds no payloads and keeps per-entry disk records parallel to its
-// entries, so any mutation or save would write empty payloads or desync those records.
+// A mount()ed archive is read-only by contract: the game client reads through it and nothing may
+// change it or save it. edit() is the same lazy view made writable.
 void throw_if_mounted(bool mounted, std::string_view operation)
 {
 	if (mounted)
 	{
 		throw std::runtime_error(
-			std::format("hba: archive is mounted read-only; open() it to modify ({})", operation));
+			std::format("hba: archive is mounted read-only; open() or edit() it to modify ({})", operation));
 	}
 }
 
@@ -655,6 +660,13 @@ void archive::set_encryption(encryption_algo algo)
 void archive::set_dictionary(std::vector<std::uint8_t> dictionary)
 {
 	throw_if_mounted(m_mounted, "set_dictionary");
+	// Blobs already stored with the dict flag still need the dictionary they were compressed
+	// against, to be decoded when a save encodes them again (spec sect. 8, "Unchanged entries").
+	if (!m_dictionary_replaced)
+	{
+		m_stored_dictionary = std::move(m_dictionary);
+		m_dictionary_replaced = true;
+	}
 	m_dictionary = std::move(dictionary);
 }
 
@@ -663,15 +675,31 @@ std::size_t archive::train_dictionary(std::size_t capacity_bytes)
 	throw_if_mounted(m_mounted, "train_dictionary");
 	std::vector<std::vector<std::uint8_t>> samples;
 	samples.reserve(m_entries.size());
-	for (const entry& item : m_entries)
+	for (std::size_t i = 0; i < m_entries.size(); ++i)
 	{
-		if (item.compress && !item.raw.empty())
+		const entry& item = m_entries[i];
+		if (item.compress && item.raw_size != 0)
 		{
-			samples.push_back(item.raw);
+			samples.push_back(m_records[i].has_raw ? item.raw : decode_stored(i));
 		}
 	}
-	m_dictionary = zstd_train_dictionary(samples, capacity_bytes);
+	set_dictionary(zstd_train_dictionary(samples, capacity_bytes));
 	return m_dictionary.size();
+}
+
+std::size_t archive::recompress_all()
+{
+	throw_if_mounted(m_mounted, "recompress_all");
+	std::size_t marked = 0;
+	for (lazy_record& record : m_records)
+	{
+		if (record.on_disk)
+		{
+			record.reencode = true;
+			++marked;
+		}
+	}
+	return marked;
 }
 
 void archive::rebuild_index()
@@ -721,6 +749,7 @@ void archive::add(entry item)
 	item.raw_size = item.raw.size();
 	m_index[item.path] = m_entries.size();
 	m_entries.push_back(std::move(item));
+	m_records.push_back(in_memory_record());
 }
 
 void archive::put(entry item)
@@ -735,11 +764,14 @@ void archive::put(entry item)
 	const auto it = m_index.find(item.path);
 	if (it != m_index.end())
 	{
+		// Replaced content: the stored blob (if any) is dropped, and the save encodes the new payload.
 		m_entries[it->second] = std::move(item);
+		m_records[it->second] = in_memory_record();
 		return;
 	}
 	m_index[item.path] = m_entries.size();
 	m_entries.push_back(std::move(item));
+	m_records.push_back(in_memory_record());
 }
 
 bool archive::remove(std::string_view path)
@@ -751,6 +783,7 @@ bool archive::remove(std::string_view path)
 		return false;
 	}
 	m_entries.erase(m_entries.begin() + static_cast<std::ptrdiff_t>(it->second));
+	m_records.erase(m_records.begin() + static_cast<std::ptrdiff_t>(it->second));
 	rebuild_index();
 	return true;
 }
@@ -800,7 +833,18 @@ std::size_t archive::move(std::string_view old_prefix, std::string_view new_pref
 
 	for (auto& [index, target] : moves)
 	{
+		// A stored blob keeps the path it was stored under: an encrypted one is bound to it by its
+		// AAD, so the save must decrypt it under that path before sealing it under the new one.
+		lazy_record& record = m_records[index];
+		if (record.on_disk && record.stored_path.empty())
+		{
+			record.stored_path = m_entries[index].path;
+		}
 		m_entries[index].path = std::move(target);
+		if (record.stored_path == m_entries[index].path)
+		{
+			record.stored_path.clear(); // moved back to where its blob was stored
+		}
 	}
 	rebuild_index();
 	return moves.size();
@@ -818,8 +862,160 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 		throw std::runtime_error("hba: a 32-byte key is required to save an encrypted archive");
 	}
 
-	// Pass 0: transform each payload (compress -> optional encrypt).
-	const std::vector<prepared_entry> prep = transform_entries(m_entries, m_dictionary, encrypting, key);
+	// Pass 0: each entry's blob. An entry read from disk whose content and transform have not
+	// changed is copied as it is stored (spec sect. 8, "Unchanged entries"): nothing is read here,
+	// the bytes are streamed from the held source file when the volume is written. Everything else
+	// is prepared in memory: a new or replaced payload is encoded; an entry to recompress, or one
+	// compressed against a dictionary that has since changed, is decoded (and so verified) and
+	// encoded again; an encrypted entry whose path or key changed, or any entry when encryption is
+	// turned on or off, is re-sealed (decrypt, encrypt) with its compressed form kept.
+	//
+	// No stored blob reaches the new files unverified (spec sect. 8: a corrupt entry is not carried
+	// along; the save refuses). An entry decoded here is verified by that decode, one that open()
+	// decoded was verified then, and the rest are checked after this pass. A failing entry does not
+	// stop the pass: every one is collected, so the refusal names them all.
+	const bool dictionary_changed = m_dictionary_replaced && m_dictionary != m_stored_dictionary;
+	const bool key_changed = encrypting && !std::ranges::equal(key, m_key);
+	std::vector<prepared_entry> prep(count);
+	std::vector<std::size_t> unverified;                       // copied blobs nothing has decoded yet
+	std::vector<std::pair<std::size_t, std::string>> failures; // entry index, cause
+	for (std::size_t i = 0; i < count; ++i)
+	{
+		const entry& item = m_entries[i];
+		const lazy_record& record = m_records[i];
+		prepared_entry& p = prep[i];
+		if (!record.on_disk)
+		{
+			content_digest hash{};
+			{
+				const detail::phase_timer timer(detail::phase::hash, item.raw.size());
+				hash = hash_content(item.raw);
+			}
+			p = encode_payload(item.raw, hash, item.compress, item.path, m_dictionary, encrypting, key);
+			continue;
+		}
+
+		const stored_location at = locate(i);
+		if (at.file->released())
+		{
+			// An earlier save had to close this file (see save() in archive.h). The payload is still
+			// here for an open()ed archive; an edit()ed one has nothing left to write.
+			if (!record.has_raw)
+			{
+				throw std::runtime_error(std::format(
+					"hba: cannot save {}: its payload is in {}, which this archive no longer holds open; "
+					"open the archive again",
+					item.path, at.file->path().string()));
+			}
+			p = encode_payload(item.raw, record.content_hash, item.compress, item.path, m_dictionary, encrypting, key);
+			continue;
+		}
+
+		const bool was_encrypted = (record.flags & entry_flag_encrypted) != 0;
+		const bool dictionary_stale = (record.flags & entry_flag_dict) != 0 && dictionary_changed;
+		if (record.reencode || dictionary_stale)
+		{
+			// An explicit recompress follows the entry's compress choice; an entry forced here by its
+			// dictionary was compressed, and stays compressed.
+			const bool compress = record.reencode ? item.compress : true;
+			if (record.has_raw)
+			{
+				p = encode_payload(item.raw, record.content_hash, compress, item.path, m_dictionary, encrypting, key);
+			}
+			else
+			{
+				std::vector<std::uint8_t> raw;
+				try
+				{
+					raw = decode_stored(i, true);
+				}
+				catch (const std::runtime_error& error)
+				{
+					failures.emplace_back(i, error.what());
+					continue;
+				}
+				p = encode_payload(raw, record.content_hash, compress, item.path, m_dictionary, encrypting, key);
+			}
+			continue;
+		}
+
+		p.flags = record.flags;
+		p.nonce = record.nonce;
+		p.raw_size = record.raw_size;
+		p.hash = record.content_hash;
+		const bool path_changed = !record.stored_path.empty();
+		if (was_encrypted == encrypting && (!encrypting || (!key_changed && !path_changed)))
+		{
+			p.source = at.file;
+			p.source_offset = at.offset;
+			p.stored_size = record.stored_size;
+			if (!record.has_raw) // open() decoded and verified this blob, and the held file cannot change
+			{
+				unverified.push_back(i);
+			}
+			continue;
+		}
+
+		// Re-seal: the stored blob minus its old encryption, plus the new one. The compressed form is
+		// kept (the new blob is never built from decompressed bytes), so a blob stored raw stays raw.
+		std::vector<std::uint8_t> stage = read_stored(i);
+		try
+		{
+			const std::string& stored_path = path_on_disk(i);
+			if (was_encrypted)
+			{
+				const std::vector<std::uint8_t> aad = build_entry_aad(stored_path, record.content_hash);
+				try
+				{
+					const detail::phase_timer timer(detail::phase::decrypt, stage.size());
+					stage = aead_decrypt(m_key, record.nonce, stage, aad);
+				}
+				catch (const std::runtime_error& error)
+				{
+					throw std::runtime_error(std::format("{} for {}", error.what(), stored_path));
+				}
+			}
+			if (!record.has_raw)
+			{
+				// The rest of the read pipeline, on a copy that is then dropped: this blob is carried
+				// into the new files too, so it is verified like a copied one.
+				(void)decode_entry(stage, stored_path, stored_path,
+				                   static_cast<std::uint16_t>(record.flags & ~entry_flag_encrypted), {},
+				                   record.content_hash, record.raw_size, stored_dictionary(), {});
+			}
+		}
+		catch (const std::runtime_error& error)
+		{
+			failures.emplace_back(i, error.what());
+			continue;
+		}
+		p.flags = static_cast<std::uint16_t>(record.flags & ~entry_flag_encrypted);
+		p.nonce = {};
+		seal_blob(p, std::move(stage), item.path, encrypting, key);
+	}
+
+	// The check of the copied blobs (spec sect. 8, "Unchanged entries"). It runs here, before any
+	// ".tmp" exists, so a refused save has written nothing and every final file is as it was. The
+	// price is one more read of the copied bytes, from files this archive holds without write
+	// sharing: the bytes checked are the bytes copied. Entries are named by the path they have on
+	// disk, which is the one a later remove of them needs.
+	std::ranges::move(failing_blobs(unverified), std::back_inserter(failures));
+	if (!failures.empty())
+	{
+		std::ranges::sort(failures, [this](const auto& a, const auto& b)
+		{
+			return path_on_disk(a.first) < path_on_disk(b.first);
+		});
+		std::string lines;
+		for (const auto& [index, cause] : failures)
+		{
+			lines += std::format("\n  {}: {}", path_on_disk(index), cause);
+		}
+		throw std::runtime_error(std::format(
+			"hba: the save is refused: {} of {} entries failed verification, and nothing was changed:{}\n"
+			"remove or replace {} to make the archive saveable",
+			failures.size(), count, lines, failures.size() == 1 ? "it" : "them (all in one save)"));
+	}
 
 	// Pass 1: logical data layout (contiguous across all volumes, each blob 16-byte aligned).
 	std::vector<std::uint64_t> data_offsets(count);
@@ -827,7 +1023,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 	for (std::size_t i = 0; i < count; ++i)
 	{
 		data_offsets[i] = cursor;
-		cursor = align_up(cursor + prep[i].blob.size(), data_alignment);
+		cursor = align_up(cursor + prep[i].stored_size, data_alignment);
 	}
 	const std::uint64_t data_end = cursor;
 	const std::uint64_t data_used = data_end - first_data_offset;
@@ -836,6 +1032,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 	const std::vector<std::uint8_t> dict_section = build_dict_section(m_dictionary, encrypting, key);
 	const std::uint64_t dict_stored = dict_section.size();
 
+	std::optional<detail::phase_timer> assemble_timer(std::in_place, detail::phase::assemble);
 	byte_writer meta_writer;
 	std::vector<std::uint32_t> meta_offsets(count, 0);
 	std::vector<std::uint32_t> meta_sizes(count, 0);
@@ -887,7 +1084,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 		const bool first_in_vol = (data_offsets[i] == vol_start_logical);
 		const std::int64_t pos_in_vol =
 			static_cast<std::int64_t>(data_offsets[i]) - static_cast<std::int64_t>(vol_start_logical);
-		const std::int64_t blob_end = pos_in_vol + static_cast<std::int64_t>(prep[i].blob.size());
+		const std::int64_t blob_end = pos_in_vol + static_cast<std::int64_t>(prep[i].stored_size);
 		const std::int64_t cap =
 			(current_vol == 0) ? primary_data_cap : static_cast<std::int64_t>(part_max_bytes);
 		if (!first_in_vol && blob_end > cap)
@@ -937,7 +1134,7 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 		index_writer.put_bytes(prep[i].hash);
 		index_writer.put_u64(hash_name(item.path));
 		index_writer.put_u64(data_offsets[i]);
-		index_writer.put_u64(prep[i].blob.size());
+		index_writer.put_u64(prep[i].stored_size);
 		index_writer.put_u64(prep[i].raw_size);
 		index_writer.put_u32(path_offsets[i]);
 		index_writer.put_u16(path_lengths[i]);
@@ -965,10 +1162,11 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 		hashtable_writer.put_u32(slot_value);
 	}
 
-	// Assemble the PRIMARY file: header + volume-0 data + trailer + parts table + footer.
-	byte_writer file;
-	file.put_bytes(magic);
-	file.put_u16(format_version_minor);
+	// The PRIMARY file is header + volume-0 data + trailer + parts table + footer. The header and
+	// everything after the data are built in memory; the data in between is written blob by blob.
+	byte_writer head;
+	head.put_bytes(magic);
+	head.put_u16(format_version_minor);
 	std::uint16_t header_flags = 0;
 	if (dict_stored != 0)
 	{
@@ -978,62 +1176,94 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 	{
 		header_flags |= header_flag_any_encrypted;
 	}
-	file.put_u16(header_flags);
-	file.put_bytes(m_uuid);
-	file.put_u32(static_cast<std::uint32_t>(m_encryption));
-	file.put_u32(static_cast<std::uint32_t>(kdf_algo::none));
-	file.put_u64(first_data_offset);
-	file.put_u64(data_used); // total LOGICAL data across all volumes
-	file.put_u64(dict_stored != 0 ? dict_abs : 0);
-	file.put_u64(dict_stored);
-	file.put_u64(meta_abs);
-	file.put_u64(meta_writer.size());
-	file.put_u64(path_abs);
-	file.put_u64(path_writer.size());
-	file.put_u64(index_abs);
-	file.put_u64(index_size);
-	file.put_u64(hashtable_abs);
-	file.put_u32(static_cast<std::uint32_t>(count));
-	file.put_u32(slots);
-	if (file.size() != header_size)
+	head.put_u16(header_flags);
+	head.put_bytes(m_uuid);
+	head.put_u32(static_cast<std::uint32_t>(m_encryption));
+	head.put_u32(static_cast<std::uint32_t>(kdf_algo::none));
+	head.put_u64(first_data_offset);
+	head.put_u64(data_used); // total LOGICAL data across all volumes
+	head.put_u64(dict_stored != 0 ? dict_abs : 0);
+	head.put_u64(dict_stored);
+	head.put_u64(meta_abs);
+	head.put_u64(meta_writer.size());
+	head.put_u64(path_abs);
+	head.put_u64(path_writer.size());
+	head.put_u64(index_abs);
+	head.put_u64(index_size);
+	head.put_u64(hashtable_abs);
+	head.put_u32(static_cast<std::uint32_t>(count));
+	head.put_u32(slots);
+	if (head.size() != header_size)
 	{
 		throw std::runtime_error("hba: internal header size mismatch");
 	}
 
-	for (std::size_t i = 0; i < count; ++i)
-	{
-		if (data_offsets[i] >= primary_data_end)
-		{
-			break; // the rest live in sidecars
-		}
-		file.pad_until(data_offsets[i]);
-		file.put_bytes(prep[i].blob);
-	}
-	file.pad_until(primary_data_end);
-
-	file.put_bytes(dict_section);
-	file.put_bytes(meta_writer.data());
-	file.put_bytes(path_writer.data());
-	file.put_bytes(index_writer.data());
-	file.put_bytes(hashtable_writer.data());
-	file.put_bytes(parts_writer.data());
-	if (file.size() != footer_abs)
+	// The trailer starts where volume-0 data ends (dict_abs == meta_abs without a dictionary).
+	const std::uint64_t trailer_offset = primary_data_end;
+	byte_writer tail;
+	tail.put_bytes(dict_section);
+	tail.put_bytes(meta_writer.data());
+	tail.put_bytes(path_writer.data());
+	tail.put_bytes(index_writer.data());
+	tail.put_bytes(hashtable_writer.data());
+	tail.put_bytes(parts_writer.data());
+	if (trailer_offset + tail.size() != footer_abs)
 	{
 		throw std::runtime_error("hba: internal trailer layout mismatch");
 	}
+	const content_digest trailer_hash = hash_content(tail.data());
+	tail.put_u64(trailer_offset);
+	tail.put_bytes(trailer_hash);
+	tail.put_u32(static_cast<std::uint32_t>(parts_len)); // footer reserved := parts-table length
+	tail.put_bytes(magic);
+	assemble_timer.reset();
 
-	const std::uint64_t trailer_offset = (dict_stored != 0) ? dict_abs : meta_abs;
-	const content_digest trailer_hash = hash_content(
-		std::span<const std::uint8_t>(file.data().data() + trailer_offset,
-		                              static_cast<std::size_t>(footer_abs - trailer_offset)));
-	file.put_u64(trailer_offset);
-	file.put_bytes(trailer_hash);
-	file.put_u32(static_cast<std::uint32_t>(parts_len)); // footer reserved := parts-table length
-	file.put_bytes(magic);
+	// The blobs of the volume [volume_start, volume_end) as file segments; base is the logical
+	// offset that sits at the file's offset 0.
+	const auto add_blob_segments = [&](std::vector<detail::file_segment>& segments, std::uint64_t volume_start,
+	                                   std::uint64_t volume_end, std::uint64_t base)
+	{
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			if (data_offsets[i] < volume_start || data_offsets[i] >= volume_end || prep[i].stored_size == 0)
+			{
+				continue;
+			}
+			detail::file_segment segment;
+			segment.offset = data_offsets[i] - base;
+			segment.size = prep[i].stored_size;
+			if (prep[i].source != nullptr)
+			{
+				segment.source = prep[i].source;
+				segment.source_offset = prep[i].source_offset;
+			}
+			else
+			{
+				segment.bytes = prep[i].blob;
+			}
+			segments.push_back(segment);
+		}
+	};
+
+	// Where the file system cannot replace an open file, the swap first closes this archive's own
+	// handles on the file it replaces (they are no longer needed: every volume is written and
+	// proven by then). See save() in archive.h for what that leaves of the archive object.
+	const auto release_held = [this](const std::filesystem::path& target)
+	{
+		for (const volume_ref& volume : m_volumes)
+		{
+			std::error_code ec;
+			if (!volume.file->released() && std::filesystem::equivalent(volume.file->path(), target, ec))
+			{
+				volume.file->release();
+			}
+		}
+	};
 
 	// Two-phase save (spec sect. 8, "Saving"): every volume is first written in full to a sibling
-	// "<file>.tmp", flushed to the device and re-read against the bytes in memory
-	// (detail::write_durable). Only when all of them are proven is each swapped over its final
+	// "<file>.tmp", flushed to the device and re-read against the bytes it was given: those in
+	// memory, and for a copied blob a second read of its source (detail::write_durable). Only when
+	// all of them are proven is each swapped over its final
 	// name by one atomic rename (detail::swap_durable). An existing file is never written in
 	// place, so each final path holds either its complete old contents or its complete new ones.
 	//
@@ -1065,27 +1295,24 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 	};
 	try
 	{
-		detail::write_durable(temps.back(), file.data());
+		{
+			std::vector<detail::file_segment> segments;
+			segments.push_back({0, head.size(), head.data()});
+			add_blob_segments(segments, first_data_offset, primary_data_end, 0);
+			segments.push_back({trailer_offset, tail.size(), tail.data()});
+			detail::write_durable(temps.back(), segments, trailer_offset + tail.size());
+		}
 
 		// Sidecar data files: <path>p1, <path>p2, ...
 		std::uint64_t sidecar_start = ends[0];
 		for (std::size_t v = 1; v < volume_count; ++v)
 		{
-			byte_writer sidecar;
-			for (std::size_t i = 0; i < count; ++i)
-			{
-				if (data_offsets[i] < sidecar_start || data_offsets[i] >= ends[v])
-				{
-					continue;
-				}
-				sidecar.pad_until(data_offsets[i] - sidecar_start);
-				sidecar.put_bytes(prep[i].blob);
-			}
-			sidecar.pad_until(ends[v] - sidecar_start);
+			std::vector<detail::file_segment> segments;
+			add_blob_segments(segments, sidecar_start, ends[v], sidecar_start);
 			const std::filesystem::path sidecar_file = sidecar_path(path, static_cast<int>(v));
 			written.push_back(sidecar_file);
 			temps.push_back(detail::temp_path_for(sidecar_file));
-			detail::write_durable(temps.back(), sidecar.data());
+			detail::write_durable(temps.back(), segments, ends[v] - sidecar_start);
 			sidecar_start = ends[v];
 		}
 
@@ -1095,7 +1322,8 @@ std::vector<std::filesystem::path> archive::save_split(const std::filesystem::pa
 			{
 				detail::test_pause_between_swaps();
 			}
-			detail::swap_durable(temps[swapped], written[swapped]);
+			const std::filesystem::path& target = written[swapped];
+			detail::swap_durable(temps[swapped], target, [&] { release_held(target); });
 		}
 	}
 	catch (const std::exception& error)
@@ -1160,215 +1388,40 @@ void archive::save(const std::filesystem::path& path, std::span<const std::uint8
 
 archive archive::open(const std::filesystem::path& path, std::span<const std::uint8_t> key)
 {
-	const std::vector<std::uint8_t> bytes = read_whole_file(path);
-	if (bytes.size() < header_size + footer_size)
+	// The directory is read as a mount reads it (one snapshot of the set, files held open), then
+	// every payload is decoded into memory. decode_stored reverses the on-disk pipeline and checks
+	// content_hash (spec sect. 4), so one bad entry fails the whole open. The stored blobs are not
+	// kept in memory: a save copies them from the held files.
+	archive result = mount_retrying(path, key);
+	result.m_mounted = false;
+	for (std::size_t i = 0; i < result.m_entries.size(); ++i)
 	{
-		throw std::runtime_error("hba: file too small to be an archive");
+		result.m_entries[i].raw = result.decode_stored(i);
+		result.m_records[i].has_raw = true;
 	}
+	return result;
+}
 
-	const std::span<const std::uint8_t> all(bytes);
-	const header_fields h = parse_header(all.first(header_size));
-
-	archive result;
-	result.m_uuid = h.uuid;
-	result.m_encryption = h.encryption;
-	const std::uint64_t dict_offset = h.dict_offset;
-	const std::uint64_t dict_size = h.dict_size;
-	const std::uint64_t meta_abs = h.meta_offset;
-	const std::uint64_t path_abs = h.pathblob_offset;
-	const std::uint32_t entry_count = h.entry_count;
-
-	const bool encrypted = (result.m_encryption != encryption_algo::none);
-	if (encrypted && key.size() != aead_key_size)
-	{
-		throw std::runtime_error("hba: this archive is encrypted; a 32-byte key is required to open it");
-	}
-
-	// Check the header against the footer (spec sect. 10), then the trailer against the footer
-	// hash, before trusting any offsets.
-	const footer_fields f = parse_footer(all.last(footer_size));
-	validate_header(h, f, bytes.size());
-	const std::uint64_t trailer_offset = f.trailer_offset;
-	const std::uint32_t parts_len = f.parts_len;
-	const content_digest actual_trailer_hash = hash_content(std::span<const std::uint8_t>(
-		bytes.data() + trailer_offset,
-		static_cast<std::size_t>((bytes.size() - footer_size) - trailer_offset)));
-	if (actual_trailer_hash != f.trailer_hash)
-	{
-		throw std::runtime_error("hba: trailer hash mismatch (corrupt archive)");
-	}
-
-	// Decode the shared dictionary (first trailer section) if present.
-	if (dict_offset != 0 && dict_size != 0)
-	{
-		const std::span<const std::uint8_t> dict_bytes(bytes.data() + dict_offset,
-		                                               static_cast<std::size_t>(dict_size));
-		if (encrypted)
-		{
-			if (dict_bytes.size() < aead_nonce_size + aead_tag_size)
-			{
-				throw std::runtime_error("hba: dictionary section too small to be encrypted");
-			}
-			const std::span<const std::uint8_t> dnonce = dict_bytes.subspan(0, aead_nonce_size);
-			const std::span<const std::uint8_t> ciphertext = dict_bytes.subspan(aead_nonce_size);
-			result.m_dictionary = aead_decrypt(key, dnonce, ciphertext, dict_aad_span());
-		}
-		else
-		{
-			result.m_dictionary.assign(dict_bytes.begin(), dict_bytes.end());
-		}
-	}
-
-	// Read the index records.
-	byte_reader reader(bytes);
-	reader.seek(h.index_offset);
-	const std::vector<raw_record> records = read_records(reader, entry_count);
-
-	// Build the volume map: where each LOGICAL data offset physically lives. A single-file
-	// archive is one volume (the primary). A spanned archive (footer parts_len != 0) keeps its
-	// first data volume in the primary and the rest in sidecar files that MUST all be present.
-	std::vector<std::vector<std::uint8_t>> sidecar_buffers;
-	std::vector<const std::vector<std::uint8_t>*> vol_source;
-	std::vector<std::uint64_t> vol_start;
-	std::vector<std::uint64_t> vol_base;
-	std::vector<std::uint64_t> vol_len;
-	vol_source.push_back(&bytes);
-	vol_start.push_back(h.data_offset);
-	vol_base.push_back(h.data_offset);
-	vol_len.push_back(trailer_offset - h.data_offset); // volume 0 ends where the trailer starts
-	if (parts_len != 0)
-	{
-		const std::size_t parts_abs = (bytes.size() - footer_size) - parts_len; // >= trailer_offset (validated)
-		byte_reader parts_reader(bytes);
-		parts_reader.seek(parts_abs);
-		const std::uint16_t parts_version = parts_reader.get_u16();
-		if (parts_version != 1)
-		{
-			throw std::runtime_error(
-				std::format("hba: unsupported spanned parts table version {}", parts_version));
-		}
-		const std::uint16_t sidecar_count = parts_reader.get_u16();
-		result.m_spanned = true;
-		result.m_part_size_bytes = parts_reader.get_u32();
-		std::vector<std::uint64_t> sidecar_lengths(sidecar_count);
-		for (std::uint16_t k = 0; k < sidecar_count; ++k)
-		{
-			sidecar_lengths[k] = parts_reader.get_u64();
-		}
-		const std::uint64_t c0 = trailer_offset - h.data_offset; // primary (volume 0) data length
-		validate_spanned_length(h, c0, sidecar_lengths);
-
-		std::uint64_t logical = trailer_offset; // == data_offset + c0
-		sidecar_buffers.reserve(sidecar_count); // stable addresses for vol_source pointers
-		for (std::uint16_t k = 0; k < sidecar_count; ++k)
-		{
-			const std::filesystem::path sidecar = sidecar_path(path, k + 1);
-			std::error_code ec;
-			if (!std::filesystem::exists(sidecar, ec))
-			{
-				throw std::runtime_error(std::format(
-					"hba: archive is split but data part '{}' is missing - all .hbapN parts must sit alongside the .hba",
-					sidecar.filename().string()));
-			}
-			std::vector<std::uint8_t> sidecar_bytes = read_whole_file(sidecar);
-			if (sidecar_bytes.size() != sidecar_lengths[k])
-			{
-				throw std::runtime_error(std::format(
-					"hba: data part '{}' is the wrong size (expected {}, found {}) - the archive is corrupt or incomplete",
-					sidecar.filename().string(), sidecar_lengths[k], sidecar_bytes.size()));
-			}
-			sidecar_buffers.push_back(std::move(sidecar_bytes));
-			vol_source.push_back(&sidecar_buffers.back());
-			vol_start.push_back(logical);
-			vol_base.push_back(0);
-			vol_len.push_back(sidecar_lengths[k]);
-			logical += sidecar_lengths[k];
-		}
-	}
-
-	// Maps a logical data offset to the volume holding it: the highest volume whose start is <=
-	// the offset (volume 0 when below every start, which the extent check then rejects).
-	const auto volume_of = [&](std::uint64_t logical_offset) -> std::size_t
-	{
-		for (std::size_t v = vol_start.size(); v-- > 0;)
-		{
-			if (logical_offset >= vol_start[v])
-			{
-				return v;
-			}
-		}
-		return 0;
-	};
-
-	// Reconstruct entries.
-	result.m_entries.reserve(entry_count);
-	for (const raw_record& record : records)
-	{
-		entry item;
-		byte_reader path_reader(bytes);
-		path_reader.seek(path_abs + record.path_offset);
-		item.path = path_reader.get_text(record.path_length);
-
-		const auto type = static_cast<entry_type>(record.type);
-		if (record.meta_size > 0 && type != entry_type::data)
-		{
-			byte_reader meta_reader(bytes);
-			meta_reader.seek(meta_abs + record.meta_offset);
-			item.meta = parse_meta(meta_reader, type);
-		}
-		else
-		{
-			// Ensure the variant alternative matches the on-disk type even with empty meta.
-			switch (type)
-			{
-			case entry_type::data:
-				item.meta = std::monostate{};
-				break;
-			case entry_type::image:
-				item.meta = image_meta{};
-				break;
-			case entry_type::spritesheet:
-				item.meta = spritesheet_meta{};
-				break;
-			case entry_type::audio:
-				item.meta = audio_meta{};
-				break;
-			default:
-				throw std::runtime_error("hba: unknown entry type on disk");
-			}
-		}
-
-		const std::size_t v = volume_of(record.data_offset);
-		require_blob_in_volume(item.path, record.data_offset, record.stored_size, vol_start[v], vol_len[v]);
-		byte_reader data_reader(*vol_source[v]);
-		data_reader.seek(static_cast<std::size_t>(vol_base[v] + (record.data_offset - vol_start[v])));
-		const auto payload = data_reader.get_bytes(static_cast<std::size_t>(record.stored_size));
-
-		// Reverse the on-disk pipeline (decrypt, then decompress) and verify content_hash.
-		item.raw = decode_entry(std::vector<std::uint8_t>(payload.begin(), payload.end()), item.path,
-		                        record.entry_flags, record.nonce, record.content_hash, record.raw_size,
-		                        result.m_dictionary, key);
-		item.content_hash = record.content_hash;
-		item.compress = (type != entry_type::audio);
-		item.stored_size = record.stored_size;
-		item.on_disk_flags = record.entry_flags;
-		item.raw_size = record.raw_size;
-
-		result.m_entries.push_back(std::move(item));
-	}
-
-	result.rebuild_index();
+archive archive::edit(const std::filesystem::path& path, std::span<const std::uint8_t> key)
+{
+	archive result = mount_retrying(path, key);
+	result.m_mounted = false;
 	return result;
 }
 
 archive archive::mount(const std::filesystem::path& path, std::span<const std::uint8_t> key)
 {
+	return mount_retrying(path, key);
+}
+
+archive archive::mount_retrying(const std::filesystem::path& path, std::span<const std::uint8_t> key)
+{
 	// A save of a spanned set swaps its files one at a time (spec sect. 8, "Saving"), so a save
-	// that lands while this mount is opening the primary and then each sidecar can hand it old and
-	// new volumes. mount_once reports that as set_changed: a volume whose name no longer holds the
-	// file it opened, or a sidecar missing or of the wrong length. A save in progress settles within
+	// that lands while this is opening the primary and then each sidecar can hand it old and new
+	// volumes. mount_once reports that as set_changed: a volume whose name no longer holds the file
+	// it opened, or a sidecar missing or of the wrong length. A save in progress settles within
 	// milliseconds, so those are retried; what persists is a genuinely incomplete set and fails with
-	// its own message. A mount never proceeds on a mixed set.
+	// its own message. A read never proceeds on a mixed set.
 	const auto sidecar_of = [&path](int k) { return sidecar_path(path, k); };
 	for (int attempt = 1;; ++attempt)
 	{
@@ -1391,9 +1444,9 @@ archive archive::mount_once(const std::filesystem::path& path,
                             const std::function<std::filesystem::path(int)>& sidecar_of,
                             std::span<const std::uint8_t> key)
 {
-	// Every volume is opened once and held for the mount's lifetime, so the mount reads one
-	// snapshot even after the files are replaced by name (detail::mounted_file, HBA-0026).
-	auto primary = std::make_shared<const detail::mounted_file>(path);
+	// Every volume is opened once and held for the archive's lifetime, so it reads one snapshot
+	// even after the files are replaced by name (detail::mounted_file, HBA-0026).
+	auto primary = std::make_shared<detail::mounted_file>(path);
 	const std::uint64_t file_size = primary->size();
 	if (file_size < header_size + footer_size)
 	{
@@ -1507,7 +1560,7 @@ archive archive::mount_once(const std::filesystem::path& path,
 					"hba: archive is split but data part '{}' is missing - all .hbapN parts must sit alongside the .hba",
 					sidecar.filename().string()));
 			}
-			auto sidecar_file = std::make_shared<const detail::mounted_file>(sidecar);
+			auto sidecar_file = std::make_shared<detail::mounted_file>(sidecar);
 			if (sidecar_file->size() != sidecar_len)
 			{
 				throw set_changed(std::format(
@@ -1564,6 +1617,7 @@ archive archive::mount_once(const std::filesystem::path& path,
 		// item.raw stays empty - materialize() reads and decodes it on demand.
 
 		lazy_record lazy;
+		lazy.on_disk = true;
 		lazy.data_offset = record.data_offset;
 		lazy.stored_size = record.stored_size;
 		lazy.raw_size = record.raw_size;
@@ -1588,11 +1642,24 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 	{
 		return {};
 	}
-	if (!m_mounted)
-	{
-		return m_entries[it->second].raw; // open() verified it; there are no disk records to read
-	}
 	const lazy_record& record = m_records[it->second];
+	if (record.has_raw || !record.on_disk)
+	{
+		return m_entries[it->second].raw; // verified by open(), or added in memory: nothing to read
+	}
+	return decode_stored(it->second);
+}
+
+archive::lazy_record archive::in_memory_record()
+{
+	lazy_record record;
+	record.has_raw = true;
+	return record;
+}
+
+archive::stored_location archive::locate(std::size_t index) const
+{
+	const lazy_record& record = m_records[index];
 
 	// Resolve the volume holding this logical offset (highest volume start <= the offset).
 	const volume_ref* volume = &m_volumes.front();
@@ -1604,16 +1671,156 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 			break;
 		}
 	}
-	require_blob_in_volume(path, record.data_offset, record.stored_size, volume->logical_start, volume->byte_len);
-	const std::uint64_t physical = volume->phys_base + (record.data_offset - volume->logical_start);
+	require_blob_in_volume(m_entries[index].path, record.data_offset, record.stored_size, volume->logical_start,
+	                       volume->byte_len);
+	return {volume->file.get(), volume->phys_base + (record.data_offset - volume->logical_start)};
+}
 
-	// Read through the handle the mount holds, not by name: the bytes come from the file this
-	// mount's index describes, even when the name has since been given to a newer save.
-	std::vector<std::uint8_t> stage(static_cast<std::size_t>(record.stored_size));
-	volume->file->read_at(physical, stage);
+std::vector<std::uint8_t> archive::read_stored(std::size_t index) const
+{
+	// Read through the handle the archive holds, not by name: the bytes come from the file its
+	// index describes, even when the name has since been given to a newer save.
+	const stored_location at = locate(index);
+	std::vector<std::uint8_t> stage(static_cast<std::size_t>(m_records[index].stored_size));
+	at.file->read_at(at.offset, stage);
+	return stage;
+}
 
-	return decode_entry(std::move(stage), path, record.flags, record.nonce, record.content_hash,
-	                    record.raw_size, m_dictionary, m_key);
+std::vector<std::uint8_t> archive::decode_stored(std::size_t index, bool name_as_stored) const
+{
+	const lazy_record& record = m_records[index];
+	const std::string& stored_path = path_on_disk(index);
+	return decode_entry(read_stored(index), name_as_stored ? stored_path : m_entries[index].path, stored_path,
+	                    record.flags, record.nonce, record.content_hash, record.raw_size, stored_dictionary(),
+	                    m_key);
+}
+
+std::vector<std::pair<std::size_t, std::string>> archive::failing_blobs(std::span<const std::size_t> indices) const
+{
+	// Two entries may share one stored blob (same offset, sizes, flags and content hash; never an
+	// encrypted one, whose AAD binds its path). It is checked once, under the first of them.
+	std::vector<std::size_t> unique;                        // entry indices to decode
+	std::vector<std::pair<std::size_t, std::size_t>> twins; // entry index, its blob's slot in unique
+	std::unordered_map<std::uint64_t, std::size_t> slot_of; // data_offset -> slot in unique
+	std::uint64_t raw_bytes = 0;
+	for (const std::size_t index : indices)
+	{
+		const lazy_record& record = m_records[index];
+		if ((record.flags & entry_flag_encrypted) == 0 && record.stored_size != 0)
+		{
+			const auto [it, inserted] = slot_of.try_emplace(record.data_offset, unique.size());
+			if (!inserted)
+			{
+				const lazy_record& first = m_records[unique[it->second]];
+				if (first.stored_size == record.stored_size && first.raw_size == record.raw_size &&
+				    first.flags == record.flags && first.content_hash == record.content_hash)
+				{
+					twins.emplace_back(index, it->second);
+					continue;
+				}
+			}
+		}
+		unique.push_back(index);
+		raw_bytes += record.raw_size;
+	}
+	std::vector<std::pair<std::size_t, std::string>> failures;
+	if (unique.empty())
+	{
+		return failures;
+	}
+
+	// Each worker takes the next entry, reads its blob, runs it through the read pipeline
+	// (decode_stored: decrypt, decompress, content hash) and drops the decoded bytes, so a worker
+	// holds one entry at a time. A failed check is recorded against its entry and the pass goes on;
+	// anything else (out of memory) stops the pass and is thrown from here.
+	const detail::phase_timer timer(detail::phase::verify, raw_bytes);
+	const auto check = [this](std::size_t index) -> std::string
+	{
+		try
+		{
+			(void)decode_stored(index, true);
+			return {};
+		}
+		catch (const std::runtime_error& error)
+		{
+			const std::string cause = error.what();
+			return cause.empty() ? std::string("hba: unreadable entry") : cause;
+		}
+	};
+	std::vector<std::string> causes(unique.size()); // by slot; empty = verified
+	std::atomic<std::size_t> next{0};
+	std::mutex fault_mutex;
+	std::exception_ptr fault;
+	const auto work = [&]
+	{
+		const detail::phase_timing_pause pause;
+		try
+		{
+			for (std::size_t slot = next.fetch_add(1); slot < unique.size(); slot = next.fetch_add(1))
+			{
+				causes[slot] = check(unique[slot]);
+			}
+		}
+		catch (...)
+		{
+			next.store(unique.size());
+			const std::lock_guard lock(fault_mutex);
+			if (!fault)
+			{
+				fault = std::current_exception();
+			}
+		}
+	};
+	{
+		const unsigned hardware = std::max(1u, std::thread::hardware_concurrency());
+		const std::size_t workers = std::min<std::size_t>(std::min(hardware, verify_threads_max), unique.size());
+		std::vector<std::jthread> threads; // joined at the end of this block
+		threads.reserve(workers);
+		for (std::size_t w = 1; w < workers; ++w)
+		{
+			try
+			{
+				threads.emplace_back(work);
+			}
+			catch (const std::system_error&)
+			{
+				break; // no more threads to be had: those running, and this one, do the work
+			}
+		}
+		work();
+	}
+	if (fault)
+	{
+		std::rethrow_exception(fault);
+	}
+
+	std::vector<bool> twin_failed(twins.size(), false);
+	for (std::size_t slot = 0; slot < unique.size(); ++slot)
+	{
+		if (causes[slot].empty())
+		{
+			continue;
+		}
+		for (std::size_t t = 0; t < twins.size(); ++t)
+		{
+			twin_failed[t] = twin_failed[t] || twins[t].second == slot;
+		}
+		failures.emplace_back(unique[slot], std::move(causes[slot]));
+	}
+	// An entry sharing a blob that failed fails too; decoding it again words the cause for its path.
+	const detail::phase_timing_pause pause;
+	for (std::size_t t = 0; t < twins.size(); ++t)
+	{
+		if (twin_failed[t])
+		{
+			std::string cause = check(twins[t].first);
+			if (!cause.empty())
+			{
+				failures.emplace_back(twins[t].first, std::move(cause));
+			}
+		}
+	}
+	return failures;
 }
 
 namespace

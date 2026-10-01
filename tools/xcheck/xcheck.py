@@ -554,6 +554,52 @@ def expect_failure(report, name, reader, args, key=None, words=(), mem_mb=None):
     return rc, out, err
 
 
+def blob_map(archive):
+    """{path: (entry_flags, stored_size, sha256 of the stored blob)} of a file or spanned set."""
+    primary = archive.read_bytes()
+    cache = {archive: primary}
+    blobs = {}
+    for path, offset, stored, flags in parse_index(primary):
+        digest = sha256(b"")
+        if stored:
+            target, physical = locate(archive, offset)
+            if target not in cache:
+                cache[target] = target.read_bytes()
+            digest = sha256(cache[target][physical:physical + stored])
+        blobs[path] = (flags, stored, digest)
+    return blobs
+
+
+def moved_path(path):
+    if path == MOVE_FROM or path.startswith(MOVE_FROM + "/"):
+        return MOVE_TO + path[len(MOVE_FROM):]
+    return path
+
+
+def check_blobs_kept(report, label, before, after, moved, encrypted):
+    """Spec sect. 8, "Unchanged entries": a save copies the stored blob of every entry it
+    did not change. With `moved`, paths were renamed; an encrypted moved entry is encrypted
+    again (new bytes, same flags and size), everything else keeps its exact bytes."""
+    changed, not_refreshed = [], []
+    for old_path, (flags, stored, digest) in before.items():
+        new_path = moved_path(old_path) if moved else old_path
+        if new_path not in after:
+            continue  # removed by this step
+        now = after[new_path]
+        if encrypted and moved and new_path != old_path and stored:
+            if now[:2] != (flags, stored):
+                changed.append(new_path)
+            elif now[2] == digest:
+                not_refreshed.append(new_path)
+        elif now != (flags, stored, digest):
+            changed.append(new_path)
+    report.check("%s: unchanged entries keep their stored blobs" % label, not changed,
+                 "%d re-encoded, e.g. %s" % (len(changed), changed[:4]))
+    if encrypted and moved:
+        report.check("%s: moved encrypted entries are encrypted again" % label, not not_refreshed,
+                     "same ciphertext under a new path: %s" % not_refreshed[:4])
+
+
 # --- sections ----------------------------------------------------------------------------
 
 
@@ -586,9 +632,12 @@ def run_matrix(report, clis, scratch, files, inputs, mutate):
                 ("hbacli compact", clis[0], ["compact", archive]),
             ]
             for index, (step, tool, args) in enumerate(steps):
+                before = blob_map(archive)
                 rc, out, err = tool.run(*args, key=key)
                 if not report.check("%s: %s" % (label, step), rc == 0, err or out):
                     break
+                check_blobs_kept(report, "%s after %s" % (label, step), before, blob_map(archive),
+                                 step.endswith("move"), encrypted)
                 if step.endswith("add"):
                     model[LATER_PATH] = LATER_DATA
                 elif step.endswith("remove"):
@@ -745,6 +794,29 @@ def run_damage(report, clis, scratch, inputs, span_inputs, mem_mb):
                 report.check("%s: %s of the damaged set agrees across the CLIs" % (label, command),
                              docs[(clis[0].name, command)] == docs[(clis[1].name, command)])
 
+            # A save refuses to carry a corrupt entry along (spec sect. 8): it fails, names every
+            # corrupt entry and changes nothing; removing all of them in one save repairs the set.
+            later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+            later.write_bytes(LATER_DATA)
+            for tool in clis:
+                work = damaged_set(scratch, bad)
+                before = file_hashes(work.parent)
+                attempts = [("add", ["add", work, LATER_PATH, later, "--type", "data"], targets),
+                            ("remove of one corrupt entry", ["remove", work, targets[0]], targets[1:])]
+                for what, args, must_name in attempts:
+                    rc, out, err = tool.run(*args, key=key)
+                    report.check("%s: %s %s on a set with corrupt entries is refused and names them"
+                                 % (label, tool.name, what),
+                                 rc == 1 and all(p in (err + out) for p in must_name), "exit %d, %s" % (rc, err or out))
+                    report.check("%s: %s refused %s changed nothing" % (label, tool.name, what),
+                                 file_hashes(work.parent) == before, str(sorted(file_hashes(work.parent))))
+                rc, out, err = tool.run("remove", work, targets[0], targets[1], key=key)
+                report.check("%s: %s remove of both corrupt entries succeeds" % (label, tool.name), rc == 0, err or out)
+                for reader in clis:
+                    rc, doc, err = reader.json("verify", work, key=key)
+                    report.check("%s: %s verify after %s removed the corrupt entries" % (label, reader.name, tool.name),
+                                 rc == 0 and isinstance(doc, dict) and doc.get("ok") is True, "exit %d, %s" % (rc, err or doc))
+
             # Header damage and truncation: every command must refuse the set, and say why.
             cases = []
             for what, change in HEADER_DAMAGE:
@@ -848,9 +920,13 @@ def run_spanned(report, clis, scratch, files, inputs):
                 ("%s train-dict" % other.name, other, ["train-dict", archive]),
             ]
             for step, tool, args in steps:
+                before = blob_map(archive)
                 rc, out, err = tool.run(*args, key=key)
                 if not report.check("%s: %s" % (label, step), rc == 0, err or out):
                     break
+                if not step.endswith("train-dict"):  # training may re-encode with the new dictionary
+                    check_blobs_kept(report, "%s after %s" % (label, step), before, blob_map(archive),
+                                     step.endswith("move"), encrypted)
                 if step.endswith("add"):
                     model[LATER_PATH] = LATER_DATA
                 elif step.endswith("remove"):
@@ -863,7 +939,9 @@ def run_spanned(report, clis, scratch, files, inputs):
 
             # Re-split at another cap with the other CLI: the sidecar count changes, strays go.
             count_before = len(sidecars_of(archive))
+            before = blob_map(archive)
             if split(report, label, other, archive, SPAN_PART_OTHER, key):
+                check_blobs_kept(report, label + " after re-split", before, blob_map(archive), False, encrypted)
                 check_spanned(report, label + " after re-split", archive, SPAN_PART_OTHER)
                 report.check("%s: re-split changed the sidecar count (%d -> %d)"
                              % (label, count_before, len(sidecars_of(archive))),

@@ -11,6 +11,10 @@ public sealed class Entry
     public SpritesheetMeta? Sheet;
     public AudioMeta? Audio;
     public byte[] ContentHash = new byte[16];
+
+    // Whether a save may zstd-compress the payload when it encodes this entry. An entry that is
+    // unchanged since it was read is not encoded again: its stored blob is copied as it is, whatever
+    // this says (spec sect. 8). Changing it asks for the entry to be encoded again by the next save.
     public bool Compress = true;
 
     // Populated when loaded from disk (0 / unset for an in-memory entry not yet saved).
@@ -23,6 +27,7 @@ public sealed class Entry
     private byte[]? _raw;
     private Blob? _blob;
     private ulong _rawSize;
+    private bool _blobCompress; // Compress as it stood when _blob was attached
 
     public byte[] Raw
     {
@@ -60,17 +65,26 @@ public sealed class Entry
     // The on-disk blob this entry reads from; null for an entry added or edited in memory.
     internal Blob? Blob => _blob;
 
+    // True when Compress was changed after the blob was attached: the caller asks for another transform.
+    internal bool CompressChanged => _blob != null && Compress != _blobCompress;
+
     // Attaches the on-disk blob; the payload stays on disk until first accessed.
     internal void SetBlob(Blob blob, ulong rawSize)
     {
         _blob = blob;
         _rawSize = rawSize;
         _raw = null;
+        _blobCompress = Compress;
     }
 
     // Points the entry at the same content in a newly saved file. A resident payload is kept: it
     // holds the same, already verified bytes.
-    internal void Rebind(Blob blob) => _blob = blob;
+    internal void Rebind(Blob blob)
+    {
+        _blob = blob;
+        _rawSize = blob.Raw;
+        _blobCompress = Compress;
+    }
 
     // Frees the decoded bytes when they can be reloaded on demand (a lazy, unedited entry).
     // A materialized-only entry (freshly added / edited, not on disk) is left untouched.
@@ -83,6 +97,9 @@ public sealed class Entry
 // In-memory model of a .hba archive plus load/save/mutation - the C# peer of hb::hba::archive,
 // implementing the same on-disk spec (docs/hba/spec.md). save() writes a clean, dead-space-free
 // file; the transform pipeline is raw -> zstd (optional shared dictionary) -> optional AES-GCM.
+// A save runs that pipeline only for entries that changed; every other entry's stored blob is copied
+// from the files the archive holds, and checked on the way: a save that would carry a corrupt entry
+// over refuses with CorruptEntriesException and changes nothing (spec sect. 8, "Unchanged entries").
 //
 // Open reads only the header, footer and trailer (dictionary, meta, paths, index); payloads stay in
 // the file(s) and are read per entry on demand. An opened archive therefore holds a handle to each of
@@ -136,15 +153,29 @@ public sealed partial class Archive : IDisposable
 
     public void SetDictionary(byte[] dictionary) => _dictionary = dictionary;
 
+    // Trains a shared dictionary on the payloads of the entries a save may compress, reading each one
+    // (decoded and hash-checked). Corrupt entries are all collected: CorruptEntriesException names
+    // them, and the dictionary is left as it was.
     public int TrainDictionary(int capacity)
     {
         var samples = new List<byte[]>();
+        var failures = new List<(string Path, string Error)>();
         foreach (var e in _entries)
         {
-            if (e.Compress && e.Raw.Length > 0)
+            if (!e.Compress) continue;
+            try
             {
-                samples.Add(e.Raw);
+                if (e.Raw.Length > 0) samples.Add(e.Raw);
             }
+            catch (InvalidDataException ex)
+            {
+                failures.Add((e.Path, ex.Message));
+            }
+        }
+        if (failures.Count > 0)
+        {
+            failures.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
+            throw new CorruptEntriesException("cannot train a dictionary", failures);
         }
         _dictionary = Codec.TrainDictionary(samples, capacity);
         return _dictionary.Length;
@@ -307,48 +338,77 @@ public sealed partial class Archive : IDisposable
         }
     }
 
-    // Compress (optional shared dictionary) then optionally encrypt every entry, returning the
-    // on-disk blob plus its flags/nonce/raw-size/content-hash. Shared by Save and SaveSplit.
-    private (byte[][] blobs, ushort[] flags, byte[][] nonces, ulong[] rawSizes, byte[][] hashes)
-        Transform(int count, bool encrypting, byte[]? keyArr, int compressionLevel, IProgress<double>? progress)
+    // How a save writes one entry (spec sect. 8, "Unchanged entries").
+    private enum SaveKind
     {
-        var blobs = new byte[count][];
-        var flags = new ushort[count];
-        var nonces = new byte[count][];
-        var rawSizes = new ulong[count];
-        var hashes = new byte[count][];
-        for (int i = 0; i < count; i++)
+        Copy,    // unchanged: the stored blob is checked and copied as it is, with its flags, sizes, hash and nonce
+        Recrypt, // only the AEAD layer changes: checked, then encrypted again or left decrypted, compressed form kept
+        Encode,  // new or replaced content, or a transform that must change: the whole pipeline
+    }
+
+    private SaveKind PlanEntry(Entry e, bool encrypting, byte[]? keyArr, bool recompress)
+    {
+        var blob = e.Blob;
+        // No blob: added or edited in memory. A blob whose files were closed (Dispose) cannot be
+        // copied; a resident payload is then encoded as before, and one that is not fails on its read.
+        if (blob == null || blob.Volumes.IsDisposed) return SaveKind.Encode;
+        if (recompress || e.CompressChanged) return SaveKind.Encode;
+        // Compressed with a shared dictionary that was since replaced or removed.
+        if ((blob.Flags & Format.EntryFlagDict) != 0 && !blob.Dictionary.AsSpan().SequenceEqual(_dictionary))
         {
-            var e = _entries[i];
-            bool wasResident = e.IsMaterialized;
-            byte[] raw = e.Raw;
-            rawSizes[i] = (ulong)raw.Length;
-            hashes[i] = Hashing.HashContent(raw);
-            byte[] stage = raw;
-            if (e.Compress && raw.Length > 0)
-            {
-                byte[]? dict = _dictionary.Length > 0 ? _dictionary : null;
-                byte[] compressed = Codec.ZstdCompress(raw, compressionLevel, dict);
-                if (compressed.Length < raw.Length)
-                {
-                    stage = compressed;
-                    flags[i] |= Format.EntryFlagZstd;
-                    if (_dictionary.Length > 0) flags[i] |= Format.EntryFlagDict;
-                }
-            }
-            byte[] nonce = new byte[Format.AeadNonceSize];
-            if (encrypting)
-            {
-                nonce = Codec.RandomBytes(Format.AeadNonceSize);
-                stage = Codec.AeadEncrypt(keyArr!, nonce, stage, Payload.BuildEntryAad(e.Path, hashes[i]));
-                flags[i] |= Format.EntryFlagEncrypted;
-            }
-            nonces[i] = nonce;
-            blobs[i] = stage;
-            if (!wasResident) e.Unload(); // read for this save only: leave residency as it was
-            progress?.Report((i + 1) / (double)count); // compression is the bulk of save time
+            return SaveKind.Encode;
         }
-        return (blobs, flags, nonces, rawSizes, hashes);
+        bool wasEncrypted = (blob.Flags & Format.EntryFlagEncrypted) != 0;
+        if (wasEncrypted != encrypting) return SaveKind.Recrypt; // encryption turned on or off
+        // The AAD binds the path, and the tag the key (spec sect. 9).
+        if (encrypting && (e.Path != blob.StoredPath || !blob.Key.AsSpan().SequenceEqual(keyArr))) return SaveKind.Recrypt;
+        return SaveKind.Copy;
+    }
+
+    // The full pipeline for one entry: compress (optional shared dictionary) then optionally encrypt.
+    private (byte[] Stored, ushort Flags, byte[] Nonce, ulong RawSize, byte[] Hash)
+        EncodeEntry(Entry e, bool encrypting, byte[]? keyArr, int compressionLevel)
+    {
+        bool wasResident = e.IsMaterialized;
+        byte[] raw = e.Raw; // an entry on disk is read, decoded and hash-checked here (spec sect. 4)
+        byte[] hash = Hashing.HashContent(raw);
+        ushort flags = 0;
+        byte[] stage = raw;
+        if (e.Compress && raw.Length > 0)
+        {
+            byte[]? dict = _dictionary.Length > 0 ? _dictionary : null;
+            byte[] compressed = Codec.ZstdCompress(raw, compressionLevel, dict);
+            if (compressed.Length < raw.Length)
+            {
+                stage = compressed;
+                flags |= Format.EntryFlagZstd;
+                if (_dictionary.Length > 0) flags |= Format.EntryFlagDict;
+            }
+        }
+        byte[] nonce = new byte[Format.AeadNonceSize];
+        if (encrypting)
+        {
+            nonce = Codec.RandomBytes(Format.AeadNonceSize);
+            stage = Codec.AeadEncrypt(keyArr!, nonce, stage, Payload.BuildEntryAad(e.Path, hash));
+            flags |= Format.EntryFlagEncrypted;
+        }
+        if (!wasResident) e.Unload(); // read for this save only: leave residency as it was
+        return (stage, flags, nonce, (ulong)raw.Length, hash);
+    }
+
+    // Changes only the AEAD layer of a stored blob. inner is the blob with its AEAD layer taken off (its
+    // compressed form, or its raw bytes), from the check that just decoded it (Payload.DecodeStored);
+    // it is encrypted under a fresh nonce, the current key and the current path when the archive is
+    // encrypted, and written as it is when it is not. The compressed form is not encoded again.
+    private static (ArraySegment<byte> Stored, ushort Flags, byte[] Nonce) ResealEntry(Entry e, Blob blob,
+        ArraySegment<byte> inner, bool encrypting, byte[]? keyArr)
+    {
+        ushort flags = (ushort)(blob.Flags & ~Format.EntryFlagEncrypted);
+        byte[] nonce = new byte[Format.AeadNonceSize];
+        if (!encrypting) return (inner, flags, nonce);
+        nonce = Codec.RandomBytes(Format.AeadNonceSize);
+        byte[] sealedBytes = Codec.AeadEncrypt(keyArr!, nonce, inner.ToArray(), Payload.BuildEntryAad(e.Path, blob.Hash));
+        return (sealedBytes, (ushort)(flags | Format.EntryFlagEncrypted), nonce);
     }
 
     private byte[] BuildDictSection(bool encrypting, byte[]? keyArr)
@@ -371,10 +431,24 @@ public sealed partial class Archive : IDisposable
     // any stale sidecars. Returns the list of files written (primary first). The cap becomes
     // PartSizeBytes, the one later Save calls use: long.MaxValue asks for a single file (0), and a cap
     // above uint.MaxValue is kept as uint.MaxValue, which is what the parts table records.
+    //
+    // An entry unchanged since it was read (or last saved) is written by copying its stored blob, not
+    // by decoding and encoding it again (spec sect. 8): compressionLevel applies only to the entries
+    // this save encodes. recompress asks for every entry to be encoded again, at compressionLevel and
+    // with the current dictionary. progress runs from 0 to 1 by the bytes handled (an encoded byte
+    // weighing more than a copied one) and reaches 1 when every file is written, flushed and read
+    // back, just before the swaps.
+    //
+    // Every blob the save copies is checked as it is copied (decrypt, decompress, content hash; the
+    // decoded bytes are discarded). If any entry is corrupt the save refuses: it throws
+    // CorruptEntriesException naming every such entry, removes its ".tmp" files, and leaves every
+    // final file and this archive as they were. Removing or replacing all the entries it names (in
+    // one save) makes the archive saveable again; the entries a save removes or replaces are not
+    // copied, so they are not checked.
     public List<string> SaveSplit(string basePath, long partMaxBytes, ReadOnlySpan<byte> key = default,
-        int compressionLevel = Format.ZstdLevel, IProgress<double>? progress = null)
+        int compressionLevel = Format.ZstdLevel, IProgress<double>? progress = null, bool recompress = false)
     {
-        var written = SaveCore(basePath, partMaxBytes, key, compressionLevel, progress);
+        var written = SaveCore(basePath, partMaxBytes, key, compressionLevel, progress, recompress);
         PartSizeBytes = partMaxBytes == long.MaxValue ? 0 : Math.Min(partMaxBytes, uint.MaxValue);
         return written;
     }
@@ -382,8 +456,9 @@ public sealed partial class Archive : IDisposable
     // Writes the archive in the shape PartSizeBytes names: a single file when it is 0, else a spanned
     // set at that cap. An archive opened from a spanned set therefore stays spanned (spec sect. 8);
     // a save whose data all fits in the primary still writes one file (no parts table), as SaveSplit does.
+    // Unchanged entries are copied, and compressionLevel, progress and recompress mean what they do there.
     public void Save(string path, ReadOnlySpan<byte> key = default, int compressionLevel = Format.ZstdLevel,
-        IProgress<double>? progress = null)
+        IProgress<double>? progress = null, bool recompress = false)
     {
         if (_capUnknown)
         {
@@ -391,11 +466,11 @@ public sealed partial class Archive : IDisposable
                 "this archive was opened from a spanned set that records no part size (part_size_bytes 0), so a save cannot keep " +
                 "its shape; set PartSizeBytes (0 for a single file) or call SaveSplit with a cap");
         }
-        SaveCore(path, _partSizeBytes > 0 ? _partSizeBytes : long.MaxValue, key, compressionLevel, progress);
+        SaveCore(path, _partSizeBytes > 0 ? _partSizeBytes : long.MaxValue, key, compressionLevel, progress, recompress);
     }
 
     private List<string> SaveCore(string basePath, long partMaxBytes, ReadOnlySpan<byte> key,
-        int compressionLevel, IProgress<double>? progress)
+        int compressionLevel, IProgress<double>? progress, bool recompress)
     {
         int count = _entries.Count;
         bool encrypting = Encryption != EncryptionAlgo.None;
@@ -405,20 +480,29 @@ public sealed partial class Archive : IDisposable
         }
         byte[]? keyArr = encrypting ? key.ToArray() : null;
 
-        var (blobs, flags, nonces, rawSizes, hashes) = Transform(count, encrypting, keyArr, compressionLevel, progress);
-
-        // Logical data layout (contiguous across all volumes, 16-byte aligned) - identical to Save.
-        var dataOffsets = new ulong[count];
-        ulong cursor = Format.FirstDataOffset;
+        // What each entry needs, and the progress weight of it: a copied or re-encrypted byte counts
+        // once or twice, plus once for each byte its check decodes, and a byte to compress EncodeWeight
+        // times (zstd at the default level is that much slower than a copy, roughly). The last
+        // ProgressTail of the bar is the primary's flush and proof.
+        const double EncodeWeight = 16, ProgressTail = 0.05;
+        var kinds = new SaveKind[count];
+        var weights = new double[count];
+        double totalWeight = 0;
         for (int i = 0; i < count; i++)
         {
-            dataOffsets[i] = cursor;
-            cursor = AlignUp(cursor + (ulong)blobs[i].Length, Format.DataAlignment);
+            var e = _entries[i];
+            kinds[i] = PlanEntry(e, encrypting, keyArr, recompress);
+            weights[i] = kinds[i] switch
+            {
+                SaveKind.Copy => (double)e.Blob!.Stored + e.Blob.Raw,
+                SaveKind.Recrypt => 2.0 * e.Blob!.Stored + e.Blob.Raw,
+                _ => EncodeWeight * e.RawSize,
+            };
+            totalWeight += weights[i];
         }
-        ulong dataEnd = cursor;
-        ulong dataUsed = dataEnd - Format.FirstDataOffset;
 
-        // Trailer sections (their sizes do not depend on where data physically lands).
+        // Trailer sections whose sizes do not depend on where data lands (so the primary's data budget
+        // is known before the first blob is written).
         byte[] dictSection = BuildDictSection(encrypting, keyArr);
         ulong dictStored = (ulong)dictSection.Length;
 
@@ -457,137 +541,17 @@ public sealed partial class Archive : IDisposable
             throw new InvalidOperationException($"part size {partMaxBytes} is too small to hold the archive directory");
         }
 
-        // Assign blobs to volumes; a blob never straddles a volume boundary. ends[v] = logical end.
-        var ends = new List<ulong>();
-        ulong volStartLogical = Format.FirstDataOffset;
-        int currentVol = 0;
-        for (int i = 0; i < count; i++)
-        {
-            bool firstInVol = dataOffsets[i] == volStartLogical;
-            long posInVol = (long)dataOffsets[i] - (long)volStartLogical;
-            long blobEnd = posInVol + blobs[i].Length;
-            long cap = currentVol == 0 ? primaryDataCap : partMaxBytes;
-            if (!firstInVol && blobEnd > cap)
-            {
-                ends.Add(dataOffsets[i]);
-                volStartLogical = dataOffsets[i];
-                currentVol++;
-            }
-        }
-        ends.Add(dataEnd);
-        int volumeCount = ends.Count;
-        int sidecarCount = volumeCount - 1;
-
-        ulong c0 = ends[0] - Format.FirstDataOffset;
-        ulong primaryDataEnd = Format.FirstDataOffset + c0;
-
-        byte[] partsTable = Array.Empty<byte>();
-        if (sidecarCount > 0)
-        {
-            var pw = new ByteWriter();
-            pw.PutU16(1); // parts table version
-            pw.PutU16((ushort)sidecarCount);
-            pw.PutU32((uint)Math.Min(partMaxBytes, (long)uint.MaxValue));
-            ulong prevEnd = ends[0];
-            for (int v = 1; v < volumeCount; v++)
-            {
-                pw.PutU64(ends[v] - prevEnd);
-                prevEnd = ends[v];
-            }
-            partsTable = pw.ToArray();
-        }
-        ulong partsLen = (ulong)partsTable.Length;
-
-        // Trailer absolute offsets within the PRIMARY file (right after volume-0 data).
-        ulong dictAbs = primaryDataEnd;
-        ulong metaAbs = dictAbs + dictStored;
-        ulong pathAbs = metaAbs + (ulong)metaW.Length;
-        ulong indexAbs = pathAbs + (ulong)pathW.Length;
-        ulong hashtableAbs = indexAbs + indexSize;
-        ulong partsAbs = hashtableAbs + hashtableSize;
-        ulong footerAbs = partsAbs + partsLen;
-
-        var indexW = new ByteWriter();
-        for (int i = 0; i < count; i++)
-        {
-            var e = _entries[i];
-            indexW.PutBytes(hashes[i]);
-            indexW.PutU64(Hashing.HashName(e.Path));
-            indexW.PutU64(dataOffsets[i]); // LOGICAL offset, spanning volumes
-            indexW.PutU64((ulong)blobs[i].Length);
-            indexW.PutU64(rawSizes[i]);
-            indexW.PutU32(pathOff[i]);
-            indexW.PutU16(pathLen[i]);
-            indexW.PutU16((ushort)e.Type);
-            indexW.PutU16(flags[i]);
-            indexW.PutU32(metaOff[i]);
-            indexW.PutU32(metaSz[i]);
-            indexW.PutBytes(nonces[i]);
-            indexW.PutU16(0);
-        }
-
-        var table = new uint[slots];
-        Array.Fill(table, EmptySlot);
-        for (int i = 0; i < count; i++)
-        {
-            uint slot = (uint)Hashing.HashName(_entries[i].Path) & (slots - 1);
-            while (table[slot] != EmptySlot) slot = (slot + 1) & (slots - 1);
-            table[slot] = (uint)i;
-        }
-        var hashtableW = new ByteWriter();
-        foreach (uint slot in table) hashtableW.PutU32(slot);
-
-        var file = new ByteWriter();
-        file.PutBytes(Format.Magic);
-        file.PutU16(Format.VersionMinor);
-        ushort headerFlags = 0;
-        if (dictStored != 0) headerFlags |= Format.HeaderFlagHasDictionary;
-        if (encrypting) headerFlags |= Format.HeaderFlagAnyEncrypted;
-        file.PutU16(headerFlags);
-        file.PutBytes(_uuid);
-        file.PutU32((uint)Encryption);
-        file.PutU32((uint)KdfAlgo.None);
-        file.PutU64(Format.FirstDataOffset);
-        file.PutU64(dataUsed);
-        file.PutU64(dictStored != 0 ? dictAbs : 0);
-        file.PutU64(dictStored);
-        file.PutU64(metaAbs);
-        file.PutU64((ulong)metaW.Length);
-        file.PutU64(pathAbs);
-        file.PutU64((ulong)pathW.Length);
-        file.PutU64(indexAbs);
-        file.PutU64(indexSize);
-        file.PutU64(hashtableAbs);
-        file.PutU32((uint)count);
-        file.PutU32(slots);
-        if (file.Length != Format.HeaderSize) throw new InvalidOperationException("internal header size mismatch");
-
-        for (int i = 0; i < count; i++)
-        {
-            if (dataOffsets[i] >= primaryDataEnd) break; // the rest live in sidecars
-            file.PadUntil(dataOffsets[i]);
-            file.PutBytes(blobs[i]);
-        }
-        file.PadUntil(primaryDataEnd);
-
-        file.PutBytes(dictSection);
-        file.PutBytes(metaW.ToArray());
-        file.PutBytes(pathW.ToArray());
-        file.PutBytes(indexW.ToArray());
-        file.PutBytes(hashtableW.ToArray());
-        file.PutBytes(partsTable);
-        if ((ulong)file.Length != footerAbs) throw new InvalidOperationException("internal trailer layout mismatch");
-
-        ulong trailerOffset = dictStored != 0 ? dictAbs : metaAbs;
-        byte[] trailerHash = Hashing.HashContent(file.AsSpan((int)trailerOffset, (int)(footerAbs - trailerOffset)));
-        file.PutU64(trailerOffset);
-        file.PutBytes(trailerHash);
-        file.PutU32((uint)partsLen); // footer reserved := parts-table length (0 => single file)
-        file.PutBytes(Format.Magic);
+        // Index record fields, filled as each entry is written.
+        var dataOffsets = new ulong[count]; // LOGICAL: contiguous across all volumes, 16-byte aligned
+        var storedSizes = new ulong[count];
+        var flags = new ushort[count];
+        var nonces = new byte[count][];
+        var rawSizes = new ulong[count];
+        var hashes = new byte[count][];
 
         // Two-phase commit: every volume is first written to a sibling ".tmp", flushed to the device
-        // and read back, then each tmp is swapped over its final name in one replacing rename
-        // (DurableFile.Swap). Each final path therefore holds either the complete old file or the
+        // and read back (DurableFile.Writer), then each tmp is swapped over its final name in one
+        // replacing rename (DurableFile.Swap). Each final path therefore holds either the complete old file or the
         // complete new file - never a torn write, never a stale file with a touched mtime, never
         // (unlike File.Replace) a missing one.
         //
@@ -603,43 +567,251 @@ public sealed partial class Archive : IDisposable
         //   is rejected outright at open time by the parts-table length check.
         //
         // Failure handling follows the same line. Before the first swap nothing final has changed,
-        // so every ".tmp" this save created is removed. Once a swap has happened the ".tmp" files
+        // so every ".tmp" this save created is removed (a save refused for corrupt entries ends here). Once a swap has happened the ".tmp" files
         // still waiting are the only copy of the new volumes, so they are kept and the error names
         // each final file they belong to. FinishSave (the CLIs' finish-save) completes the set from
         // them once it has checked they form a verifying set; renaming each by hand does the same.
         var written = new List<string> { basePath };
         var swaps = new List<(string Final, string Tmp)> { (basePath, basePath + ".tmp") };
         int swapped = 0;
+        var ends = new List<ulong>(); // ends[v] = logical end of volume v
+        ulong footerAbs = 0;
+        DurableFile.Writer? primary = null, sidecar = null;
         try
         {
-            DurableFile.Write(basePath + ".tmp", file.ToArray());
-
-            ulong sidecarStart = ends[0];
-            for (int v = 1; v < volumeCount; v++)
+            // The data is streamed: each entry's blob goes straight to the ".tmp" of the volume it
+            // lands in, one entry in memory at a time. A blob never straddles a volume boundary, so a
+            // blob that would pass the cap opens the next volume. The primary stays open across the
+            // sidecars; its trailer, footer and (last) header follow once every offset is known.
+            //
+            // A copied blob is read once, whole, into a buffer reused across entries; those bytes
+            // are checked (the read pipeline and the content hash, spec sect. 8) and then written,
+            // so what was checked is what lands in the new file, and the source is not read a
+            // second time. Memory stays at the largest entry. A corrupt entry is recorded and
+            // nothing more is written: the rest of the pass only checks, so that the refusal names
+            // every corrupt entry, not just the first.
+            primary = new DurableFile.Writer(basePath + ".tmp", Format.HeaderSize);
+            using var scratch = new DecodeScratch();
+            var failures = new List<(string Path, string Error)>();
+            var checkedOffsets = new HashSet<ulong>(); // unencrypted blobs that passed: a shared (deduplicated) blob is checked once
+            ulong cursor = Format.FirstDataOffset;
+            ulong volStart = Format.FirstDataOffset;
+            double doneWeight = 0;
+            for (int i = 0; i < count; i++)
             {
-                var w = new ByteWriter();
-                for (int i = 0; i < count; i++)
+                var e = _entries[i];
+                var blob = e.Blob;
+                ArraySegment<byte> stored = default;
+                try
                 {
-                    if (dataOffsets[i] < sidecarStart || dataOffsets[i] >= ends[v]) continue;
-                    w.PadUntil(dataOffsets[i] - sidecarStart);
-                    w.PutBytes(blobs[i]);
+                    long t;
+                    if (failures.Count > 0)
+                    {
+                        // The save is already refused: check what is left of the entries on disk.
+                        if (kinds[i] != SaveKind.Encode || (blob is { Volumes.IsDisposed: false } && !e.IsMaterialized))
+                        {
+                            t = Profile.Start();
+                            Payload.Decode(blob!, e.Path, scratch);
+                            Profile.Stop(Profile.Phase.Verify, t, (long)blob!.Stored);
+                        }
+                    }
+                    else if (kinds[i] == SaveKind.Encode)
+                    {
+                        t = Profile.Start();
+                        byte[] encoded;
+                        (encoded, flags[i], nonces[i], rawSizes[i], hashes[i]) = EncodeEntry(e, encrypting, keyArr, compressionLevel);
+                        stored = encoded;
+                        Profile.Stop(Profile.Phase.Encode, t, (long)rawSizes[i]);
+                    }
+                    else
+                    {
+                        t = Profile.Start();
+                        stored = Payload.ReadStored(blob!, e.Path, scratch);
+                        Profile.Stop(Profile.Phase.Read, t, stored.Count);
+
+                        t = Profile.Start();
+                        bool shareable = (blob!.Flags & Format.EntryFlagEncrypted) == 0 && kinds[i] == SaveKind.Copy;
+                        ArraySegment<byte> inner = stored;
+                        if (!shareable || !checkedOffsets.Contains(blob.Offset))
+                        {
+                            Payload.DecodeStored(blob, e.Path, stored, scratch, out inner);
+                            if (shareable) checkedOffsets.Add(blob.Offset);
+                        }
+                        Profile.Stop(Profile.Phase.Verify, t, stored.Count);
+
+                        flags[i] = blob.Flags;
+                        nonces[i] = blob.Nonce;
+                        rawSizes[i] = blob.Raw;
+                        hashes[i] = blob.Hash;
+                        if (kinds[i] == SaveKind.Recrypt)
+                        {
+                            t = Profile.Start();
+                            (stored, flags[i], nonces[i]) = ResealEntry(e, blob, inner, encrypting, keyArr);
+                            Profile.Stop(Profile.Phase.Encode, t, stored.Count);
+                        }
+                    }
                 }
-                w.PadUntil(ends[v] - sidecarStart);
-                string sidecar = basePath + "p" + v;
-                // Registered for cleanup BEFORE it is written, so a write that fails part-way
-                // does not leave its ".tmp" behind.
-                swaps.Add((sidecar, sidecar + ".tmp"));
-                DurableFile.Write(sidecar + ".tmp", w.ToArray());
-                written.Add(sidecar);
-                sidecarStart = ends[v];
+                catch (InvalidDataException ex) when (blob != null)
+                {
+                    // The entry on disk does not decode or does not match its content hash.
+                    failures.Add((e.Path, ex.Message));
+                }
+                doneWeight += weights[i];
+                if (failures.Count > 0)
+                {
+                    if (totalWeight > 0) progress?.Report(doneWeight / totalWeight * (1 - ProgressTail));
+                    continue;
+                }
+                storedSizes[i] = (ulong)stored.Count;
+
+                bool firstInVol = cursor == volStart;
+                ulong cap = (ulong)(ends.Count == 0 ? primaryDataCap : partMaxBytes);
+                if (!firstInVol && cursor - volStart + storedSizes[i] > cap)
+                {
+                    sidecar?.Commit(default); // complete, flushed and read back before the next one starts
+                    sidecar?.Dispose();
+                    ends.Add(cursor);
+                    volStart = cursor;
+                    string name = basePath + "p" + ends.Count;
+                    // Registered for cleanup BEFORE it is written, so a write that fails part-way
+                    // does not leave its ".tmp" behind.
+                    swaps.Add((name, name + ".tmp"));
+                    sidecar = new DurableFile.Writer(name + ".tmp", 0);
+                    written.Add(name);
+                }
+                var volume = sidecar ?? primary;
+                // Volume 0 sits behind the header in the primary; a sidecar's data starts at its offset 0.
+                ulong volBase = sidecar == null ? Format.FirstDataOffset : 0;
+
+                dataOffsets[i] = cursor;
+                volume.Write(stored);
+                cursor = AlignUp(cursor + storedSizes[i], Format.DataAlignment);
+                volume.PadUntil((long)(cursor - volStart + volBase));
+
+                if (totalWeight > 0) progress?.Report(doneWeight / totalWeight * (1 - ProgressTail));
+            }
+            if (failures.Count > 0)
+            {
+                // Nothing was swapped: the catch below removes every ".tmp" and the files stay as they were.
+                failures.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
+                throw new CorruptEntriesException($"save of {basePath} refused", failures);
+            }
+            sidecar?.Commit(default);
+            sidecar?.Dispose();
+            sidecar = null;
+            ends.Add(cursor);
+
+            ulong dataUsed = cursor - Format.FirstDataOffset;
+            int sidecarCount = ends.Count - 1;
+            ulong primaryDataEnd = ends[0];
+
+            byte[] partsTable = Array.Empty<byte>();
+            if (sidecarCount > 0)
+            {
+                var pw = new ByteWriter();
+                pw.PutU16(1); // parts table version
+                pw.PutU16((ushort)sidecarCount);
+                pw.PutU32((uint)Math.Min(partMaxBytes, (long)uint.MaxValue));
+                for (int v = 1; v <= sidecarCount; v++)
+                {
+                    pw.PutU64(ends[v] - ends[v - 1]);
+                }
+                partsTable = pw.ToArray();
+            }
+            ulong partsLen = (ulong)partsTable.Length;
+
+            // Trailer absolute offsets within the PRIMARY file (right after volume-0 data).
+            ulong dictAbs = primaryDataEnd;
+            ulong metaAbs = dictAbs + dictStored;
+            ulong pathAbs = metaAbs + (ulong)metaW.Length;
+            ulong indexAbs = pathAbs + (ulong)pathW.Length;
+            ulong hashtableAbs = indexAbs + indexSize;
+            ulong partsAbs = hashtableAbs + hashtableSize;
+            footerAbs = partsAbs + partsLen;
+
+            var trailer = new ByteWriter(); // the hashed range: trailer sections, then the parts table
+            trailer.PutBytes(dictSection);
+            trailer.PutBytes(metaW.ToArray());
+            trailer.PutBytes(pathW.ToArray());
+            for (int i = 0; i < count; i++)
+            {
+                var e = _entries[i];
+                trailer.PutBytes(hashes[i]);
+                trailer.PutU64(Hashing.HashName(e.Path));
+                trailer.PutU64(dataOffsets[i]); // LOGICAL offset, spanning volumes
+                trailer.PutU64(storedSizes[i]);
+                trailer.PutU64(rawSizes[i]);
+                trailer.PutU32(pathOff[i]);
+                trailer.PutU16(pathLen[i]);
+                trailer.PutU16((ushort)e.Type);
+                trailer.PutU16(flags[i]);
+                trailer.PutU32(metaOff[i]);
+                trailer.PutU32(metaSz[i]);
+                trailer.PutBytes(nonces[i]);
+                trailer.PutU16(0);
             }
 
-            // Every payload was read by Transform above, so the files this archive was opened from
+            var table = new uint[slots];
+            Array.Fill(table, EmptySlot);
+            for (int i = 0; i < count; i++)
+            {
+                uint slot = (uint)Hashing.HashName(_entries[i].Path) & (slots - 1);
+                while (table[slot] != EmptySlot) slot = (slot + 1) & (slots - 1);
+                table[slot] = (uint)i;
+            }
+            foreach (uint slot in table) trailer.PutU32(slot);
+            trailer.PutBytes(partsTable);
+
+            ulong trailerOffset = dictStored != 0 ? dictAbs : metaAbs;
+            byte[] trailerBytes = trailer.ToArray();
+            if (primary.Length != (long)trailerOffset || trailerOffset + (ulong)trailerBytes.Length != footerAbs)
+            {
+                throw new InvalidOperationException("internal trailer layout mismatch");
+            }
+            var footer = new ByteWriter();
+            footer.PutU64(trailerOffset);
+            footer.PutBytes(Hashing.HashContent(trailerBytes));
+            footer.PutU32((uint)partsLen); // footer reserved := parts-table length (0 => single file)
+            footer.PutBytes(Format.Magic);
+            primary.Write(trailerBytes);
+            primary.Write(footer.ToArray());
+
+            var header = new ByteWriter();
+            header.PutBytes(Format.Magic);
+            header.PutU16(Format.VersionMinor);
+            ushort headerFlags = 0;
+            if (dictStored != 0) headerFlags |= Format.HeaderFlagHasDictionary;
+            if (encrypting) headerFlags |= Format.HeaderFlagAnyEncrypted;
+            header.PutU16(headerFlags);
+            header.PutBytes(_uuid);
+            header.PutU32((uint)Encryption);
+            header.PutU32((uint)KdfAlgo.None);
+            header.PutU64(Format.FirstDataOffset);
+            header.PutU64(dataUsed);
+            header.PutU64(dictStored != 0 ? dictAbs : 0);
+            header.PutU64(dictStored);
+            header.PutU64(metaAbs);
+            header.PutU64((ulong)metaW.Length);
+            header.PutU64(pathAbs);
+            header.PutU64((ulong)pathW.Length);
+            header.PutU64(indexAbs);
+            header.PutU64(indexSize);
+            header.PutU64(hashtableAbs);
+            header.PutU32((uint)count);
+            header.PutU32(slots);
+            if (header.Length != Format.HeaderSize) throw new InvalidOperationException("internal header size mismatch");
+            primary.Commit(header.ToArray());
+            primary.Dispose();
+            primary = null;
+            progress?.Report(1.0);
+
+            // Every blob was checked and copied, or encoded, above, so the files this archive was opened from
             // may be the ones replaced here. Its own handles share delete, which the replacing rename
             // needs; only on a file system without that rename (DurableFile.Swap's MoveFileEx
             // fallback) do they block it, and then they are let go and the swap tried once more.
             foreach (var (final, tmp) in swaps)
             {
+                long t = Profile.Start();
                 try
                 {
                     DurableFile.Swap(tmp, final);
@@ -648,11 +820,14 @@ public sealed partial class Archive : IDisposable
                 {
                     DurableFile.Swap(tmp, final);
                 }
+                Profile.Stop(Profile.Phase.Swap, t, 0);
                 swapped++;
             }
         }
         catch (Exception ex)
         {
+            primary?.Dispose();
+            sidecar?.Dispose();
             if (swapped == 0)
             {
                 foreach (var (_, tmp) in swaps)
@@ -671,10 +846,13 @@ public sealed partial class Archive : IDisposable
                 $"checking them, as does renaming each .tmp over its final name. Still waiting: {string.Join("; ", waiting)}",
                 ex);
         }
-        _spanned = sidecarCount > 0;
+        int volumeCount = ends.Count;
+        _spanned = volumeCount > 1;
 
-        // The new files hold every entry now, so the entries that read from disk are pointed at their
-        // blobs there and the old files are let go (before the sweep below, which may delete some).
+
+        // The new files hold every entry now, so every entry is pointed at its blob there (an entry
+        // added or edited in memory too: it keeps its resident payload, and the next save copies its
+        // blob) and the old files are let go (before the sweep below, which may delete some).
         if (_source != null)
         {
             var paths = written.ToArray();
@@ -684,7 +862,7 @@ public sealed partial class Archive : IDisposable
             var lens = new long[volumeCount];
             fileLengths[0] = (long)footerAbs + Format.FooterSize;
             starts[0] = bases[0] = (long)Format.FirstDataOffset;
-            lens[0] = (long)c0;
+            lens[0] = (long)(ends[0] - Format.FirstDataOffset);
             for (int v = 1; v < volumeCount; v++)
             {
                 starts[v] = (long)ends[v - 1];
@@ -699,15 +877,14 @@ public sealed partial class Archive : IDisposable
             for (int i = 0; i < count; i++)
             {
                 var e = _entries[i];
-                if (e.Blob == null) continue;
                 e.Rebind(new Blob
                 {
-                    Volumes = saved, Offset = dataOffsets[i], Stored = (ulong)blobs[i].Length, Raw = rawSizes[i],
+                    Volumes = saved, Offset = dataOffsets[i], Stored = storedSizes[i], Raw = rawSizes[i],
                     Flags = flags[i], Nonce = nonces[i], Hash = hashes[i], StoredPath = e.Path,
                     Dictionary = (flags[i] & Format.EntryFlagDict) != 0 ? _dictionary : null,
-                    Key = encrypting ? keyArr : null, Spanned = sidecarCount > 0,
+                    Key = encrypting ? keyArr : null, Spanned = _spanned,
                 });
-                e.StoredSize = (ulong)blobs[i].Length;
+                e.StoredSize = storedSizes[i];
                 e.OnDiskFlags = flags[i];
             }
             _source.Dispose();
@@ -1042,6 +1219,9 @@ public sealed partial class Archive : IDisposable
                 ContentHash = hash,
                 StoredSize = stored,
                 OnDiskFlags = flags,
+                // What a save does if it has to encode the entry again; until then its blob is copied
+                // as stored, compressed or not (spec sect. 8).
+                Compress = (EntryType)type != EntryType.Audio,
             };
             if ((ulong)pathOff + pathLen > pathSize)
             {
@@ -1067,7 +1247,6 @@ public sealed partial class Archive : IDisposable
                 Dictionary = (flags & Format.EntryFlagDict) != 0 ? arc._dictionary : null,
                 Key = keyArr, Spanned = spannedLen != 0,
             }, raw);
-            e.Compress = e.Type != EntryType.Audio;
 
             arc._entries.Add(e);
         }
@@ -1104,7 +1283,8 @@ public sealed partial class Archive : IDisposable
 
     // Closes the archive's file handles. Entries already resident keep their bytes; reading a
     // payload that is not resident afterwards throws ObjectDisposedException. Saving still works
-    // for entries that are resident or added in memory.
+    // for entries that are resident or added in memory (they are encoded again: there is no file
+    // left to copy their blobs from).
     public void Dispose()
     {
         _source?.Dispose();

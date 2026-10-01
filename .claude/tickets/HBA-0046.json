@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0046",
+  "summary": "Spec gaps after blob-copy saves: per-entry compress change, failed authentication on re-encrypt, never-opened archives",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "format",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T01:15:54Z",
+  "updated": "2026-10-01T01:15:54Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0036"
+    ]
+  },
+  "body": "Three cases spec sect. 8 \"Unchanged entries\" (HBA-0036) does not settle, found by the two agents, 2026-09-30:\n1. A per-entry transform choice changed by the caller on an opened entry (`Entry.Compress` in Hba.Core, `entry.compress` in hb::hba): Hba.Core treats it as a changed transform and re-encodes that entry; native's behaviour is unchecked (a load sets it to \"not audio\", and only `recompress_all` and train-dict act on it).\n2. Re-encrypting a blob that fails authentication (path changed, key changed): Hba.Core fails the save before any swap, naming the entry, with nothing on disk changed; native is unchecked.\n3. An archive that was never opened from disk (`new Archive()`, saved twice) has no file to copy from, so Hba.Core re-encodes everything on every save; native is unchecked.\n\n**Done when:** the spec states each case, both libraries behave the same, and a selftest or harness case covers each.\n\nSource: native and dotnet agent reports on HBA-0036, 2026-09-30.\n"
+}

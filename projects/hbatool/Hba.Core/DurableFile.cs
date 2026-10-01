@@ -1,10 +1,11 @@
+using System.IO.Hashing;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace Hba.Core;
 
-// File IO for the atomic save (docs/hba/spec.md section 8): a durable write with a re-read proof,
-// and a single replacing rename for the swap. The Windows calls are P/Invoked because the BCL has
+// File IO for the atomic save (docs/hba/spec.md section 8): a durable, streamed write with a re-read
+// proof, and a single replacing rename for the swap. The Windows calls are P/Invoked because the BCL has
 // no equivalent: File.Replace is ReplaceFileW, and File.Move(overwrite) is a plain MoveFileEx.
 internal static class DurableFile
 {
@@ -12,42 +13,106 @@ internal static class DurableFile
     private const int SwapAttempts = 20;
     private const int SwapRetryDelayMs = 50;
 
-    // Writes bytes to path and does not return until they are physically flushed to the device
-    // (Flush(true) = FlushFileBuffers) and a fresh handle has read the same bytes back, so the
-    // subsequent swap can never expose a partial or mis-written file. The caller owns cleanup of
-    // path on failure.
-    public static void Write(string path, byte[] bytes)
+    // One output file of a save, written piece by piece so that no volume is ever held in memory.
+    // Commit does not return until the bytes are physically flushed to the device (Flush(true) =
+    // FlushFileBuffers) and a fresh handle has read the same bytes back, so the subsequent swap can
+    // never expose a partial or mis-written file. The caller owns cleanup of path on failure.
+    //
+    // The first headLength bytes are reserved and written last (the archive header, which records
+    // offsets known only once the data is laid out); everything after them is written in order.
+    internal sealed class Writer : IDisposable
     {
-        // No sharing while it is written: nothing else may read a half-written temp.
-        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        private readonly string _path;
+        private readonly int _headLength;
+        private readonly XxHash128 _hash = new();
+        private FileStream? _fs;
+        private long _length;
+
+        public Writer(string path, int headLength)
         {
-            fs.Write(bytes, 0, bytes.Length);
-            fs.Flush(flushToDisk: true);
+            _path = path;
+            _headLength = headLength;
+            // No sharing while it is written: nothing else may read a half-written temp.
+            _fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 1 << 16);
+            _fs.Write(new byte[headLength]);
+            _length = headLength;
         }
-        Prove(path, bytes);
+
+        public long Length => _length;
+
+        public void Write(ReadOnlySpan<byte> bytes)
+        {
+            long t = Profile.Start();
+            _fs!.Write(bytes);
+            _hash.Append(bytes);
+            _length += bytes.Length;
+            Profile.Stop(Profile.Phase.Write, t, bytes.Length);
+        }
+
+        // Appends zero bytes until the length reaches target (target must be >= Length).
+        public void PadUntil(long target)
+        {
+            if (target < _length) throw new InvalidOperationException("DurableFile.Writer.PadUntil target is behind the cursor");
+            Span<byte> zeros = stackalloc byte[(int)Math.Min(target - _length, 256)];
+            zeros.Clear();
+            while (_length < target) Write(zeros.Slice(0, (int)Math.Min(target - _length, zeros.Length)));
+        }
+
+        // Writes the reserved head, flushes the file to the device, closes it and runs the re-read proof.
+        public void Commit(ReadOnlySpan<byte> head)
+        {
+            if (head.Length != _headLength) throw new InvalidOperationException("DurableFile.Writer.Commit head size mismatch");
+            var fs = _fs!;
+            long t = Profile.Start();
+            fs.Position = 0;
+            fs.Write(head);
+            fs.Flush(flushToDisk: true);
+            fs.Dispose();
+            _fs = null;
+            Profile.Stop(Profile.Phase.Flush, t, _length);
+            t = Profile.Start();
+            Prove(_path, head, _length, _hash.GetCurrentHashAsUInt128());
+            Profile.Stop(Profile.Phase.Reread, t, _length);
+        }
+
+        public void Dispose()
+        {
+            _fs?.Dispose();
+            _fs = null;
+        }
     }
 
-    // The re-read proof: the file at path holds exactly bytes. Read through a new handle after the
-    // flush, so it checks what the file system accepted, not the writer's buffers.
-    private static void Prove(string path, byte[] bytes)
+    // The re-read proof: the file at path holds exactly what was written. Read through a new handle
+    // after the flush, so it checks what the file system accepted, not the writer's buffers. The head
+    // is compared byte for byte; the rest is compared by length and XXH3-128, the digest the writer
+    // took of each piece as it handed it to the file system, so the proof needs no second copy of a
+    // volume in memory.
+    private static void Prove(string path, ReadOnlySpan<byte> head, long length, UInt128 digest)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1,
             FileOptions.SequentialScan);
-        if (fs.Length != bytes.Length)
+        if (fs.Length != length)
         {
-            throw new IOException($"re-read proof failed for {path}: {fs.Length} bytes on disk, {bytes.Length} written");
+            throw new IOException($"re-read proof failed for {path}: {fs.Length} bytes on disk, {length} written");
         }
-        var buffer = new byte[Math.Min(bytes.Length, ProofChunk)];
-        int done = 0;
-        while (done < bytes.Length)
+        var buffer = new byte[Math.Max(head.Length, (int)Math.Min(length, ProofChunk))];
+        fs.ReadExactly(buffer, 0, head.Length);
+        if (!buffer.AsSpan(0, head.Length).SequenceEqual(head))
         {
-            int want = Math.Min(bytes.Length - done, buffer.Length);
+            throw new IOException($"re-read proof failed for {path}: the header on disk differs from the one written");
+        }
+        var hash = new XxHash128();
+        long done = head.Length;
+        while (done < length)
+        {
+            int want = (int)Math.Min(length - done, buffer.Length);
             fs.ReadExactly(buffer, 0, want);
-            if (!buffer.AsSpan(0, want).SequenceEqual(bytes.AsSpan(done, want)))
-            {
-                throw new IOException($"re-read proof failed for {path}: the bytes on disk differ from those written near offset {done}");
-            }
+            hash.Append(buffer.AsSpan(0, want));
             done += want;
+        }
+        if (hash.GetCurrentHashAsUInt128() != digest)
+        {
+            throw new IOException($"re-read proof failed for {path}: the bytes on disk differ from those written");
         }
     }
 

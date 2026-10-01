@@ -1,5 +1,7 @@
 #include "mounted_file.h"
 
+#include "phase_timer.h"
+
 #include <algorithm>
 #include <cstring>
 #include <format>
@@ -107,7 +109,21 @@ mounted_file::mounted_file(const std::filesystem::path& path) : m_path(path), m_
 
 mounted_file::~mounted_file()
 {
-	CloseHandle(static_cast<HANDLE>(m_handle));
+	release();
+}
+
+void mounted_file::release()
+{
+	const HANDLE handle = static_cast<HANDLE>(m_handle.exchange(INVALID_HANDLE_VALUE));
+	if (handle != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(handle);
+	}
+}
+
+bool mounted_file::released() const
+{
+	return static_cast<HANDLE>(m_handle.load()) == INVALID_HANDLE_VALUE;
 }
 
 void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) const
@@ -116,7 +132,15 @@ void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) co
 	{
 		return;
 	}
-	const HANDLE handle = static_cast<HANDLE>(m_handle);
+	const HANDLE handle = static_cast<HANDLE>(m_handle.load());
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		throw std::runtime_error(std::format(
+			"hba: {} is no longer held open: a save replaced it on a file system that cannot replace an open "
+			"file; open the archive again",
+			m_path.string()));
+	}
+	const phase_timer timer(phase::read, out.size());
 	// Each call waits on its own event: calls on other threads may be in flight on the same handle.
 	const scoped_handle done(CreateEventW(nullptr, TRUE, FALSE, nullptr));
 	if (done.get() == nullptr)

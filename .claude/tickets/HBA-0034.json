@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:02:34Z",
-  "updated": "2026-09-30T22:02:34Z",
+  "updated": "2026-10-01T02:39:04Z",
   "links": {
     "commits": [],
     "files": [],
@@ -19,5 +19,5 @@
       "HBA-0026"
     ]
   },
-  "body": "`hb::hba::archive::open()` (the full load, not `mount()`) still reads the primary and then each sidecar by name, with no check that the names still hold the files of one save and no retry. A spanned save landing at that moment makes `open()` fail (cleanly: section 11 lengths or content hashes), where `mount()` since HBA-0026 would detect it and retry.\n\n**Done when:** `open()` reads a spanned set with the same identity check and retry as `mount()` (or reads through the same held handles), with a selftest or stress case; Release and Debug build clean.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n"
+  "body": "`hb::hba::archive::open()` (the full load, not `mount()`) still reads the primary and then each sidecar by name, with no check that the names still hold the files of one save and no retry. A spanned save landing at that moment makes `open()` fail (cleanly: section 11 lengths or content hashes), where `mount()` since HBA-0026 would detect it and retry.\n\n**Done when:** `open()` reads a spanned set with the same identity check and retry as `mount()` (or reads through the same held handles), with a selftest or stress case; Release and Debug build clean.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n\n**Update, 2026-09-30:** with HBA-0036, `open()` and `edit()` hold every volume and re-check identity with retries, like `mount()` (native report). Covered by the Debug selftest and the harness's spanned section passing; no dedicated concurrent-re-save test of `open()` was run, so this stays open until one is.\n"
 }

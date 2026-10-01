@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0050",
+  "summary": "Save-time check: Hba.Core is single-threaded (2-3.6 s), hb::hba uses 111 MB with 4 threads",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    "perf",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T02:02:35Z",
+  "updated": "2026-10-01T02:02:35Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0036"
+    ]
+  },
+  "body": "The save-time check (HBA-0036: every copied blob is decoded and hash-checked before any swap) is now the largest phase of a save, and the two writers bound it differently.\n\n| Writer | Threads | Verify phase, minimaps (451 MB stored, 1087 MB raw) | Peak working set |\n| --- | --- | --- | --- |\n| hb::hba | 4 (`verify_threads_max` in `archive.cpp`) | about 0.8 s (measured) | 111 MB (measured; 33 MB with 1 thread, 2.2 s) |\n| Hba.Core | 1 | 1.7-3.7 s (measured; managed zstd) | 88 MB (measured) |\n\nTwo ideas, neither prototyped: (a) Hba.Core decodes on N workers while the main thread reads and writes - a save would fall toward 1.5-2 s (derived) at roughly N x the largest entry; (b) hb::hba streams zstd into a streaming XXH3 instead of the whole-buffer read pipeline, bounding memory to a few MB per worker, at the price of a second read pipeline that must not drift from `decode_entry`.\n\n**Done when:** the user or PM decides whether either is worth doing; if so, measured before/after in Debug and Release on minimaps.\n\nSource: native and dotnet agent reports, HBA-0036 follow-up, 2026-09-30.\n"
+}

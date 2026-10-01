@@ -1,7 +1,7 @@
 {
   "id": "HBA-0049",
   "summary": "Upgrade the ticket system to 1.2.2 (self-test --scratch, safer writer)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,9 +12,11 @@
   ],
   "author": "pm",
   "created": "2026-10-01T01:40:18Z",
-  "updated": "2026-10-01T01:45:30Z",
+  "updated": "2026-10-01T01:45:34Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "4ffbe77"
+    ],
     "files": [],
     "tickets": []
   },

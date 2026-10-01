@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0047",
+  "summary": "train-dict holds every payload in memory and takes 96 s on minimaps; measure and bound or document",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "perf",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T01:15:55Z",
+  "updated": "2026-10-01T02:02:36Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0036"
+    ]
+  },
+  "body": "`train-dict` loads every raw payload (plus the training samples) in both libraries, and then recompresses every entry. Measured: `hbacs train-dict` on the 451 MB minimaps set took 96 s (dotnet agent, 2026-09-30, Release); its peak memory was not measured but is far above the 38 MB of an ordinary save since HBA-0036. The native side holds every raw payload too (not measured on minimaps).\n\n**Done when:** train-dict's peak working set and time are measured on minimaps in Debug and Release for both CLIs, and training either samples a bounded amount of data and streams the recompress, or the cost is documented in toolkit.md.\n\nSource: native and dotnet agent reports on HBA-0036, 2026-09-30.\n\n**Addition, 2026-09-30:** the same holds in Hba.Core: `Archive.TrainDictionary` materializes every compressible entry (about 1.09 GB on minimaps) and leaves them resident (dotnet report, HBA-0036 follow-up; unmeasured). It now throws `CorruptEntriesException` listing every corrupt entry and leaves the dictionary unchanged.\n"
+}

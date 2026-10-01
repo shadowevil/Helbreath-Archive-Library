@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0045",
+  "summary": "hbacs lacks move and compact; neither CLI can ask for an explicit recompress",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    "dotnet",
+    "native",
+    "feature",
+    "xcheck"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T01:15:54Z",
+  "updated": "2026-10-01T01:15:54Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0036"
+    ]
+  },
+  "body": "`hbacs` has no `move`, `compact` or `extract-all` command, and neither CLI can ask for an explicit recompress (spec sect. 8, \"Unchanged entries\": the caller may ask; reachable only through the libraries, `archive::recompress_all()` and `Save(..., recompress: true)`, and implicitly through `train-dict`). So the harness exercises the path-changed re-encrypt rule and compaction only through `hbacli`, and a user cannot recompress an archive at another level from a CLI.\n\n**Done when:** hbacs has `move` and `compact` matching hbacli's, both CLIs take the same recompress option (for example `compact --recompress [--level N]`), toolkit.md documents them, and xcheck runs move, compact and recompress with both CLIs.\n\nSource: dotnet agent report on HBA-0036, 2026-09-30.\n"
+}
