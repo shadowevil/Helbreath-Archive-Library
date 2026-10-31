@@ -1,18 +1,18 @@
 {
   "id": "HBA-0031",
   "summary": "Spec is ambiguous on zstd frames without a declared content size; Hba.Core rejects them",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "dotnet",
-    "native"
+    9,
+    6,
+    10
   ],
   "author": "pm",
   "created": "2026-09-30T22:02:34Z",
-  "updated": "2026-10-31T23:47:09Z",
+  "updated": "2026-10-31T23:54:42Z",
   "links": {
     "commits": [],
     "files": [],

@@ -1,19 +1,19 @@
 {
   "id": "HBA-0061",
   "summary": "Wrong-key handling differs between the CLIs: dictionary-archive message and command coverage",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "backlog",
   "tags": [
-    "crypto",
-    "xcheck",
-    "native",
-    "dotnet"
+    4,
+    14,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-10-31T23:20:19Z",
-  "updated": "2026-10-31T23:47:11Z",
+  "updated": "2026-10-31T23:54:45Z",
   "links": {
     "commits": [],
     "files": [],

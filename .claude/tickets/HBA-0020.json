@@ -1,17 +1,17 @@
 {
   "id": "HBA-0020",
   "summary": "hbacli selftest writes scratch to the system temp folder",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "tooling"
+    10,
+    12
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-10-31T23:47:08Z",
+  "updated": "2026-10-31T23:54:41Z",
   "links": {
     "commits": [],
     "files": [

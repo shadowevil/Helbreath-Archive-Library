@@ -6,8 +6,8 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "tooling"
+    10,
+    12
   ],
   "author": "pm",
   "created": "2026-09-30T22:22:25Z",

@@ -1,19 +1,19 @@
 {
   "id": "HBA-0045",
   "summary": "hbacs lacks move and compact; neither CLI can ask for an explicit recompress",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "next",
   "tags": [
-    "dotnet",
-    "native",
-    "feature",
-    "xcheck"
+    6,
+    10,
+    8,
+    14
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:54Z",
-  "updated": "2026-10-01T01:15:54Z",
+  "updated": "2026-10-31T23:54:43Z",
   "links": {
     "commits": [],
     "files": [],

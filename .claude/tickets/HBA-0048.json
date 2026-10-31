@@ -6,9 +6,9 @@
   "owner_area": "test",
   "target_patch": "next",
   "tags": [
-    "native",
-    "dotnet",
-    "xcheck"
+    10,
+    6,
+    14
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:55Z",

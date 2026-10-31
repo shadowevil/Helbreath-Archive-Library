@@ -6,8 +6,8 @@
   "owner_area": "dotnet",
   "target_patch": "next",
   "tags": [
-    "dotnet",
-    "codec"
+    6,
+    3
   ],
   "author": "pm",
   "created": "2026-09-30T18:21:01Z",

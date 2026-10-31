@@ -6,10 +6,10 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "crypto",
-    "native",
-    "bug",
-    "downstream"
+    4,
+    10,
+    1,
+    7
   ],
   "author": "pm",
   "created": "2026-10-31T23:20:19Z",

@@ -1,18 +1,18 @@
 {
   "id": "HBA-0044",
   "summary": "split: a volume can exceed the cap (one oversize blob) and no command reports it",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "dotnet",
-    "feature"
+    10,
+    6,
+    8
   ],
   "author": "pm",
   "created": "2026-10-01T00:07:22Z",
-  "updated": "2026-10-01T00:07:22Z",
+  "updated": "2026-10-31T23:54:43Z",
   "links": {
     "commits": [],
     "files": [],

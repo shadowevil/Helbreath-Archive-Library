@@ -1,18 +1,18 @@
 {
   "id": "HBA-0051",
   "summary": "A save overwrites and removes .tmp files left by an earlier interrupted save",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "native",
-    "dotnet"
+    9,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-10-01T02:02:48Z",
-  "updated": "2026-10-01T02:02:48Z",
+  "updated": "2026-10-31T23:54:44Z",
   "links": {
     "commits": [],
     "files": [],

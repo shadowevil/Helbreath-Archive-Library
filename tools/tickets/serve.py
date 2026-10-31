@@ -37,11 +37,11 @@ sys.path.insert(0, viewer_dir)
 
 
 def stop_requested(argv):
-	"""True when argv asks for --stop, read by argparse's own rules (abbreviations included)."""
+	"""True when argv asks for --stop, read by argparse's own rules (no abbreviations, as in main)."""
 	class quiet_parser(argparse.ArgumentParser):
 		def error(self, message):
 			raise ValueError(message)
-	probe = quiet_parser(add_help=False)
+	probe = quiet_parser(add_help=False, allow_abbrev=False)
 	probe.add_argument("--stop", action="store_true")
 	try:
 		return probe.parse_known_args(argv)[0].stop
@@ -70,7 +70,7 @@ def stop_config(root):
 	try:
 		with open(os.path.join(root, ".claude", "tickets", "config.json"), "r", encoding="utf-8-sig") as handle:
 			value = json.load(handle)
-	except (OSError, ValueError):
+	except (OSError, ValueError, RecursionError):
 		return {}
 	return value if isinstance(value, dict) else {}
 
@@ -260,23 +260,49 @@ def log_line(text):
 			pass
 
 
+def configured_tag_groups():
+	"""config.json's tag_groups as written (tag names, min, max), or [] when it has none; the entries that are objects
+	only, since the page reads them as such. tickets.py checks them; the viewer only passes them on."""
+	groups = config.get("tag_groups")
+	if not isinstance(groups, list):
+		return []
+	return [group for group in groups if isinstance(group, dict)]
+
+
 def tickets_payload():
+	"""Every ticket, the tag store's map (id string -> name, color, description; an old-format tags.json is converted
+	in memory, numbered in name order, and reported), its format, the configured tag groups, and one problem line per
+	thing that went wrong, among them every tags.json entry that does not read (it is left out of the map, so its chips
+	are grey). Problems are plain strings; the page shows them as text. The page resolves a ticket's tag ids only when
+	tag_format is 2: an old-format store's ids are provisional and name no tag."""
+	# The reads' retry budget (tickets.when_not_busy) is per command; for the long-running viewer, per request. It is
+	# kept per thread, so concurrent requests (ThreadingHTTPServer) neither share nor reset each other's.
+	ticket_store.reset_busy_read_budget()
 	tickets, problems = ticket_store.load_all()
-	try:
-		tags = ticket_store.load_tags()
-	except (OSError, ValueError) as error:
-		tags = {}
-		problems.append("tags.json: unreadable ({})".format(error))
-	return {"generated": utc_now(), "tags": tags, "tickets": tickets, "problems": problems}
+	tags = {}
+	tag_format = None
+	# One read of tags.json: the store, the format it is written in, and every problem (the whole reason when it does
+	# not read at all, else one per entry left out).
+	store, version, store_problems = ticket_store.tag_store_state()
+	problems += store_problems
+	if store is not None:
+		tag_format = version
+		tags = store["tags"]
+		if tag_format == 1:
+			problems.append("tags.json is in the old format: run author.py tags --probe")
+	return {"generated": utc_now(), "tags": tags, "tag_format": tag_format, "tag_groups": configured_tag_groups(),
+		"tickets": tickets, "problems": problems}
 
 
 def tickets_version():
-	"""A digest of every file's name, size and mtime in the ticket folder: it changes whenever a ticket does."""
+	"""A digest of every file's name, size and mtime in the ticket folder: it changes whenever a ticket does. The tag store
+	lock (tags.json.lock) and the writers' temporary files (*.tmp: a ticket or tags.json before it is moved into place,
+	an import's journal) are left out: they change nothing the page shows."""
 	entries = []
 	try:
 		with os.scandir(ticket_store.tickets_dir) as scan:
 			for entry in scan:
-				if entry.is_file():
+				if entry.is_file() and entry.name != "tags.json.lock" and not entry.name.lower().endswith(".tmp"):
 					stat = entry.stat()
 					entries.append("{}|{}|{}".format(entry.name, stat.st_size, stat.st_mtime_ns))
 	except OSError:
@@ -444,7 +470,7 @@ def health(port, marker=None):
 		with urllib.request.urlopen("http://127.0.0.1:{}{}".format(port, health_path),
 				timeout=health_timeout_seconds) as response:
 			value = json.loads(response.read().decode("utf-8"))
-	except (OSError, ValueError):
+	except (OSError, ValueError, RecursionError):
 		return None
 	if isinstance(value, dict) and marker is not None and value.get("service") == marker:
 		return value
@@ -473,7 +499,7 @@ def read_pid_file():
 	try:
 		with open(pid_path, "r", encoding="utf-8") as handle:
 			record = json.load(handle)
-	except (OSError, ValueError):
+	except (OSError, ValueError, RecursionError):
 		return None
 	return record if isinstance(record, dict) else None
 
@@ -847,7 +873,7 @@ def configured_port():
 
 def main():
 	shown_name = ticket_store.ascii_text(store_name) if ticket_store else "the"
-	parser = argparse.ArgumentParser(description="{} ticket viewer (read-only).".format(shown_name))
+	parser = argparse.ArgumentParser(description="{} ticket viewer (read-only).".format(shown_name), allow_abbrev=False)
 	parser.add_argument("--port", type=int, help="serve on this port instead of config.json's viewer_port")
 	parser.add_argument("--local-only", action="store_true", help="bind 127.0.0.1 instead of the LAN")
 	parser.add_argument("--foreground", action="store_true", help="run in this console")

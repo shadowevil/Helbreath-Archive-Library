@@ -1,17 +1,17 @@
 {
   "id": "HBA-0024",
   "summary": "Per-entry error wording differs between CLIs; hbacli extract wrong-key error omits the path; --level unchecked",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "dotnet"
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-10-31T23:47:09Z",
+  "updated": "2026-10-31T23:54:41Z",
   "links": {
     "commits": [],
     "files": [],

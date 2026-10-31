@@ -1,18 +1,18 @@
 {
   "id": "HBA-0047",
   "summary": "train-dict holds every payload in memory and takes 96 s on minimaps; measure and bound or document",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "perf",
-    "native",
-    "dotnet"
+    11,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:55Z",
-  "updated": "2026-10-01T02:02:36Z",
+  "updated": "2026-10-31T23:54:43Z",
   "links": {
     "commits": [],
     "files": [],

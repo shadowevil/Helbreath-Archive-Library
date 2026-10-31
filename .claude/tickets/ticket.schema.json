@@ -36,12 +36,20 @@
       "type": "string"
     },
     "tags": {
-      "description": "Names defined in .claude/tickets/tags.json.",
+      "description": "Ids of tags in the tag store, .claude/tickets/tags.json (format 2), each once, e.g. [1, 4]. Writers always write ids. A ticket from before 1.3.0 may still hold tag names until author.py --convert-all has run; readers resolve both. tickets.py checks the items itself (ids and names the store holds, and the tag groups), whatever this node says, so an older copy of this schema keeps working.",
       "type": "array",
       "uniqueItems": true,
       "items": {
-        "type": "string",
-        "pattern": "^[a-z0-9_]+$"
+        "anyOf": [
+          {
+            "type": "integer",
+            "minimum": 1
+          },
+          {
+            "type": "string",
+            "pattern": "^(?=.*[a-z_])[a-z0-9_]+$"
+          }
+        ]
       }
     },
     "status": {

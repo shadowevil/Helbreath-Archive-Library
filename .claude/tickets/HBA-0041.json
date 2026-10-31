@@ -1,17 +1,17 @@
 {
   "id": "HBA-0041",
   "summary": "Hba.Core Archive.Open of a spanned set has no identity re-check or retry while a save swaps volumes",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "next",
   "tags": [
-    "dotnet",
-    "bug"
+    6,
+    1
   ],
   "author": "pm",
   "created": "2026-09-30T23:34:38Z",
-  "updated": "2026-10-31T23:47:10Z",
+  "updated": "2026-10-31T23:54:42Z",
   "links": {
     "commits": [],
     "files": [],

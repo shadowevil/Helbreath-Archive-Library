@@ -1,18 +1,18 @@
 {
   "id": "HBA-0021",
   "summary": "Unknown encryption_algo/kdf_algo/flag bits accepted; hbacli and hbacs disagree on encryption_algo 0",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "xcheck",
-    "crypto"
+    9,
+    14,
+    4
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-09-30T19:15:37Z",
+  "updated": "2026-10-31T23:54:41Z",
   "links": {
     "commits": [],
     "files": [

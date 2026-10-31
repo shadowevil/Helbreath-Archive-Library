@@ -1,17 +1,17 @@
 {
   "id": "HBA-0018",
   "summary": "Spec silent on index records' path/meta slices staying inside their own sections",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "xcheck"
+    9,
+    14
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-10-01T00:07:33Z",
+  "updated": "2026-10-31T23:54:41Z",
   "links": {
     "commits": [],
     "files": [

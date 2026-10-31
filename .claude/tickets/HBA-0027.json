@@ -6,9 +6,9 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "bug",
-    "native",
-    "dotnet"
+    1,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-09-30T20:03:36Z",
