@@ -1,7 +1,7 @@
 {
   "id": "HBA-0055",
   "summary": "Public header peek: tell whether an archive is encrypted without a key or a full Open",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "backlog",
@@ -14,7 +14,7 @@
   ],
   "author": "pm",
   "created": "2026-10-14T23:12:52Z",
-  "updated": "2026-10-14T23:12:52Z",
+  "updated": "2026-10-31T22:29:40Z",
   "links": {
     "commits": [],
     "files": [

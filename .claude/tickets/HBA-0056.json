@@ -1,7 +1,7 @@
 {
   "id": "HBA-0056",
   "summary": "Entry.Raw can return null when Unload/UnloadAll races it on another thread; document Entry's concurrency contract",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "backlog",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-10-31T22:27:31Z",
-  "updated": "2026-10-31T22:27:31Z",
+  "updated": "2026-10-31T22:29:40Z",
   "links": {
     "commits": [],
     "files": [

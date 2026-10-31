@@ -220,20 +220,50 @@ public sealed partial class Archive
     {
         try
         {
-            using var handle = VolumeSet.OpenRead(path);
-            var head = new byte[Format.HeaderSize];
-            if (RandomAccess.Read(handle, head, 0) != head.Length) return false;
-            var r = new ByteReader(head);
-            foreach (byte expected in Format.Magic)
-            {
-                if (r.U8() != expected) return false;
-            }
-            r.Skip(4 + 16); // version_minor, header_flags, uuid
-            return (EncryptionAlgo)r.U32() != EncryptionAlgo.None;
+            return PeekHeader(path).Encrypted;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
     }
+
+    /// <summary>
+    /// Reads only the 128-byte header at the start of <paramref name="path"/> (the primary file of a
+    /// spanned set works too) and reports what it says, without a key and without reading the footer
+    /// or trailer. A file that is not an HBA1 archive, or is shorter than a header, gives
+    /// <see cref="HeaderInfo.IsArchive"/> = false rather than an exception. A file that cannot be
+    /// read (missing, access denied, ...) throws IOException or UnauthorizedAccessException, so a
+    /// caller can tell "not an archive" from "cannot read it". On a spanned set only the primary file is
+    /// an archive: a sidecar volume file (.hbapN) gives IsArchive = false.
+    /// This is a hint for UI flow (for example asking for a key file before opening). The header is
+    /// not covered by trailer_hash, so nothing here is verified: <see cref="Open"/> stays authoritative.
+    /// </summary>
+    public static HeaderInfo PeekHeader(string path)
+    {
+        using var handle = VolumeSet.OpenRead(path);
+        var head = new byte[Format.HeaderSize];
+        if (RandomAccess.Read(handle, head, 0) != head.Length) return default;
+        var r = new ByteReader(head);
+        foreach (byte expected in Format.Magic)
+        {
+            if (r.U8() != expected) return default;
+        }
+        ushort versionMinor = r.U16();
+        ushort flags = r.U16();
+        r.Skip(16); // uuid
+        var algo = (EncryptionAlgo)r.U32();
+        return new HeaderInfo(true, algo != EncryptionAlgo.None,
+            (flags & Format.HeaderFlagHasDictionary) != 0,
+            (flags & Format.HeaderFlagAnyEncrypted) != 0, versionMinor);
+    }
 }
+
+/// <summary>What <see cref="Archive.PeekHeader"/> read from an archive's header.</summary>
+/// <param name="IsArchive">The file starts with a complete HBA1 header. When false, every other field is false or 0.</param>
+/// <param name="Encrypted">encryption_algo is not none.</param>
+/// <param name="HasDictionary">header_flags bit0.</param>
+/// <param name="AnyEntryEncrypted">header_flags bit1.</param>
+/// <param name="VersionMinor">version_minor.</param>
+public readonly record struct HeaderInfo(bool IsArchive, bool Encrypted, bool HasDictionary,
+    bool AnyEntryEncrypted, ushort VersionMinor);

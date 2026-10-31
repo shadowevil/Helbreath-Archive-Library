@@ -29,23 +29,50 @@ public sealed class Entry
     private ulong _rawSize;
     private bool _blobCompress; // Compress as it stood when _blob was attached
 
+    /// <summary>
+    /// The decoded, hash-checked payload. Concurrency contract (what the code does, no locks):
+    /// <list type="bullet">
+    /// <item>Raw vs Raw: safe. Two readers may both decode; the first to publish wins and a reader that
+    /// loses returns the winner's array. The readers always get equal contents, normally the same array,
+    /// but not always: a reader after an Unload decodes and publishes a fresh array.</item>
+    /// <item>Raw vs Unload / Archive.UnloadAll: safe. The getter only returns a local, never the field, so
+    /// it never returns null; at worst the payload is dropped again right after and the next read decodes it again.</item>
+    /// <item>Raw vs a save (Rebind): safe. A save only changes which file the entry reads from; if the old
+    /// file is closed under a read, the read is retried once against the new one; a failure on that retry
+    /// (for example a second closed file, or a corrupt blob) propagates to the caller. A save also unloads entries
+    /// it had to read itself (see Unload), which costs a re-decode and nothing else.</item>
+    /// <item>RawSize, IsMaterialized: each reads the field once, so they never throw; a value read while
+    /// another thread loads or unloads is simply the state at that instant.</item>
+    /// <item>NOT safe: the Raw setter (and Unload on an entry whose blob it is clearing) against any other
+    /// thread touching the same entry, or against a save that reads this entry. The setter writes three
+    /// fields without ordering, so a concurrent getter, Unload or save can see an edit lost or a mix of
+    /// old and new. Concretely: the setter racing Unload can lose the edit, leaving both _raw and _blob
+    /// null, and Raw then returns Array.Empty (the entry reads as empty). Edit an entry from one thread,
+    /// with no save or read of it running.</item>
+    /// <item>Entry's other fields (Path, Type, Compress, metadata) have no synchronisation at all.</item>
+    /// </list>
+    /// </summary>
     public byte[] Raw
     {
         get
         {
-            if (_raw != null) return _raw;
+            var cached = _raw;
+            if (cached != null) return cached;
             var blob = _blob;
             if (blob == null) return Array.Empty<byte>();
+            byte[] decoded;
             try
             {
-                _raw = Payload.Decode(blob, Path, null).Array!;
+                decoded = Payload.Decode(blob, Path, null).Array!;
             }
             catch (ObjectDisposedException) when (_blob is { } rebound && !ReferenceEquals(rebound, blob))
             {
                 // A save rebound this entry to its new file and closed the old one mid-read.
-                _raw = Payload.Decode(rebound, Path, null).Array!;
+                decoded = Payload.Decode(rebound, Path, null).Array!;
             }
-            return _raw;
+            // Publish only into an empty slot, and return the local (never the field: an Unload may
+            // have emptied it by now). A reader that lost the race returns the array that won.
+            return Interlocked.CompareExchange(ref _raw, decoded, null) ?? decoded;
         }
         set
         {
@@ -57,7 +84,14 @@ public sealed class Entry
 
     // Decoded byte length WITHOUT forcing a decode - the on-disk record already records it, so
     // status/summary views can size entries without paying to decompress the whole archive.
-    public ulong RawSize => _raw != null ? (ulong)_raw.Length : _rawSize;
+    public ulong RawSize
+    {
+        get
+        {
+            var raw = _raw; // one read: an Unload on another thread must not null it between test and use
+            return raw != null ? (ulong)raw.Length : _rawSize;
+        }
+    }
 
     // True once the payload is decoded and resident in memory.
     public bool IsMaterialized => _raw != null;

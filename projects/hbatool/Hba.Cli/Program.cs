@@ -13,6 +13,7 @@ hbacs - .hba archive tool (C# implementation)
 Usage:
   hbacs create   <archive.hba> [--encrypt] [--keyfile <k>]
   hbacs genkey   <keyfile>
+  hbacs peek     <archive.hba> [--json]
   hbacs add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [--keyfile <k>]
   hbacs list     <archive.hba> [--json] [--keyfile <k>]
   hbacs tree     <archive.hba> [--keyfile <k>]
@@ -26,6 +27,7 @@ Usage:
   hbacs finish-save <archive.hba> [--json] [--keyfile <k>]
   hbacs convert-client <client-root> <out-root> [--level N] [--part-mb N] [--no-split]
 
+'peek' reads only the header (no key needed): a hint of what the file is, not a check; open is authoritative.
 Every command that saves keeps a spanned set spanned at its recorded part size; 'split' changes
 the part size ('--part-size 0' writes one file). 'finish-save' completes a save that was
 interrupted between its file swaps, from the '.tmp' files it kept, once they verify.
@@ -64,6 +66,31 @@ try
             File.WriteAllBytes(args[1], Codec.RandomBytes(Format.AeadKeySize));
             Console.WriteLine($"wrote {Format.AeadKeySize}-byte key to {args[1]}");
             return 0;
+
+        // peek reads only the 128-byte header: no key, no footer, no trailer. A file that is not an
+        // archive prints is_archive false and exits 0; a file it cannot read is an error (exit 1).
+        case "peek" when args.Length >= 2:
+        {
+            var h = Archive.PeekHeader(args[1]);
+            if (json)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    is_archive = h.IsArchive, encrypted = h.Encrypted, has_dictionary = h.HasDictionary,
+                    any_entry_encrypted = h.AnyEntryEncrypted, version_minor = (int)h.VersionMinor
+                }, jsonOpts));
+                return 0;
+            }
+            Console.WriteLine($"is_archive:          {(h.IsArchive ? "yes" : "no")}");
+            if (h.IsArchive)
+            {
+                Console.WriteLine($"encrypted:           {(h.Encrypted ? "yes" : "no")}");
+                Console.WriteLine($"has_dictionary:      {(h.HasDictionary ? "yes" : "no")}");
+                Console.WriteLine($"any_entry_encrypted: {(h.AnyEntryEncrypted ? "yes" : "no")}");
+                Console.WriteLine($"version_minor:       {h.VersionMinor}");
+            }
+            return 0;
+        }
 
         case "create" when args.Length >= 2:
         {

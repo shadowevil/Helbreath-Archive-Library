@@ -103,6 +103,8 @@ every command. Commands as built (run either tool with no arguments for its usag
 - finish-save <archive> [--json]                     (finish an interrupted save from its
                                                       ".tmp" files; spec.md sect. 8)
 - convert-client <client-root> <out-root> ...        (hbacs only; see conversion.md)
+- peek <archive> [--json]                            (hbacs only; header only, no key: is it an
+                                                      archive, encrypted, dictionary, minor version)
 
 Spanned sets (spec.md sect. 8, 11): every command that saves keeps a spanned set spanned at the
 cap recorded in its parts table, unless the data now fits in the primary, when it writes one
@@ -141,6 +143,19 @@ sharing) until the last copy of the archive is gone, so it reads its own snapsho
 process re-saves the set, and copying over a mounted file in place is refused. An `Hba.Core`
 archive also holds its files (shared for read, write and delete; call `Dispose()`), reading
 payloads on demand (HBA-0037 tracks the difference).
+
+Hba.Core for callers (the Workbench):
+- `Archive.PeekHeader(path)` returns a `HeaderInfo` (`IsArchive`, `Encrypted`, `HasDictionary`,
+  `AnyEntryEncrypted`, `VersionMinor`) from the 128-byte header alone: no key, no trailer read
+  (HBA-0055). A non-HBA or short file gives `IsArchive = false`; a missing or unreadable file
+  throws. On a spanned set only the primary file is an archive. It is a hint for UI flow (ask
+  for a keyfile before opening): the header is not covered by `trailer_hash`, so `Open` stays
+  authoritative.
+- `Entry` concurrency (HBA-0056; the XML doc on `Entry.Raw` is the full contract): `Raw`,
+  `RawSize` and `IsMaterialized` are safe against each other, against `Unload` / `UnloadAll`,
+  and against a save's rebind. `Raw` never returns null; a concurrent unload costs at most a
+  re-decode. The `Raw` setter and `Unload` racing each other, or the setter racing a save, are
+  NOT safe: serialise edits against unloads and saves yourself.
 
 There is no `xcheck` command in either CLI. Cross-validation is a separate script that drives
 both built CLIs: `python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba>]
