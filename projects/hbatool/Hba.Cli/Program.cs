@@ -34,6 +34,8 @@ interrupted between its file swaps, from the '.tmp' files it kept, once they ver
 
 A command that saves checks every entry it carries over and refuses, changing nothing, if any is
 corrupt; it names each one. 'remove' takes several paths, so all of them can be removed in one save.
+On an encrypted archive, list, tree, inspect, stats and verify check the key first and refuse a
+wrong one ('error: wrong key for <archive>', exit 1).
 Any command takes --profile: it prints where a save's time went (to stderr).
 """;
 
@@ -129,10 +131,11 @@ try
         // list, inspect and stats (and tree) read only the directory: Archive.Open reads the header,
         // footer and trailer, and RawSize, StoredSize and the flags come from the index records, so
         // no payload is read or decoded and one corrupt entry cannot abort them. verify and extract
-        // are the commands that read payloads.
+        // are the commands that read payloads. On an encrypted archive, list, tree, inspect, stats and
+        // verify first check the key (OpenKeyChecked: a few small blobs' AEAD tags) and refuse a wrong one.
         case "list" when args.Length >= 2:
         {
-            using var arc = Archive.Open(args[1], key);
+            using var arc = OpenKeyChecked(args[1], key);
             if (json)
             {
                 var rows = arc.Entries().Select(e => new
@@ -152,7 +155,7 @@ try
 
         case "tree" when args.Length >= 2:
         {
-            using var arc = Archive.Open(args[1], key);
+            using var arc = OpenKeyChecked(args[1], key);
             Console.WriteLine(Path.GetFileName(args[1]));
             PrintTree(arc);
             return 0;
@@ -160,7 +163,7 @@ try
 
         case "inspect" when args.Length >= 3:
         {
-            using var arc = Archive.Open(args[1], key);
+            using var arc = OpenKeyChecked(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
             if (json)
@@ -242,7 +245,7 @@ try
 
         case "stats" when args.Length >= 2:
         {
-            using var arc = Archive.Open(args[1], key);
+            using var arc = OpenKeyChecked(args[1], key);
             long raw = 0, stored = 0; int compressed = 0, encrypted = 0;
             foreach (var e in arc.Entries())
             {
@@ -273,8 +276,9 @@ try
 
         case "verify" when args.Length >= 2:
         {
-            using var arc = Archive.Open(args[1], key);
-            // Open validates the header, the trailer hash and the dictionary's AEAD tag. Verify then
+            using var arc = OpenKeyChecked(args[1], key);
+            // Open validates the header, the trailer hash and the dictionary's AEAD tag, and the key
+            // check refuses a wrong key before any entry is reported against it. Verify then
             // streams the entries one at a time (range, AEAD tag, zstd frame, content hash) and
             // records each failure against its entry, so the scan reports every bad entry instead
             // of stopping at the first (spec sect. 4).
@@ -590,6 +594,12 @@ try
             return 1;
     }
 }
+catch (WrongKeyException)
+{
+    // The same line as hbacli (HBA-0019). A wrong key is not an interrupted save: no finish-save hint.
+    Console.Error.WriteLine($"error: wrong key for {args[1]}");
+    return 1;
+}
 catch (Exception ex)
 {
     // A save refused for corrupt entries (CorruptEntriesException) lands here too: its message names
@@ -617,6 +627,24 @@ static void PrintProfile(double wallMs)
     }
     Console.Error.WriteLine($"profile: {"other",-10} {wallMs - accounted,10:0.0}");
     Console.Error.WriteLine($"profile: {"total",-10} {wallMs,10:0.0}");
+}
+
+// Opens an archive and, when it is encrypted, checks the key against a few of its entries
+// (Archive.VerifyKey): a wrong key throws WrongKeyException instead of reading as an archive whose
+// metadata lists fine and whose every entry fails. A missing key is refused by Open, as before.
+static Archive OpenKeyChecked(string path, byte[] key)
+{
+    var arc = Archive.Open(path, key);
+    try
+    {
+        arc.VerifyKey();
+        return arc;
+    }
+    catch
+    {
+        arc.Dispose();
+        throw;
+    }
 }
 
 // Spec sect. 8: a tool that fails to open or verify a set with a '.tmp' next to any of its files says

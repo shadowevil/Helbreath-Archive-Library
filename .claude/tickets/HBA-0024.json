@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-09-30T19:15:37Z",
+  "updated": "2026-10-31T23:47:09Z",
   "links": {
     "commits": [],
     "files": [],
@@ -19,5 +19,5 @@
       "HBA-0016"
     ]
   },
-  "body": "Inconsistent error wording between the CLIs (test agent, 2026-09-30): hbacli's zstd error says \"zstd decompress\" while hbacs says \"zstd decode failed for '<path>'\", and hbacli `extract` with a wrong key does not name the entry, although its `verify` does. hbacs `add` accepts `--level 0` and `--level 99` without error; the level goes to zstd unchecked. toolkit.md now says so.\n\n**Done when:** both CLIs name the entry in every per-entry error with matching wording, and `--level` is range-checked or documented as passed through.\n\nSource: test agent report, 2026-09-30.\n"
+  "body": "Inconsistent error wording between the CLIs (test agent, 2026-09-30): hbacli's zstd error says \"zstd decompress\" while hbacs says \"zstd decode failed for '<path>'\", and hbacli `extract` with a wrong key does not name the entry, although its `verify` does. hbacs `add` accepts `--level 0` and `--level 99` without error; the level goes to zstd unchecked. toolkit.md now says so.\n\n**Done when:** both CLIs name the entry in every per-entry error with matching wording, and `--level` is range-checked or documented as passed through.\n\nSource: test agent report, 2026-09-30.\n\n**Audit, 2026-10-31:** partly fixed. `--level` is documented as unchecked pass-through (`toolkit.md:200`) but still unchecked (`Program.cs:125,432`). zstd wording still differs (`codec.cpp:184` vs `Payload.cs:320`). The `extract` wrong-key point is overtaken by HBA-0054. Remaining scope: zstd wording, the entry name in errors, and `--level`.\n"
 }

@@ -1,0 +1,27 @@
+{
+  "id": "HBA-0060",
+  "summary": "hb::hba accepted any key for zero-length encrypted entries (BCryptDecrypt with a null buffer skipped the tag check)",
+  "status": "in_progress",
+  "severity": "high",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    "crypto",
+    "native",
+    "bug",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-31T23:20:19Z",
+  "updated": "2026-10-31T23:20:19Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hba/src/codec.cpp"
+    ],
+    "tickets": [
+      "HBA-0054"
+    ]
+  },
+  "body": "`hb::hba` accepted any key for a zero-length encrypted entry. `aead_decrypt` (`projects/hba/src/codec.cpp`) passed a null output buffer to `BCryptDecrypt` for an empty plaintext, and Windows reported success without checking the GCM tag. So a wrong key \"decrypted\" every empty encrypted entry, and a tampered empty entry also passed.\n\nFound by the native agent, 2026-10-31, while building `verify_key` (HBA-0054): xcheck's smallest probe is `data/empty.bin` (16 bytes, tag only), so a wrong key passed the check. Fixed in the working tree by passing a dummy buffer so the tag is always verified. Debug selftest case 17 covers it.\n\n**Impact:** no plaintext could leak (the entry is empty), but authentication was skipped for those entries. The game links `hba.lib`, so Helbreath must take the new library whether or not it calls `verify_key`. Not yet checked: whether Hba.Core has the same bug (the HBA-0054 review is checking).\n\n**Done when:** the fix is committed after review, both libraries are verified to reject a wrong key on an empty entry, and `Helbreath SDL3` is told to take the new `hba.lib`.\n"
+}

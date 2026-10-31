@@ -1,7 +1,7 @@
 {
   "id": "HBA-0059",
   "summary": "Hba.Core Entry.Raw setter is not synchronised against Unload or a save (lost edit, empty read)",
-  "status": "open",
+  "status": "wont_do",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "backlog",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-10-31T22:46:14Z",
-  "updated": "2026-10-31T22:46:14Z",
+  "updated": "2026-10-31T23:48:22Z",
   "links": {
     "commits": [],
     "files": [],
@@ -20,5 +20,5 @@
       "HBA-0056"
     ]
   },
-  "body": "`Hba.Core` `Entry`: the `Raw` setter is not synchronised against `Unload` / `UnloadAll` or a save. The setter writes `_raw`, `_blob` and `_rawSize` without ordering. Racing `Unload`, an edit can be lost, and `Raw` can then return an empty array (both `_raw` and `_blob` end up null). Racing a save, old and new state can mix. This is documented as NOT safe on `Entry.Raw` (HBA-0056) but not fixed.\n\nFound by the dotnet agent and confirmed by the read-only review, 2026-10-31 (from reading, not reproduced). It matters to the Workbench if it edits entries on one thread while a save or `UnloadAll` runs on another. It now decodes on the thread pool (its WB-0037).\n\n**Ask:** decide whether `Entry` should be safe for edits under concurrency (a per-entry lock, or one immutable state object swapped atomically) or stay caller-serialised, as documented now.\n\n**Done when:** the decision is recorded; if fixed, a stress test shows no lost edit or empty read, and hba-workbench is told.\n"
+  "body": "`Hba.Core` `Entry`: the `Raw` setter is not synchronised against `Unload` / `UnloadAll` or a save. The setter writes `_raw`, `_blob` and `_rawSize` without ordering. Racing `Unload`, an edit can be lost, and `Raw` can then return an empty array (both `_raw` and `_blob` end up null). Racing a save, old and new state can mix. This is documented as NOT safe on `Entry.Raw` (HBA-0056) but not fixed.\n\nFound by the dotnet agent and confirmed by the read-only review, 2026-10-31 (from reading, not reproduced). It matters to the Workbench if it edits entries on one thread while a save or `UnloadAll` runs on another. It now decodes on the thread pool (its WB-0037).\n\n**Ask:** decide whether `Entry` should be safe for edits under concurrency (a per-entry lock, or one immutable state object swapped atomically) or stay caller-serialised, as documented now.\n\n**Done when:** the decision is recorded; if fixed, a stress test shows no lost edit or empty read, and hba-workbench is told.\n\n**Decision, 2026-10-31** (user: \"go with your recommendations on the decision tickets\"): callers serialise writes to an entry themselves; the library adds no locking. Already documented in the XML doc on `Entry.Raw` (`projects/hbatool/Hba.Core/Archive.cs:48-58`, as of 2026-10-31): reads are safe, the setter racing Unload or a save is not.\n"
 }

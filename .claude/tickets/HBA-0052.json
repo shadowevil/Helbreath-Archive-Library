@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-10-01T02:02:49Z",
-  "updated": "2026-10-01T02:02:49Z",
+  "updated": "2026-10-31T23:47:10Z",
   "links": {
     "commits": [],
     "files": [],
@@ -19,5 +19,5 @@
       "HBA-0036"
     ]
   },
-  "body": "Spec sect. 4 lets entries share one blob. Neither writer produces a shared blob, and Hba.Core's save writes each entry's blob separately, so re-saving a deduplicated archive expands it (dotnet report; hb::hba unverified). Both savers have a \"check a shared blob once\" path in the HBA-0036 save-time check that no test reaches, because no fixture has two records sharing a blob. The spec does not say whether a writer must preserve sharing on a re-save.\n\n**Done when:** the spec states whether sharing is preserved on re-save; a hand-built fixture with two records on one blob is in `tools/xcheck/` and both CLIs read, verify and re-save it as the spec says.\n\nSource: native and dotnet agent reports, HBA-0036 follow-up, 2026-09-30.\n"
+  "body": "Spec sect. 4 lets entries share one blob. Neither writer produces a shared blob, and Hba.Core's save writes each entry's blob separately, so re-saving a deduplicated archive expands it (dotnet report; hb::hba unverified). Both savers have a \"check a shared blob once\" path in the HBA-0036 save-time check that no test reaches, because no fixture has two records sharing a blob. The spec does not say whether a writer must preserve sharing on a re-save.\n\n**Done when:** the spec states whether sharing is preserved on re-save; a hand-built fixture with two records on one blob is in `tools/xcheck/` and both CLIs read, verify and re-save it as the spec says.\n\nSource: native and dotnet agent reports, HBA-0036 follow-up, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid. `tools/xcheck/xcheck.py:131` has a duplicate-content file, but the comment at `xcheck.py:705` says a shared blob would fail two entries. No hand-built fixture with two records on one blob exists.\n"
 }

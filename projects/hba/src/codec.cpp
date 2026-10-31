@@ -1,5 +1,7 @@
 #include "hba/codec.h"
 
+#include "aead_error.h"
+
 // ZSTD_findDecompressedSize / ZSTD_decompressBound (static-linking-only API) size a blob's output
 // before we allocate it. zstd is vendored and linked statically, so that API is available here.
 #define ZSTD_STATIC_LINKING_ONLY
@@ -27,6 +29,11 @@ namespace
 {
 
 [[nodiscard]] bool nt_success(NTSTATUS status) { return status >= 0; }
+
+// What BCryptDecrypt returns when a GCM tag does not match (STATUS_AUTH_TAG_MISMATCH in
+// ntstatus.h, which windows.h does not bring in): the one status that means "does not
+// authenticate" rather than "the call itself failed".
+constexpr NTSTATUS status_auth_tag_mismatch = static_cast<NTSTATUS>(0xC000A002L);
 
 void check_nt(NTSTATUS status, const char* what)
 {
@@ -268,16 +275,27 @@ std::vector<std::uint8_t> aead_decrypt(std::span<const std::uint8_t> key,
 	BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
 	fill_auth_info(info, nonce, aad, tag.data(), tag.size());
 
+	// An empty plaintext (a zero-length entry) still has a tag to check. Given null data pointers,
+	// BCryptDecrypt returns success without checking it, so any key "authenticated" an empty
+	// entry (HBA-0054); point both buffers at a dummy byte instead (lengths stay 0).
 	std::vector<std::uint8_t> out(cipher_size);
+	std::uint8_t empty_dummy = 0;
+	PUCHAR input = const_cast<PUCHAR>(ciphertext_with_tag.data());
+	PUCHAR output = out.data();
+	if (cipher_size == 0)
+	{
+		input = &empty_dummy;
+		output = &empty_dummy;
+	}
 	ULONG produced = 0;
 	const NTSTATUS status =
-		BCryptDecrypt(key_handle.handle(), const_cast<PUCHAR>(ciphertext_with_tag.data()),
-		              static_cast<ULONG>(cipher_size), &info, nullptr, 0, out.data(),
+		BCryptDecrypt(key_handle.handle(), input, static_cast<ULONG>(cipher_size), &info, nullptr, 0, output,
 		              static_cast<ULONG>(cipher_size), &produced, 0);
-	if (!nt_success(status))
+	if (status == status_auth_tag_mismatch)
 	{
-		throw std::runtime_error("hba crypto: decrypt/authentication failed (wrong key or tampered)");
+		throw detail::aead_authentication_failed("hba crypto: decrypt/authentication failed (wrong key or tampered)");
 	}
+	check_nt(status, "decrypt");
 	return out;
 }
 

@@ -40,6 +40,9 @@ internal sealed class VolumeSet : IDisposable
 
     public int VolumeCount => _paths.Length;
 
+    // The primary .hba, as its path was given to Open or to the save that wrote it.
+    public string PrimaryPath => _paths[0];
+
     public static SafeFileHandle OpenRead(string path) =>
         File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
             FileOptions.RandomAccess);
@@ -267,19 +270,7 @@ internal static class Payload
         {
             try
             {
-                int plainLen = Math.Max(0, stage.Count - Format.AeadTagSize);
-                byte[] plain = scratch?.Plain(plainLen) ?? new byte[plainLen];
-                byte[] aad = BuildEntryAad(blob.StoredPath, blob.Hash);
-                if (scratch != null)
-                {
-                    Codec.AeadDecrypt(scratch.Gcm(blob.Key!), blob.Nonce, stage, plain.AsSpan(0, plainLen), aad);
-                }
-                else
-                {
-                    using var gcm = new AesGcm(blob.Key!, Format.AeadTagSize);
-                    Codec.AeadDecrypt(gcm, blob.Nonce, stage, plain.AsSpan(0, plainLen), aad);
-                }
-                stage = new ArraySegment<byte>(plain, 0, plainLen);
+                stage = Decrypt(blob, stage, scratch);
             }
             catch (Exception ex)
             {
@@ -344,6 +335,32 @@ internal static class Payload
         }
         return stage;
     }
+
+    // The AEAD layer of an encrypted blob's stored bytes: authenticates and decrypts under the blob's
+    // key, nonce and AAD (spec sect. 9). Throws as Codec.AeadDecrypt does; the plaintext lies in a
+    // scratch buffer when scratch is given.
+    private static ArraySegment<byte> Decrypt(Blob blob, ArraySegment<byte> stage, DecodeScratch? scratch)
+    {
+        int plainLen = Math.Max(0, stage.Count - Format.AeadTagSize);
+        byte[] plain = scratch?.Plain(plainLen) ?? new byte[plainLen];
+        byte[] aad = BuildEntryAad(blob.StoredPath, blob.Hash);
+        if (scratch != null)
+        {
+            Codec.AeadDecrypt(scratch.Gcm(blob.Key!), blob.Nonce, stage, plain.AsSpan(0, plainLen), aad);
+        }
+        else
+        {
+            using var gcm = new AesGcm(blob.Key!, Format.AeadTagSize);
+            Codec.AeadDecrypt(gcm, blob.Nonce, stage, plain.AsSpan(0, plainLen), aad);
+        }
+        return new ArraySegment<byte>(plain, 0, plainLen);
+    }
+
+    // Reads an encrypted blob and takes off only its AEAD layer: no decompress, no content hash
+    // (Archive.VerifyKey). Throws on a bad range or a short read, and as Codec.AeadDecrypt does on a
+    // tag that does not authenticate. The plaintext is discarded.
+    public static void Authenticate(Blob blob, string displayPath, DecodeScratch scratch) =>
+        Decrypt(blob, ReadStored(blob, displayPath, scratch), scratch);
 
     public static byte[] BuildEntryAad(string path, byte[] contentHash)
     {

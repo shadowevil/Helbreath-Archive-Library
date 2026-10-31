@@ -157,6 +157,26 @@ Hba.Core for callers (the Workbench):
   re-decode. The `Raw` setter and `Unload` racing each other, or the setter racing a save, are
   NOT safe: serialise edits against unloads and saves yourself.
 
+Wrong-key check (HBA-0054; no format change): `Archive.VerifyKey()` (C#) and
+`hb::hba::archive::verify_key()` (C++) are opt-in after opening. They trial-decrypt (AEAD only)
+up to 3 of the smallest encrypted entries, smallest `stored_size` first, ties by path.
+- **All probes fail the tag check:** throws the wrong-key error, `WrongKeyException : IOException`
+  in C# (with `ArchivePath`) or `hb::hba::wrong_key_error` in C++.
+- **One probe passes:** returns.
+- **No probe passes, but one failed for another reason:** throws an ordinary read error.
+- **Returns at once** for an unencrypted archive, one with no encrypted entries on disk, or one
+  with an encrypted dictionary (opening already proved the key).
+
+Limits:
+- If all 3 smallest entries are tampered, a right key reads as wrong (AES-GCM can't tell them
+  apart).
+- An archive with no encrypted entries yet can't prove a key: a wrong key passes, and entries
+  added under it are sealed with that key.
+
+Both CLIs refuse a wrong key on list, tree, inspect, stats and verify with
+`error: wrong key for <archive>` (exit 1). hbacli also refuses on extract, extract-all,
+train-dict and the saving commands, before anything is written (HBA-0061 tracks aligning hbacs).
+
 There is no `xcheck` command in either CLI. Cross-validation is a separate script that drives
 both built CLIs: `python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba>]
 [--hbacli <exe>] [--hbacs <exe>]`. Its sections:

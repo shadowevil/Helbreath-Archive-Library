@@ -63,7 +63,8 @@ Usage:
 Any command takes --profile: it prints where its time went (read, decode, a save's check of the
 entries it copies, encode, write, flush, re-read proof, swap) to stderr when it ends.
 
-An encrypted archive requires the same --keyfile on every later command. A spanned set stays
+An encrypted archive requires the same --keyfile on every later command; a wrong key is refused.
+A spanned set stays
 spanned at its recorded part size through every command that saves it; 'split' changes that.
 add, remove, move, compact and split copy every entry they do not change as it is stored, and
 check each entry they copy: if one is corrupt the command fails, names every corrupt entry and
@@ -263,6 +264,44 @@ nlohmann::ordered_json meta_json(const entry& item)
 	return out;
 }
 
+// edit() for the mutating commands, with the key checked first (HBA-0054): a wrong key is refused
+// as one, instead of by the save naming every entry it could not verify.
+[[nodiscard]] archive edit_checked(const fs::path& archive_path, key_span key)
+{
+	archive arc = archive::edit(archive_path, key);
+	arc.verify_key();
+	return arc;
+}
+
+// open() for the commands that decode every entry. open() already fails on a wrong key, at the
+// first entry it cannot decrypt; when it fails, the key is checked on a mount so a wrong key is
+// named as one. Any other failure, and anything the check itself cannot tell, keeps open()'s error.
+[[nodiscard]] archive open_checked(const fs::path& archive_path, key_span key)
+{
+	try
+	{
+		return archive::open(archive_path, key);
+	}
+	catch (const std::runtime_error&)
+	{
+		if (!key.empty())
+		{
+			try
+			{
+				archive::mount(archive_path, key).verify_key();
+			}
+			catch (const hb::hba::wrong_key_error&)
+			{
+				throw;
+			}
+			catch (const std::exception&)
+			{
+			}
+		}
+		throw;
+	}
+}
+
 int cmd_genkey(const fs::path& keyfile)
 {
 	std::array<std::uint8_t, hb::hba::aead_key_size> key{};
@@ -296,7 +335,7 @@ int cmd_create(const fs::path& archive_path, bool encrypt, key_span key)
 int cmd_add(const fs::path& archive_path, const std::string& entry_path, const fs::path& file,
             entry_type type, key_span key)
 {
-	archive arc = archive::edit(archive_path, key);
+	archive arc = edit_checked(archive_path, key);
 	entry item;
 	item.path = entry_path;
 	item.raw = read_file(file);
@@ -320,10 +359,12 @@ int cmd_add(const fs::path& archive_path, const std::string& entry_path, const f
 
 // list, tree, inspect and stats only report directory metadata, so they mount() the archive and
 // never decode a payload: they are fast, and one corrupt entry does not stop them (verify and
-// extract are the commands that check content).
+// extract are the commands that check content). On an encrypted archive each first checks the key
+// (verify_key: a few small trial decrypts), so a wrong key is refused instead of listed (HBA-0019).
 int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 {
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key();
 	if (as_json)
 	{
 		nlohmann::ordered_json out = nlohmann::ordered_json::array();
@@ -353,6 +394,7 @@ int cmd_list(const fs::path& archive_path, bool as_json, key_span key)
 int cmd_tree(const fs::path& archive_path, key_span key)
 {
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key();
 	std::map<std::string, std::vector<std::string>> children;
 	for (const entry* item : arc.entries())
 	{
@@ -397,6 +439,7 @@ int cmd_tree(const fs::path& archive_path, key_span key)
 int cmd_inspect(const fs::path& archive_path, const std::string& entry_path, bool as_json, key_span key)
 {
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key();
 	const entry* item = arc.find(entry_path);
 	if (item == nullptr)
 	{
@@ -441,6 +484,7 @@ int cmd_extract(const fs::path& archive_path, const std::string& entry_path, con
 	// Mount and decode only the requested entry. materialize() verifies content_hash and throws
 	// on a mismatch before any output file is created.
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key(); // a wrong key is named as one, not as a failed entry
 	if (!arc.contains(entry_path))
 	{
 		std::cerr << std::format("not found: {}\n", entry_path);
@@ -456,7 +500,7 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 {
 	// open() verifies every entry's content_hash before returning, so nothing is written unless
 	// the whole archive decodes clean.
-	const archive arc = archive::open(archive_path, key);
+	const archive arc = open_checked(archive_path, key);
 	for (const entry* item : arc.entries())
 	{
 		write_file(out_dir / fs::path(item->path), item->raw);
@@ -470,7 +514,7 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 // archive fails the command before anything is saved; one given twice counts once.
 int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_paths, key_span key)
 {
-	archive arc = archive::edit(archive_path, key);
+	archive arc = edit_checked(archive_path, key);
 	bool all_found = true;
 	for (const std::string& entry_path : entry_paths)
 	{
@@ -505,7 +549,7 @@ int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const 
 {
 	// An encrypted entry is bound to its path, so each moved one is decrypted and sealed again
 	// under a fresh nonce by the save; nothing is decompressed.
-	archive arc = archive::edit(archive_path, key);
+	archive arc = edit_checked(archive_path, key);
 	const std::size_t moved = arc.move(old_prefix, new_prefix);
 	arc.save(archive_path, key);
 	std::cout << std::format("moved {} entr{} : {} -> {}\n", moved, moved == 1 ? "y" : "ies",
@@ -518,7 +562,7 @@ int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span 
 	// Training reads every payload, so the archive is open()ed (decoded and verified) once. A save
 	// would by itself encode again only the entries compressed against the old dictionary; the
 	// explicit recompress makes it compress every entry against the new one.
-	archive arc = archive::open(archive_path, key);
+	archive arc = open_checked(archive_path, key);
 	const std::size_t size = arc.train_dictionary(capacity);
 	(void)arc.recompress_all();
 	arc.save(archive_path, key);
@@ -535,7 +579,7 @@ int cmd_compact(const fs::path& archive_path, key_span key)
 {
 	// save() always writes a clean, dead-space-free file, so compact == edit + save: every live
 	// blob is copied as stored, in index order.
-	archive arc = archive::edit(archive_path, key);
+	archive arc = edit_checked(archive_path, key);
 	arc.save(archive_path, key);
 	std::cout << std::format("compacted {} ({} entries)\n", archive_path.string(), arc.size());
 	return 0;
@@ -544,6 +588,7 @@ int cmd_compact(const fs::path& archive_path, key_span key)
 int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 {
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key();
 	std::uint64_t raw_total = 0;
 	std::uint64_t stored_total = 0;
 	std::size_t compressed = 0;
@@ -584,8 +629,10 @@ int cmd_verify(const fs::path& archive_path, std::string_view archive_arg, bool 
 	// mount() validates the footer trailer hash (and the dictionary's AEAD tag). Each entry is
 	// then decoded on its own: materialize() checks the AEAD tag and content_hash and throws on
 	// a failure, which is recorded against that entry so the scan reports every bad entry
-	// instead of stopping at the first (spec sect. 4). open() would fail the whole archive.
+	// instead of stopping at the first (spec sect. 4). open() would fail the whole archive. A wrong
+	// key is refused first as one (verify_key), not reported as every entry failing (HBA-0019).
 	const archive arc = archive::mount(archive_path, key);
+	arc.verify_key();
 	std::vector<std::string> bad;
 	std::vector<std::string> reasons;
 	for (const entry* item : arc.entries())
@@ -637,7 +684,7 @@ int cmd_split(const fs::path& archive_path, std::uint64_t part_size, key_span ke
 {
 	// The archive is written in the new shape: a spanned set at part_size, or one file (sidecars
 	// removed) for 0. Later commands keep that shape. The blobs are copied as stored.
-	archive arc = archive::edit(archive_path, key);
+	archive arc = edit_checked(archive_path, key);
 	std::vector<fs::path> files{archive_path};
 	if (part_size == 0)
 	{
@@ -2348,6 +2395,252 @@ int cmd_selftest()
 		ok = ok && shape_ok && raw_ok && zstd_ok && encrypted_ok && both_ok && spanned_ok && once_ok;
 	}
 
+	// 17) verify_key (HBA-0054): the right key passes on open, edit and mount; a wrong key with no
+	// dictionary is accepted by mount and edit but refused by verify_key with wrong_key_error; a
+	// wrong key with an encrypted dictionary is already refused at open; an unencrypted archive
+	// returns at once; one tampered entry among several does not read as a wrong key, and still
+	// fails its own read; in a spanned set the probes read the smallest blobs from a sidecar; a
+	// zero-length entry authenticates only under the right key; and a probe that fails other than
+	// by its tag is reported as that entry's read error.
+	{
+		const fs::path base = fs::temp_directory_path() / "hba_selftest_key.hba";
+		std::error_code ec;
+		const auto file_of = [&base](int v) { return v == 0 ? base : fs::path(base) += std::format("p{}", v); };
+		const auto cleanup = [&]
+		{
+			for (int v = 0; v < 16; ++v)
+			{
+				fs::remove(file_of(v), ec);
+			}
+		};
+		const auto flip = [](const fs::path& file, std::uint64_t at)
+		{
+			std::vector<std::uint8_t> bytes = read_file(file);
+			bytes[static_cast<std::size_t>(at)] ^= 0x01;
+			write_file(file, bytes);
+		};
+		// 0 = returns, 1 = wrong_key_error naming the archive, 2 = any other error.
+		const auto outcome = [&](const std::function<void()>& call)
+		{
+			try
+			{
+				call();
+				return 0;
+			}
+			catch (const hb::hba::wrong_key_error& error)
+			{
+				const std::string_view text = error.what();
+				return text.find("wrong key for") != std::string_view::npos &&
+				               text.find(base.filename().string()) != std::string_view::npos
+				           ? 1
+				           : 2;
+			}
+			catch (const std::exception&)
+			{
+				return 2;
+			}
+		};
+		const std::vector<std::uint8_t> key(hb::hba::aead_key_size, 0x3A);
+		std::vector<std::uint8_t> wrong = key;
+		wrong[31] ^= 0x80;
+		const auto small_entry = [](int i)
+		{
+			entry e;
+			e.path = std::format("zz/small/{}", i);
+			e.raw.assign(64, static_cast<std::uint8_t>(0x40 + i));
+			e.compress = false; // stored_size = 64 + 16 (tag): the smallest blobs, and predictable
+			return e;
+		};
+
+		cleanup();
+		archive sealed = build_sample_archive();
+		for (int i = 0; i < 4; ++i)
+		{
+			sealed.add(split_blob(i));
+		}
+		sealed.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		sealed.save(base, key);
+
+		// Right key: open, edit and mount all pass.
+		const bool right_ok = outcome([&] { archive::open(base, key).verify_key(); }) == 0 &&
+		                      outcome([&] { archive::edit(base, key).verify_key(); }) == 0 &&
+		                      outcome([&] { archive::mount(base, key).verify_key(); }) == 0;
+		std::cout << std::format("  verify_key passes the right key (open, edit, mount): {}\n", right_ok ? "ok" : "FAIL");
+
+		// Wrong key, no dictionary: mount and edit accept it, verify_key refuses it; open() fails
+		// at its first entry as before.
+		const bool wrong_ok = outcome([&] { (void)archive::mount(base, wrong); }) == 0 &&
+		                      outcome([&] { archive::mount(base, wrong).verify_key(); }) == 1 &&
+		                      outcome([&] { archive::edit(base, wrong).verify_key(); }) == 1 &&
+		                      outcome([&] { (void)archive::open(base, wrong); }) == 2;
+		std::cout << std::format("  a wrong key with no dictionary throws wrong_key_error: {}\n", wrong_ok ? "ok" : "FAIL");
+
+		// One tampered entry among several (the smallest one, so it is probed first), right key:
+		// verify_key returns, the entry still fails its read, and the others read.
+		std::string smallest;
+		{
+			const archive mounted = archive::mount(base, key);
+			std::uint64_t least = ~0ull;
+			for (const entry* item : mounted.entries())
+			{
+				if (item->stored_size < least)
+				{
+					least = item->stored_size;
+					smallest = item->path;
+				}
+			}
+		}
+		const blob_span victim = stored_span(base, smallest);
+		flip(base, victim.offset + victim.size / 2);
+		bool tamper_ok = false;
+		{
+			const archive mounted = archive::mount(base, key);
+			tamper_ok = outcome([&] { mounted.verify_key(); }) == 0 &&
+			            outcome([&] { (void)mounted.materialize(smallest); }) == 2 &&
+			            mounted.materialize("data/blob/002") == split_blob(2).raw;
+		}
+		std::cout << std::format("  one tampered entry ({}) is not a wrong key and still fails its read: {}\n", smallest,
+		                         tamper_ok ? "ok" : "FAIL");
+
+		// Encrypted dictionary: a wrong key is refused at open, edit and mount (the dictionary's
+		// tag); with the right key verify_key returns without probing.
+		archive dict_archive = sealed;
+		for (int i = 0; i < 8; ++i)
+		{
+			entry e;
+			e.path = std::format("sprites/pad/{}", i);
+			e.raw.assign(2048, static_cast<std::uint8_t>(i * 17 + 3));
+			dict_archive.add(std::move(e));
+		}
+		const bool trained = dict_archive.train_dictionary(default_dictionary_capacity) > 0;
+		dict_archive.save(base, key);
+		const bool dict_ok = trained && outcome([&] { (void)archive::open(base, wrong); }) == 2 &&
+		                     outcome([&] { (void)archive::edit(base, wrong); }) == 2 &&
+		                     outcome([&] { (void)archive::mount(base, wrong); }) == 2 &&
+		                     outcome([&] { archive::mount(base, key).verify_key(); }) == 0;
+		std::cout << std::format("  a wrong key with an encrypted dictionary is refused at open: {}\n",
+		                         dict_ok ? "ok" : "FAIL");
+
+		// Unencrypted: returns at once, with no key or any key.
+		build_sample_archive().save(base, {});
+		const bool clear_ok = outcome([&] { archive::mount(base, {}).verify_key(); }) == 0 &&
+		                      outcome([&] { archive::mount(base, wrong).verify_key(); }) == 0 &&
+		                      outcome([&] { archive().verify_key(); }) == 0;
+		std::cout << std::format("  an unencrypted archive returns at once: {}\n", clear_ok ? "ok" : "FAIL");
+
+		// Spanned: the three smallest blobs are written last, so they sit at the end of the last
+		// sidecar (80 bytes each, 16-aligned, no padding). A wrong key is refused, the right key
+		// passes on mount and open; with two of the three tampered the third still passes, and with
+		// all three tampered they read as a wrong key (AES-GCM cannot tell the two apart), which
+		// shows the probes are exactly those three, read from the sidecar.
+		cleanup();
+		archive spanned_source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			spanned_source.add(noise_blob(i));
+		}
+		for (int i = 0; i < 3; ++i)
+		{
+			spanned_source.add(small_entry(i));
+		}
+		spanned_source.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, key);
+		bool spanned_ok = files.size() >= 3;
+		if (spanned_ok)
+		{
+			spanned_ok = outcome([&] { archive::mount(base, wrong).verify_key(); }) == 1 &&
+			             outcome([&] { archive::edit(base, wrong).verify_key(); }) == 1 &&
+			             outcome([&] { archive::mount(base, key).verify_key(); }) == 0 &&
+			             outcome([&] { archive::open(base, key).verify_key(); }) == 0;
+			const fs::path& last = files.back();
+			const std::uint64_t end = fs::file_size(last);
+			flip(last, end - 240 + 40); // zz/small/0
+			flip(last, end - 160 + 40); // zz/small/1
+			spanned_ok = spanned_ok && outcome([&] { archive::mount(base, key).verify_key(); }) == 0;
+			flip(last, end - 80 + 40); // zz/small/2
+			{
+				const archive mounted = archive::mount(base, key);
+				spanned_ok = spanned_ok && outcome([&] { mounted.verify_key(); }) == 1 &&
+				             outcome([&] { (void)mounted.materialize("zz/small/2"); }) == 2 &&
+				             mounted.materialize(noise_blob(0).path) == noise_blob(0).raw;
+			}
+		}
+		std::cout << std::format("  a spanned encrypted set: wrong key refused, probes read the sidecar: {}\n",
+		                         spanned_ok ? "ok" : "FAIL");
+
+		// A zero-length encrypted entry is authenticated too: its blob is the tag alone, and CNG
+		// skipped the tag check for it when handed a null buffer, so any key passed it.
+		cleanup();
+		archive empty_only;
+		entry empty_entry;
+		empty_entry.path = "data/empty.bin";
+		empty_only.add(empty_entry);
+		empty_only.add(small_entry(0));
+		empty_only.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		empty_only.save(base, key);
+		const bool empty_ok = outcome([&] { archive::mount(base, key).verify_key(); }) == 0 &&
+		                      outcome([&] { archive::mount(base, wrong).verify_key(); }) == 1 &&
+		                      outcome([&] { (void)archive::mount(base, wrong).materialize("data/empty.bin"); }) == 2 &&
+		                      archive::open(base, key).find("data/empty.bin")->raw.empty();
+		std::cout << std::format("  a zero-length encrypted entry does not authenticate under a wrong key: {}\n",
+		                         empty_ok ? "ok" : "FAIL");
+
+		// A probe that fails for a reason other than the tag (here a blob shorter than a tag: the
+		// record's stored_size patched to 8, the trailer hash recomputed) is that entry's read
+		// error, with the right key or a wrong one, never wrong_key_error.
+		archive one_entry;
+		one_entry.add(small_entry(0));
+		one_entry.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		one_entry.save(base, key);
+		bool short_ok = false;
+		{
+			std::vector<std::uint8_t> bytes = read_file(base);
+			const auto get = [&bytes](std::size_t at, std::size_t width)
+			{
+				std::uint64_t value = 0;
+				for (std::size_t i = width; i-- > 0;)
+				{
+					value = (value << 8) | bytes[at + i];
+				}
+				return value;
+			};
+			const std::size_t record = static_cast<std::size_t>(get(96, 8)); // the only index record
+			for (std::size_t i = 0; i < 8; ++i)
+			{
+				bytes[record + 32 + i] = static_cast<std::uint8_t>(i == 0 ? 8 : 0); // stored_size = 8
+			}
+			const std::size_t footer = bytes.size() - hb::hba::footer_size;
+			const std::size_t trailer = static_cast<std::size_t>(get(footer, 8));
+			const hb::hba::content_digest digest =
+				hb::hba::hash_content(std::span<const std::uint8_t>(bytes.data() + trailer, footer - trailer));
+			std::copy(digest.begin(), digest.end(), bytes.begin() + static_cast<std::ptrdiff_t>(footer + 8));
+			write_file(base, bytes);
+			const auto read_error = [&](key_span k)
+			{
+				try
+				{
+					archive::mount(base, k).verify_key();
+					return false;
+				}
+				catch (const hb::hba::wrong_key_error&)
+				{
+					return false;
+				}
+				catch (const std::exception& error)
+				{
+					return std::string_view(error.what()).find("key check could not read 'zz/small/0'") !=
+					       std::string_view::npos;
+				}
+			};
+			short_ok = read_error(key) && read_error(wrong);
+		}
+		std::cout << std::format("  a probe that fails other than by its tag is a read error, not a wrong key: {}\n",
+		                         short_ok ? "ok" : "FAIL");
+		cleanup();
+
+		ok = ok && right_ok && wrong_ok && tamper_ok && dict_ok && clear_ok && spanned_ok && empty_ok && short_ok;
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
@@ -2535,6 +2828,12 @@ int run(std::span<const std::string_view> args)
 		}
 
 		std::cout << usage;
+		return 1;
+	}
+	catch (const hb::hba::wrong_key_error&)
+	{
+		// The one wording both toolkit CLIs use (HBA-0019), naming the archive as it was given.
+		std::cerr << std::format("error: wrong key for {}\n", args.size() >= 2 ? args[1] : std::string_view{});
 		return 1;
 	}
 	catch (const std::exception& error)

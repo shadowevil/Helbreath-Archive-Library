@@ -1,0 +1,26 @@
+{
+  "id": "HBA-0061",
+  "summary": "Wrong-key handling differs between the CLIs: dictionary-archive message and command coverage",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    "crypto",
+    "xcheck",
+    "native",
+    "dotnet"
+  ],
+  "author": "pm",
+  "created": "2026-10-31T23:20:19Z",
+  "updated": "2026-10-31T23:47:11Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0054",
+      "HBA-0019"
+    ]
+  },
+  "body": "Two CLI inconsistencies left after HBA-0054 / HBA-0019 (found by the native agent, 2026-10-31):\n\n1. **Dictionary archives.** A wrong key on an archive with an encrypted dictionary is refused at open with `error: hba crypto: decrypt/authentication failed (wrong key or tampered)`, not `error: wrong key for <archive>`. Both CLIs exit 1, so xcheck (which compares exit codes) passes. A fix: open/mount throws the wrong-key error when the dictionary's tag fails. The HBA-0054 contract left open unchanged, so this needs a PM call.\n2. **Command coverage.** hbacli also checks the key on `extract`, `extract-all`, `train-dict` and the saving commands (`add`, `remove`, `move`, `compact`, `split`), refusing before any save. hbacs checks only `list`, `tree`, `inspect`, `stats` and `verify`.\n\n**Done when:** both CLIs give the same message and coverage for a wrong key, and xcheck compares the message, not only the exit code.\n\n**Review detail, 2026-10-31 (HBA-0054 security review, verified):** hbacs's saving commands refuse a wrong key as `save ... refused: N corrupt entries; nothing was changed`, writing nothing, and hbacs `extract` says `decrypt failed for '<path>'` where hbacli says `wrong key for`. Both exit 1.\n\n**Audit, 2026-10-31:** still valid. In the uncommitted HBA-0054 tree hbacli refuses a wrong key before extract, extract-all, train-dict and the saving commands; hbacs only on list/tree/inspect/stats/verify. The dictionary-archive message still differs (`codec.cpp:296`).\n"
+}

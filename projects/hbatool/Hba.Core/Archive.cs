@@ -152,6 +152,7 @@ public sealed partial class Archive : IDisposable
     private long _partSizeBytes;
     private bool _capUnknown; // opened from a spanned set whose parts table records no cap (part_size_bytes 0)
     private VolumeSet? _source; // the files lazy entries read from; null for an archive never opened or saved
+    private bool _keyProvenAtOpen; // Open authenticated an encrypted dictionary under the key (VerifyKey has nothing to add)
 
     public EncryptionAlgo Encryption { get; set; } = EncryptionAlgo.None;
     public IReadOnlyList<byte> Uuid => _uuid;
@@ -1146,6 +1147,7 @@ public sealed partial class Archive : IDisposable
                 byte[] dnonce = dictBytes.Slice(0, Format.AeadNonceSize).ToArray();
                 byte[] ciphertext = dictBytes.Slice(Format.AeadNonceSize).ToArray();
                 arc._dictionary = Codec.AeadDecrypt(keyArr!, dnonce, ciphertext, DictAad);
+                arc._keyProvenAtOpen = true;
             }
             else
             {
@@ -1313,6 +1315,69 @@ public sealed partial class Archive : IDisposable
         }
         failures.Sort((a, b) => string.CompareOrdinal(a.Path, b.Path));
         return failures;
+    }
+
+    private const int KeyProbeCount = 3;
+
+    // Checks that the key the archive was opened with is the one it was written with (HBA-0054), which
+    // Open alone proves only when there is an encrypted dictionary to authenticate. It trial-decrypts
+    // the stored blobs of up to KeyProbeCount of the smallest encrypted entries on disk (by stored_size,
+    // ties by path, ordinal): the AEAD layer only, with no decompress and no content hash.
+    // - Every probe fails AEAD authentication: throws WrongKeyException ("wrong key for <archive>").
+    // - At least one probe authenticates: returns. Another entry failing later is still an entry-level
+    //   error (wrong key or tampered), as before.
+    // - No probe authenticates and one failed for another reason (a bad range, a blob too short for a
+    //   tag, a short read): that entry's InvalidDataException is thrown, since it says nothing of the key.
+    // - Unencrypted archive, no encrypted entry on disk, or an encrypted dictionary that Open already
+    //   authenticated: returns at once, reading nothing.
+    // What is encrypted is decided from each entry's blob, the record as opened or last saved, never
+    // from the settable Encryption property, so setting it before the call cannot skip the check.
+    // Read-only: nothing is decoded onto the entries or cached, so it may run alongside readers (Raw).
+    public void VerifyKey()
+    {
+        if (_keyProvenAtOpen) return;
+        var probes = new List<(Entry Entry, Blob Blob)>();
+        foreach (var e in _entries)
+        {
+            var blob = e.Blob; // one read: a save may rebind it on another thread
+            if (blob is { Key: not null } && (blob.Flags & Format.EntryFlagEncrypted) != 0) probes.Add((e, blob));
+        }
+        if (probes.Count == 0) return;
+        probes.Sort((a, b) =>
+        {
+            int bySize = a.Blob.Stored.CompareTo(b.Blob.Stored);
+            return bySize != 0 ? bySize : string.CompareOrdinal(a.Entry.Path, b.Entry.Path);
+        });
+
+        using var scratch = new DecodeScratch();
+        InvalidDataException? other = null;
+        for (int i = 0; i < Math.Min(KeyProbeCount, probes.Count); i++)
+        {
+            var (e, blob) = probes[i];
+            try
+            {
+                try
+                {
+                    Payload.Authenticate(blob, e.Path, scratch);
+                }
+                catch (ObjectDisposedException) when (e.Blob is { } rebound && !ReferenceEquals(rebound, blob))
+                {
+                    // A save rebound this entry to its new file and closed the old one mid-read (as Entry.Raw).
+                    Payload.Authenticate(rebound, e.Path, scratch);
+                }
+                return; // one entry authenticates under this key
+            }
+            catch (InvalidDataException ex) when (ex.InnerException is System.Security.Cryptography.AuthenticationTagMismatchException)
+            {
+                // The tag does not authenticate: a wrong key, or this one entry tampered.
+            }
+            catch (InvalidDataException ex)
+            {
+                other ??= new InvalidDataException($"key check could not read '{e.Path}': {ex.Message}", ex);
+            }
+        }
+        if (other != null) throw other;
+        throw new WrongKeyException(_source?.PrimaryPath ?? "<unsaved archive>");
     }
 
     // Closes the archive's file handles. Entries already resident keep their bytes; reading a
