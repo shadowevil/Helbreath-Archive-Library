@@ -1,0 +1,25 @@
+{
+  "id": "HBA-0056",
+  "summary": "Entry.Raw can return null when Unload/UnloadAll races it on another thread; document Entry's concurrency contract",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "backlog",
+  "tags": [
+    "dotnet",
+    "bug",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-31T22:27:31Z",
+  "updated": "2026-10-31T22:27:31Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hbatool/Hba.Core/Archive.cs:36-48",
+      "projects/hbatool/Hba.Core/Archive.cs:93"
+    ],
+    "tickets": []
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-10-31 via cross-session message (their ticket WB-0041).\n\n`Entry.Raw` can return null from a non-nullable `byte[]` when `Unload()` races it on another thread.\n\n**Facts (code as of 2026-10-31, read only, not run):**\n- `Archive.cs:36-48`: the `Raw` getter stores the decoded array in the field `_raw`, then returns the field (`return _raw;` at :48), not a local.\n- `Archive.cs:93`: `Unload()` sets `_raw = null` (when a blob is bound).\n- If `Unload` or `UnloadAll` runs between the store at :41/:46 and the return at :48, `Raw` returns null.\n- The race is reachable in the Workbench: it decodes entries on the thread pool (their WB-0037) while the UI thread can call `UnloadAll` after a save. They guard their own `Unload` calls but cannot guard a save's `UnloadAll`.\n- Not reproduced here. The finding is from reading the code.\n\n**Ask (from hba-workbench):**\n1. Return the local decoded array, so a concurrent `Unload` costs at most a re-decode and never a null.\n2. Document which `Entry` members are safe to call concurrently: `Raw` vs `Raw`, `Raw` vs `Unload`, and `Raw` vs a save's `Rebind`.\n\n**Done when:** `Raw` never returns null under a concurrent `Unload` (with a stress test), the concurrency contract is written in the API docs or toolkit.md, and hba-workbench is told which commit carries it so it can verify.\n"
+}

@@ -1,0 +1,28 @@
+{
+  "id": "HBA-0055",
+  "summary": "Public header peek: tell whether an archive is encrypted without a key or a full Open",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "backlog",
+  "tags": [
+    "dotnet",
+    "native",
+    "crypto",
+    "feature",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-14T23:12:52Z",
+  "updated": "2026-10-14T23:12:52Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hbatool/Hba.Core/FinishSave.cs:217-238"
+    ],
+    "tickets": [
+      "HBA-0054"
+    ]
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-10-14 via cross-session message.\n\nThe Workbench asks for a key-free, open-free way to tell whether an archive is encrypted, because it prompts for a keyfile before opening. It asked for this to be added to the HBA-0054 ask; it is filed separately here per tickets.md sect. 6 and linked. Their side tracks the interim trial-decrypt as WB-0028.\n\n**Facts (code as of 2026-10-14, master d323be6):**\n- Hba.Core already has a private header peek, `FinishSave.IsEncrypted(path)` (`FinishSave.cs:217-238`). It reads the 128-byte header, checks the magic, and returns `encryption_algo != none`; it returns false on any I/O error.\n- No format change is needed: `encryption_algo` (header offset 24) and `header_flags` bit1 `any_entry_encrypted` are plaintext (spec sect. 2).\n- Caveat: the header is not covered by `trailer_hash`; the full open validates it against the footer (spec sect. 10). A peek is therefore a hint for UI flow, and the open stays authoritative.\n- It is not known whether hb::hba has an equivalent. If the API should match on both sides, native adds one too.\n\n**Ask:** a public API, for example `Archive.PeekHeader(path)` returning `{ IsArchive, Encrypted, HasDictionary, VersionMinor }` (shape to be decided), with no key and no trailer read; plus the native equivalent if wanted.\n\n**Done when:** the API is public in Hba.Core (and hb::hba if decided), documented in toolkit.md, covered by a test on clear, encrypted, spanned and non-HBA files, and hba-workbench is told.\n"
+}

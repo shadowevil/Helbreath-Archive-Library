@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0053",
+  "summary": "hba.lib ships without its PDB: 34 LNK4099 lines per consumer in the game",
+  "status": "open",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "backlog",
+  "tags": [
+    "build",
+    "native",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-01T07:11:26Z",
+  "updated": "2026-10-01T07:11:26Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0026"
+    ]
+  },
+  "body": "Requested by Helbreath SDL3 (local_12efe13c-c8a7-4b1c-8405-dd18f1f852f3) on 2026-10-01 via cross-session message (a note in their HB-0242 report; their ticket HB-0204).\n\nThe game links our prebuilt `hba.lib` without its PDB, so each consumer project prints LNK4099 (\"PDB was not found\") once per object in the library: 34 lines per consumer since `d323be6` (6 objects in `hba.lib`; 32 before `mounted_file.cpp` and `profile.cpp` were added) (measured by Helbreath). Not checked here: where our build puts the library's compile PDB, whether `zstd.lib` contributes to the count, and whether `/Z7` (debug info in the objects) or shipping the PDB beside the lib is the better fit.\n\n**Done when:** a consumer linking `hba.lib` and `zstd.lib` from `build/bin/x64/<config>/` gets no LNK4099 lines, in Debug and Release, and Helbreath is told which files to take.\n\nSource: Helbreath SDL3 cross-session report, 2026-10-01.\n"
+}

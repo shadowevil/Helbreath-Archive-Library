@@ -1,0 +1,30 @@
+{
+  "id": "HBA-0054",
+  "summary": "No wrong-key check at open: encrypted archives without a dictionary accept any 32-byte key; no distinct wrong-key error",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    "crypto",
+    "format",
+    "dotnet",
+    "native",
+    "downstream"
+  ],
+  "author": "pm",
+  "created": "2026-10-14T23:10:13Z",
+  "updated": "2026-10-14T23:10:13Z",
+  "links": {
+    "commits": [],
+    "files": [
+      "projects/hbatool/Hba.Core/Archive.cs:996-1005",
+      "projects/hbatool/Hba.Core/Codec.cs:72-88",
+      "docs/hba/spec.md:59-82"
+    ],
+    "tickets": [
+      "HBA-0019"
+    ]
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-10-14 via cross-session message.\n\nThe Workbench crashed viewing an entry in an encrypted archive: `Entry.Raw` -> `AeadDecrypt` -> `InvalidDataException` \"decrypt/authentication failed (wrong key or tampered)\". `Archive.Open` accepted the key because it only checks the length.\n\n**Facts (code as of 2026-10-14, master d323be6):**\n- `Archive.cs:996-1005` (`Archive.Open`): for an encrypted archive it checks only `key.Length == 32`. The key is first proven when an encrypted dictionary is decrypted at open (`Archive.cs:1114`). With no dictionary, a wrong key surfaces only at the first entry read.\n- Every AEAD failure is the same `InvalidDataException` (`Codec.cs:87`). AES-GCM cannot tell a wrong key from a tampered blob for a single entry.\n- Format: the 128-byte header has no free bytes (spec sect. 2), and there is no key-check value anywhere. Adding one is a format change (a trailer section or field plus a `version_minor` bump), in both implementations.\n- hb::hba is believed to behave the same (HBA-0019, for the CLIs' metadata commands). Not re-checked for this ticket.\n- The requester's repro (`Helbreath\\demo\\published\\content.hba`, 20 of 20 entries fail `hbacli verify` with both vault.key files) is most likely a key that does not match: both keys were rewritten after the archive. That is not a library fault.\n\n**Ask (from hba-workbench):**\n1. A fail-fast key check at open, or an API (`VerifyKey` / `TryOpen`), so callers can refuse the open.\n2. A sanctioned fallback for archives without a tag. They proposed trial-decrypting the smallest encrypted entry.\n3. A distinct wrong-key exception, separate from a tampered entry.\n\n**Decision needed (user / PM):** whether to add a key-check value to the format (and what kind), or to sanction a trial-decrypt check in the API only. This overlaps HBA-0019.\n\n**Done when:** the decision is written into the spec or toolkit.md, both libraries implement it with a distinct wrong-key error, the harness covers a wrong key, and hba-workbench is told.\n"
+}
