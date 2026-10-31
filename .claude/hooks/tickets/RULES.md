@@ -27,11 +27,13 @@ existing copy). In short:
    `0 failure(s)`, and it writes nothing inside the staged folder (see "The self-test writes nothing in a
    staged copy" below):
 
-       python -I -S -B <staged copy>/prompt_guard.py --self-test
+       python -I -S -B <staged copy>/prompt_guard.py --self-test --scratch <project>/.claude/scratch/<role>/<task>/
 
    `<staged copy>` is the staged `hooks/tickets` folder, wherever it sits: for example
-   `<export>/payload/dot-claude/hooks/tickets`, or any folder you copied it to. Its throwaway folders go to the
-   system temp folder, or to a folder you name with `--scratch <dir>` (see "`--scratch <dir>`" below).
+   `<export>/payload/dot-claude/hooks/tickets`, or any folder you copied it to. Pass `--scratch` with your
+   project's scratch folder, an existing folder (see "`--scratch <dir>`" below): the self-test's throwaway
+   folders go there. Without `--scratch` they go to the system temp folder, which a project that keeps scratch
+   inside `.claude/scratch/` must not write to.
 2. Copy `payload/dot-claude/hooks/tickets/` to `<repo>/.claude/hooks/tickets/`, the whole folder. On an
    upgrade, replace the folder but keep your own `hooklib/policy.py` if you have enforced a rule.
 3. Merge `settings.snippet.json` into `<repo>/.claude/settings.json` by hand: add its three entries to the
@@ -40,12 +42,11 @@ existing copy). In short:
 4. Gitignore `build/hooks/` (the runtime files) and `__pycache__/` (see "bytecode" below).
 5. Run the self-test again, from `<repo>` on the installed path. It must end in `0 failure(s)`:
 
-       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test
+       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch <project>/.claude/scratch/<role>/<task>/
 
-   If your project keeps every write inside the repo and never uses the system temp folder, give it a folder
-   of yours instead (it must exist, outside `.claude/hooks/tickets/` and `.claude/tickets/`; gitignore it):
-
-       python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch working/selftest
+   `--scratch` names your scratch folder (it must exist, outside `.claude/hooks/tickets/` and
+   `.claude/tickets/`, and not the project root or `.claude/` itself; gitignore it), so the self-test never writes to the system temp folder. A project whose
+   scratch is elsewhere inside the repo passes that folder instead, such as `working/selftest`.
 
    Or skip the installed run and rely on the staged one of step 1, run from an export outside the repo: it
    tests the same files.
@@ -149,13 +150,17 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
   only when that folder holds `.claude/hooks/tickets/`, else the project this file sits in. A session that
   cd'd into a subfolder therefore never grows a stray `build/hooks/tickets/` there.
 - **Runtime files** (gitignored, under `build/`): `build/hooks/tickets/hits.jsonl` (rotates to `.1` at 5 MB)
-  and `build/hooks/tickets/prompt_clock.json` (the previous prompt: `ts`, `iso`, `session`, `kind`).
+  and `build/hooks/tickets/prompt_clock.json` (the previous prompt: `ts`, `iso`, `session`, `kind`). A copy run
+  from a release export (`<export>/payload/dot-claude/hooks/tickets`) writes neither file inside the export's
+  `payload/` (B46): with no `CLAUDE_PROJECT_DIR` its root falls back to that `payload/`, and the hit log and the
+  clock are then skipped. Run the self-test there, not live hooks.
 - **The self-test writes nothing in a staged copy, and nothing in the project unless you name a folder there.**
   A staged copy can sit in any folder. The self-test's throwaway projects are folders named
   `tickets-selftest-*` directly under one scratch base, one per case group, each removed when its group ends,
   also when a case fails or raises. The scratch base is the system temp folder, or the folder given with
   `--scratch <dir>`.
-  - **The system temp folder (the default).** The candidates are `tempfile`'s own, in its order: `TMPDIR`,
+  - **The system temp folder (the default, when `--scratch` is not given).** Pass `--scratch` instead (below)
+    unless your rules allow temp writes. The candidates are `tempfile`'s own, in its order: `TMPDIR`,
     `TEMP`, `TMP`, the platform's fallbacks (on Windows `~\AppData\Local\Temp`, `%SYSTEMROOT%\Temp`, `c:\temp`,
     `c:\tmp`, `\temp`, `\tmp`), then the working directory. The first one that is an existing folder decides,
     and it is checked against the protected folders before anything is written. A candidate that is missing, or
@@ -170,11 +175,12 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
     has a known shape: `<project>/.claude/hooks/tickets` (installed: the project) or
     `<export>/payload/dot-claude/hooks/tickets` (an export: its `payload/`). A copy staged in any other folder
     protects only its own folder, so the folders above it are never mistaken for a project.
-  - **`--scratch <dir>`** (from 1.2.2, B38) is for a project whose rules keep every write inside the repo, where
-    the default refuses any `TMP` inside the project. Every entry point's `--self-test` takes it, also as
+  - **`--scratch <dir>`** (from 1.2.2, B38) is what to pass: a project whose rules keep every write inside the
+    repo (scratch in `<project>/.claude/scratch/<role>/<task>/`) gives that folder, and the default, which
+    refuses any `TMP` inside the project, is not used. Every entry point's `--self-test` takes it, also as
     `--scratch=<dir>`:
 
-        python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch working/selftest
+        python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch <project>/.claude/scratch/<role>/<task>/
 
     - `<dir>` must exist and be a folder; the self-test does not create it. A relative path is taken from the
       working directory. Gitignore it: a killed run can leave a `tickets-selftest-*` folder there.
@@ -183,6 +189,11 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
       `payload/`. Wherever the copy sits, it must not lie in any folder shaped `.claude/tickets`,
       `.claude/hooks/tickets` or `dot-claude/hooks/tickets`: a staged copy knows no project, and still never
       writes into a board.
+    - It must not be the project root or `.claude/` itself (from 1.3.0, B45): a killed run's `tickets-selftest-*`
+      folder there would be ignored by nothing. That covers the project this copy is installed in and, for any
+      copy, every folder holding a `.claude` folder and every folder named `.claude`. Subfolders are fine, such as
+      `.claude/scratch/<role>/<task>/`. The refusal reads `self-test: refused: the --scratch folder <dir> is a
+      project root, ...` or `... is a .claude folder itself, ...`.
     - A link or a junction is followed, on the way or as the folder itself. Every check, every scratch folder
       and the removal use the real path it reaches, so what is checked is where the writes land: a junction
       into the board is refused, and a junction to an allowed folder works.
@@ -198,7 +209,8 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
       after it are not tried, so a `TMP` pointing into the project is never quietly replaced by a fallback.
       Point `TMPDIR`, `TEMP` and `TMP` at another folder, or pass `--scratch <dir>`;
     - no temp candidate is a folder that can hold a scratch folder;
-    - the `--scratch` folder lies inside a protected folder, is missing, is not a folder or cannot hold a
+    - the `--scratch` folder lies inside a protected folder, is the project root or a `.claude` folder itself, is
+      missing, is not a folder or cannot hold a
       folder, or `--scratch` has no folder after it or is given twice;
     - an argument is not `--self-test`, `--scratch <dir>` or `--scratch=<dir>`. The line names it. A mistyped
       option (`--Scratch`, `--scratch-dir`, `-scratch`) therefore never falls back to the system temp folder.
@@ -233,8 +245,8 @@ message and self-test cases. Stdlib-only Python, run as `python -I -S`.
   because T1 is log-only and the window is milliseconds wide, so there is no locking.
 - **Commands.**
 
-      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test   (or write_guard.py / shell_guard.py)
-      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch <dir>   (scratch in <dir>)
+      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test --scratch <dir>   (or write_guard.py / shell_guard.py; scratch in <dir>)
+      python -I -S -B .claude/hooks/tickets/prompt_guard.py --self-test                   (no --scratch: the system temp folder)
       python .claude/hooks/tickets/replay.py [--show T1|T2|T2-miss] [--sample N] [--sweep] [--root <transcript dir> ...]
       python .claude/hooks/tickets/replay.py --probe 5          (times the live health probe; read-only GETs)
 
@@ -365,7 +377,8 @@ change from a settings change. `hooklib/policy.py` is the project's own enforce 
    `in_review` ticket with that provenance line (review fixes happen while the ticket is in review). The
    session name can be overridden in `config.json` `source_of_truth_session`. Otherwise the verdict is `fork`.
    A ticket file that does not parse (malformed, oversized, or nested deep enough to raise `RecursionError`) is
-   skipped and the others still count. Both verdicts are logged, with the targets, the verbs, the tied ticket
+   skipped and the others still count. A ticket file's number has 4 to 9 digits (more only for a longer
+   `first_ticket_number`), the same rule as the CLI's. Both verdicts are logged, with the targets, the verbs, the tied ticket
    ids, `partial`, `agent` when a sub-agent made the call, and the masked sample.
 5. **Enforced** (`"T2"` in `ENFORCE`, which it is not as shipped): a PreToolUse deny for a `fork` naming the
    paths and the way out: send the change to Ticket Master as a request; or, if it is a Ticket Master update,
@@ -399,8 +412,8 @@ The hooks were first written and reviewed in one adopting project and moved here
 ## measured here (Ticket Master, 2026-09-30)
 
 - **Self-test** from an installed copy in a scratch project (`python -I -S -B .claude/hooks/tickets/prompt_guard.py
-  --self-test`, with and without `CLAUDE_PROJECT_DIR`): **365 assertions, 0 failures** (T1 104, T2 136,
-  framework 125) on Windows from 1.2.2 (308, framework 68, in 1.2.1), the same through `write_guard.py` and
+  --self-test`, with and without `CLAUDE_PROJECT_DIR`): **382 assertions, 0 failures** (T1 104, T2 139,
+  framework 139) on Windows from 1.3.0 (365, framework 125, in 1.2.2; 308, framework 68, in 1.2.1), the same through `write_guard.py` and
   `shell_guard.py`, and the same with `--scratch`. Elsewhere the framework count is lower, because the Windows
   path-alias cases are skipped, and one case fewer runs on a volume that keeps no 8.3 short names. The count is
   the number of assertions actually made (`fixtures.Checker`), never a hand-kept constant.

@@ -12,7 +12,8 @@ itself, keep __pycache__ out):
 
 --scratch puts every scratch folder in <dir> instead of the system temp folder, which is then not used at all:
 for a project that keeps every write inside the repo. <dir> must exist and may lie inside the project, but
-outside this package folder and the board (.claude/tickets); see fixtures.explicit_base(). Any other argument
+outside this package folder and the board (.claude/tickets), and is neither the project root nor .claude itself
+(e.g. .claude/scratch/<role>/<task>); see fixtures.explicit_base(). Any other argument
 is refused (exit 2), so a mistyped --scratch never falls back to the temp folder.
 """
 import json
@@ -407,9 +408,10 @@ def explicit_checks(ck, root):
 	work = j(proj, "working", "x")
 	xhooks = j(root, "X", "payload", "dot-claude", "hooks", "tickets")
 	shooks = j(root, "S", "tickets")
-	for d in (j(hooks, "hooklib"), j(board, "sub"), work, j(root, "Q", ".claude", "tickets"),
+	task = j(proj, ".claude", "scratch", "worker", "x")
+	for d in (j(hooks, "hooklib"), j(board, "sub"), work, task, j(root, "Q", ".claude", "tickets"),
 			  j(root, "Q", ".claude", "hooks", "tickets", "x"), xhooks, j(root, "X", "payload", "docs"),
-			  j(root, "X", "out"), j(shooks, "hooklib"), j(root, "S", "other")):
+			  j(root, "X", "out"), j(shooks, "hooklib"), j(root, "S", "other"), j(root, "R", ".claude")):
 		os.makedirs(d)
 	fixtures.write_text(j(proj, "f.txt"), "x")
 
@@ -419,16 +421,20 @@ def explicit_checks(ck, root):
 		except fixtures.ScratchRefused as exc:
 			return None, str(exc)
 
-	for raw in (work, j(proj, "working"), j(proj, ".claude"), proj):
+	for raw in (work, j(proj, "working"), task, j(proj, ".claude", "scratch")):
 		got, why = verdict(raw)
 		ok(why is None and got == fixtures.real_plain(raw), "--scratch %s in the project was refused: %r"
 		   % (output.ascii_text(raw), why))
+	# the project root and .claude itself are refused (B45): a killed run's folder there is ignored by nothing; so is
+	# any folder holding a .claude folder (a project root a staged copy cannot know) and any .claude folder
 	refuse = [hooks, j(hooks, "hooklib"), board, j(board, "sub"), board + os.sep,
 			  j(proj, "working", "..", ".claude", "tickets"), j(proj, "missing"), j(proj, "f.txt"), "", None,
-			  j(root, "Q", ".claude", "tickets"), j(root, "Q", ".claude", "hooks", "tickets", "x")]
+			  j(root, "Q", ".claude", "tickets"), j(root, "Q", ".claude", "hooks", "tickets", "x"),
+			  proj, proj + os.sep, j(proj, ".claude"), j(proj, ".claude") + os.sep, j(proj, "working", ".."),
+			  j(root, "R"), j(root, "R", ".claude")]
 	if os.name == "nt":
 		refuse += [j(proj, ".CLAUDE", "Tickets"), "\\\\?\\" + board, board + ".", board + " ",
-				   board.replace("\\", "/")]
+				   board.replace("\\", "/"), j(proj, ".CLAUDE"), j(proj, ".claude") + ".", "\\\\?\\" + proj]
 		for protected in (board, hooks):
 			short = short_name(protected)
 			if short:
@@ -442,6 +448,12 @@ def explicit_checks(ck, root):
 	ok(verdict(j(shooks, "hooklib"), shooks)[0] is None and verdict(j(root, "S", "other"), shooks)[1] is None,
 	   "a plain staged copy does not protect exactly its own folder under --scratch")
 	ok(verdict(j(paths.HOOKS_DIR, "hooklib"), None)[0] is None, "--scratch inside this package was accepted")
+	why = verdict(proj)[1]
+	ok(clean_refusal(why) and "project root" in why and verdict(j(proj, ".claude"))[1] and
+	   "itself" in verdict(j(proj, ".claude"))[1], "a project root or .claude refusal does not say why: %r" % (why,))
+	# from a staged copy (no project known) a project root is still refused by its .claude folder
+	ok(verdict(proj, shooks)[0] is None and verdict(work, shooks)[1] is None,
+	   "a staged copy took a project root, or refused a folder in a project, as --scratch")
 
 	saved = fixtures.EXPLICIT
 	try:
@@ -522,6 +534,15 @@ def framework_checks(ck, modules):
 	   "a rule module was imported from outside this folder")
 	ok(os.path.normcase(os.path.abspath(sys.path[0])) == here, "this folder is not first on sys.path")
 	ok(paths.runtime_dir("R").replace("\\", "/") == "R/build/hooks/tickets", "runtime dir is not build/hooks/tickets")
+	# a live call from a release export writes nothing in its payload/ (B46): payload/ is the root it falls back to
+	xhooks = os.path.join("X", "payload", "dot-claude", "hooks", "tickets")
+	ihooks = os.path.join("P", ".claude", "hooks", "tickets")
+	ok(paths.payload_root(xhooks) == os.path.realpath(os.path.join("X", "payload")) and paths.payload_root(ihooks) is None
+	   and paths.payload_root(os.path.join("S", "dot-claude", "hooks", "tickets")) is None, "payload_root() misread a tree")
+	ok(not paths.runtime_allowed(os.path.join("X", "payload"), xhooks)
+	   and not paths.runtime_allowed(os.path.join("X", "payload", "sub"), xhooks)
+	   and paths.runtime_allowed("X", xhooks) and paths.runtime_allowed("P", xhooks)
+	   and paths.runtime_allowed(os.path.join("X", "payload"), ihooks), "runtime_allowed() misjudged an export")
 
 	scratch_checks(ck)
 

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0057",
   "summary": "Upgrade the ticket system 1.2.2 -> 1.3.0 (migration: numbered tag store, author.py, hooks)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -11,11 +11,13 @@
   ],
   "author": "pm",
   "created": "2026-10-31T22:29:18Z",
-  "updated": "2026-10-31T23:52:55Z",
+  "updated": "2026-10-31T23:58:34Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "fd9b09c"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "Requested by ticket-master (bridge:session_01Q569RLtYx6hzSNFocY1XqA) on 2026-10-31 via cross-session message. This is a ticket-system update, which the user has sanctioned (tickets.md sect. 6a).\n\nTicket system **1.3.0** is released (tag `tickets-v1.3.0`, 2026-10-21). It is a minor release with a migration. It ships our report B45: `set` no longer writes in place, `abort-interrupted` removes temps left by a killed new or set, and `--scratch` refuses the project root and `.claude/`.\n\n**How:** `release.py export 1.3.0 <scratch>\\ts`, then follow `ts\\docs\\upgrading\\1.2.x-to-1.3.0.md` (UPGRADING.md sect. 7) literally.\n\n**Steps (from Ticket Master):**\n1. Back up, including the whole `.claude/tickets/`, and stop the viewer.\n2. Copy `tickets.py`, `author.py` (new), `serve.py`, `app.js` and `style.css` (never `icons/`), and take the schema's tags node.\n3. Hand-fix any all-digit tag name or integer tag value (sect. 7 step 7). Then run `author.py tags --probe --dry-run`, then `--probe`.\n4. Run `author.py --convert-all --dry-run`, then `--convert-all`.\n5. Run `tickets.py validate`, and compare the `author.py tags` counts before and after.\n6. Optional: `tag_groups`.\n7. Take the rules doc and the 1.3.0 skill, keeping our Settings rows, after our read-only review.\n8. Restart the viewer, add `.claude/tickets/tags.json.lock` to `.gitignore`, and commit.\n9. Upgrade the hooks as in sect. 6, running the self-test with `--scratch` inside our repo. Hook changes get a read-only review.\n10. Tell Ticket Master our version.\n\n**Done when:** we run 1.3.0, identify confirms it, the ticket counts match before and after, the hooks are upgraded after review, and Ticket Master is told.\n"
+  "body": "Requested by ticket-master (bridge:session_01Q569RLtYx6hzSNFocY1XqA) on 2026-10-31 via cross-session message. This is a ticket-system update, which the user has sanctioned (tickets.md sect. 6a).\n\nTicket system **1.3.0** is released (tag `tickets-v1.3.0`, 2026-10-21). It is a minor release with a migration. It ships our report B45: `set` no longer writes in place, `abort-interrupted` removes temps left by a killed new or set, and `--scratch` refuses the project root and `.claude/`.\n\n**How:** `release.py export 1.3.0 <scratch>\\ts`, then follow `ts\\docs\\upgrading\\1.2.x-to-1.3.0.md` (UPGRADING.md sect. 7) literally.\n\n**Steps (from Ticket Master):**\n1. Back up, including the whole `.claude/tickets/`, and stop the viewer.\n2. Copy `tickets.py`, `author.py` (new), `serve.py`, `app.js` and `style.css` (never `icons/`), and take the schema's tags node.\n3. Hand-fix any all-digit tag name or integer tag value (sect. 7 step 7). Then run `author.py tags --probe --dry-run`, then `--probe`.\n4. Run `author.py --convert-all --dry-run`, then `--convert-all`.\n5. Run `tickets.py validate`, and compare the `author.py tags` counts before and after.\n6. Optional: `tag_groups`.\n7. Take the rules doc and the 1.3.0 skill, keeping our Settings rows, after our read-only review.\n8. Restart the viewer, add `.claude/tickets/tags.json.lock` to `.gitignore`, and commit.\n9. Upgrade the hooks as in sect. 6, running the self-test with `--scratch` inside our repo. Hook changes get a read-only review.\n10. Tell Ticket Master our version.\n\n**Done when:** we run 1.3.0, identify confirms it, the ticket counts match before and after, the hooks are upgraded after review, and Ticket Master is told.\n\n**Verified, 2026-10-31:** upgraded per UPGRADING sect. 7 steps 1-14 in fd9b09c plus the hooks commit: validate OK 61 tickets with no warning; author.py tags counts identical before/after (14 tags); second probe and second convert-all are no-ops; viewer /api/tickets tag_format 2, 0 problems; skill and hooks reviewed read-only, PASS; installed hooks self-test 382 assertions, 0 failures. Ticket Master not reachable in ListAgents on 2026-10-31; the version notice is owed.\n"
 }

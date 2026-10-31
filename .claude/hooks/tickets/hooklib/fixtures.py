@@ -2,7 +2,8 @@
 inside a protected_roots() folder: this package's own folder, plus the project it is installed in or the
 export's payload/ it sits in, so a staged copy that is not installed yet can be self-tested without changing
 it), or under the folder given with `--scratch <dir>` (never inside a scratch_roots() folder: this package's own
-folder, the installed project's board .claude/tickets, or an export's payload/, nor in any board-shaped folder),
+folder, the installed project's board .claude/tickets, or an export's payload/, nor in any board-shaped folder, nor
+a project root or a .claude folder itself),
 stub projects in the 1.0.0 and 1.1.0 shapes, and loopback servers for the viewer probe.
 Used only by `--self-test`, never by a live hook call."""
 import json
@@ -204,6 +205,19 @@ def board_shaped(path):
 	return False
 
 
+def project_folder(path, hooks_dir=None):
+	"""Why `path` is no --scratch folder of its own, or None: it is a project root (the project this package is
+	installed in, or any folder holding a .claude folder) or a .claude folder itself. Only the folder itself counts:
+	its subfolders, such as .claude/scratch/<role>/<task>, are fine."""
+	_hooks, tree, shape = package_tree(hooks_dir)
+	real = canonical(path)
+	if os.path.basename(real) == ".claude":
+		return "is a .claude folder itself"
+	if (shape == "installed" and real == canonical(tree)) or os.path.isdir(os.path.join(real_plain(path), ".claude")):
+		return "is a project root"
+	return None
+
+
 def guarded_roots():
 	"""The protected folders in effect: scratch_roots() with --scratch, else protected_roots()."""
 	return scratch_roots() if EXPLICIT else protected_roots()
@@ -293,7 +307,8 @@ def temp_base(roots=None):
 
 def explicit_base(raw, hooks_dir=None):
 	"""The folder given with --scratch, as a plain real path, checked before anything is written: an existing
-	folder outside every scratch_roots() folder and in no board-shaped folder. A relative path is taken from the
+	folder outside every scratch_roots() folder, in no board-shaped folder, and neither a project root nor a .claude
+	folder itself (project_folder()). A relative path is taken from the
 	working directory, an MSYS path (/c/...) as its drive path. A link or a junction, on the way or as the folder
 	itself, is followed: every check, every scratch folder and the guarded removal use the real path it reaches,
 	so what is checked is where the writes land. Raises ScratchRefused otherwise. The system temp folder is not
@@ -310,6 +325,11 @@ def explicit_base(raw, hooks_dir=None):
 	if board_shaped(real):
 		raise ScratchRefused("the --scratch folder %s lies in a board or a hooks package (%s); pick another folder"
 							 % (ascii_path(given), ascii_path(real)))
+	why = project_folder(real, hooks_dir)
+	if why:
+		raise ScratchRefused("the --scratch folder %s %s, where a killed run's %s* folder would stay with nothing "
+							 "ignoring it; pick a folder under it, e.g. .claude/scratch/<role>/<task>"
+							 % (ascii_path(given), why, SCRATCH_PREFIX))
 	if not os.path.isdir(real):
 		raise ScratchRefused("the --scratch folder %s is missing or not a folder; create it first" % ascii_path(given))
 	return real
