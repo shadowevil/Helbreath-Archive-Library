@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:22:24Z",
-  "updated": "2026-09-30T22:22:24Z",
+  "updated": "2026-10-31T23:48:21Z",
   "links": {
     "commits": [],
     "files": [],
@@ -21,5 +21,5 @@
       "HBA-0026"
     ]
   },
-  "body": "The two toolkit readers share their held files differently. A `hb::hba` mount (HBA-0026) holds every volume with read and delete sharing but no write sharing, so copying over a mounted file in place fails with a sharing violation. An `Hba.Core` archive (HBA-0022) holds its files shared for read, write and delete, so the same copy succeeds and the holder's later reads fail through the size or content-hash check (test agent, 2026-09-30: 83 failed entries in a running `hbacs verify`, rc 1, no wrong bytes). Spec sect. 8 \"Concurrency\" describes only the first.\n\n**Done when:** decided whether Hba.Core should also refuse in-place writes (drop write sharing, as the mount does) or keep write sharing, the spec's Concurrency paragraph names what a reader may do and what each toolkit reader does, and the hba-workbench session is told if Hba.Core changes.\n\nSource: test agent report on HBA-0022/HBA-0026, 2026-09-30.\n"
+  "body": "The two toolkit readers share their held files differently. A `hb::hba` mount (HBA-0026) holds every volume with read and delete sharing but no write sharing, so copying over a mounted file in place fails with a sharing violation. An `Hba.Core` archive (HBA-0022) holds its files shared for read, write and delete, so the same copy succeeds and the holder's later reads fail through the size or content-hash check (test agent, 2026-09-30: 83 failed entries in a running `hbacs verify`, rc 1, no wrong bytes). Spec sect. 8 \"Concurrency\" describes only the first.\n\n**Done when:** decided whether Hba.Core should also refuse in-place writes (drop write sharing, as the mount does) or keep write sharing, the spec's Concurrency paragraph names what a reader may do and what each toolkit reader does, and the hba-workbench session is told if Hba.Core changes.\n\nSource: test agent report on HBA-0022/HBA-0026, 2026-09-30.\n\n**Decision, 2026-10-31** (user: \"go with your recommendations on the decision tickets\"): keep today's behaviour: the native mount refuses in-place writes, Hba.Core keeps write sharing and catches changed bytes through the size and content-hash checks. Hba.Core does not change, so hba-workbench needs no notice. The spec's Concurrency paragraph now names both readers' behaviour; this closes when that spec text is committed.\n"
 }

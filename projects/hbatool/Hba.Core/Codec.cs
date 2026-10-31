@@ -69,6 +69,8 @@ public static class Codec
 
     // Decrypts cipherWithTag (ciphertext || 16-byte tag) into plaintext, which must be exactly the
     // ciphertext's length. Lets a caller reuse one AesGcm and its own buffers across many entries.
+    // A tag that does not authenticate throws InvalidDataException whose InnerException is the
+    // AuthenticationTagMismatchException (Archive.VerifyKey tells it apart from a malformed blob by that).
     internal static void AeadDecrypt(AesGcm gcm, ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> cipherWithTag,
         Span<byte> plaintext, ReadOnlySpan<byte> aad)
     {
@@ -82,9 +84,9 @@ public static class Codec
             gcm.Decrypt(nonce, cipherWithTag.Slice(0, cipherLen), cipherWithTag.Slice(cipherLen, Format.AeadTagSize),
                 plaintext, aad);
         }
-        catch (AuthenticationTagMismatchException)
+        catch (AuthenticationTagMismatchException ex)
         {
-            throw new InvalidDataException("hba crypto: decrypt/authentication failed (wrong key or tampered)");
+            throw new InvalidDataException("hba crypto: decrypt/authentication failed (wrong key or tampered)", ex);
         }
     }
 

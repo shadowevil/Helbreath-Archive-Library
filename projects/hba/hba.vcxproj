@@ -69,6 +69,7 @@
     <ClInclude Include="include\hba\format.h" />
     <ClInclude Include="include\hba\hash.h" />
     <ClInclude Include="include\hba\profile.h" />
+    <ClInclude Include="src\aead_error.h" />
     <ClInclude Include="src\durable_file.h" />
     <ClInclude Include="src\mounted_file.h" />
     <ClInclude Include="src\phase_timer.h" />

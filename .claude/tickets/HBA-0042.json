@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T23:34:38Z",
-  "updated": "2026-09-30T23:34:38Z",
+  "updated": "2026-10-31T23:47:10Z",
   "links": {
     "commits": [],
     "files": [],
@@ -20,5 +20,5 @@
       "HBA-0027"
     ]
   },
-  "body": "A spanned primary whose parts table records `part_size_bytes` 0 is not described by the spec: sect. 11 calls the field \"the cap the writer used\", and sect. 8 (HBA-0027) makes it the default cap of a re-save. `Hba.Core`'s `Save` refuses such a set (the caller must set a cap); the native writer's behaviour is unchecked. Neither toolkit writer produces a 0 there.\n\n**Done when:** spec sect. 8 or 11 says what a writer does with part_size_bytes 0 in a spanned set (refuse without an explicit cap, or pick a default), both writers do it, and a hand-made case covers it.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n"
+  "body": "A spanned primary whose parts table records `part_size_bytes` 0 is not described by the spec: sect. 11 calls the field \"the cap the writer used\", and sect. 8 (HBA-0027) makes it the default cap of a re-save. `Hba.Core`'s `Save` refuses such a set (the caller must set a cap); the native writer's behaviour is unchecked. Neither toolkit writer produces a 0 there.\n\n**Done when:** spec sect. 8 or 11 says what a writer does with part_size_bytes 0 in a spanned set (refuse without an explicit cap, or pick a default), both writers do it, and a hand-made case covers it.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid, and the readers now differ: native treats cap 0 as unbounded and writes a single file (`archive.cpp:1380-1386`); Hba.Core refuses the save (`Archive.cs:153,501-502`).\n"
 }

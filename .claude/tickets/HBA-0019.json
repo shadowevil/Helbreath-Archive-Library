@@ -1,7 +1,7 @@
 {
   "id": "HBA-0019",
   "summary": "Metadata commands accept a wrong key on encrypted archives (no dictionary): decide and align both CLIs",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -11,14 +11,16 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-10-31T22:44:58Z",
+  "updated": "2026-10-31T23:52:28Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "c733110"
+    ],
     "files": [],
     "tickets": [
       "HBA-0012",
       "HBA-0054"
     ]
   },
-  "body": "After HBA-0012, `hbacli list`, `tree`, `inspect` and `stats` on an encrypted archive with no dictionary succeed with a WRONG key: they no longer decode payloads, and paths and sizes are plaintext per the spec, so nothing leaks. A missing key is still refused. It is not known whether hbacs behaves the same, or whether a wrong key should be detected at open (for example with a key-check value, which would be a format change). Found by the native agent, 2026-09-30.\n\n**Done when:** the intended behaviour for metadata commands with a wrong key is decided and written down (spec or toolkit.md), both CLIs behave the same, and the harness checks it.\n\nSource: native agent report on HBA-0012, 2026-09-30.\n"
+  "body": "After HBA-0012, `hbacli list`, `tree`, `inspect` and `stats` on an encrypted archive with no dictionary succeed with a WRONG key: they no longer decode payloads, and paths and sizes are plaintext per the spec, so nothing leaks. A missing key is still refused. It is not known whether hbacs behaves the same, or whether a wrong key should be detected at open (for example with a key-check value, which would be a format change). Found by the native agent, 2026-09-30.\n\n**Done when:** the intended behaviour for metadata commands with a wrong key is decided and written down (spec or toolkit.md), both CLIs behave the same, and the harness checks it.\n\nSource: native agent report on HBA-0012, 2026-09-30.\n\n**Verified, 2026-10-31:** committed in c733110. Security review (Opus, read-only) PASS, and its re-check of the C# N1 fix PASS (25/25 scratch checks, Debug and Release). xcheck Debug 6244/6244 (measured, dotnet run). Both configurations build with 0 errors. Both CLIs refuse a wrong key with `error: wrong key for <archive>`, exit 1; remaining coverage gaps are on HBA-0061.\n"
 }

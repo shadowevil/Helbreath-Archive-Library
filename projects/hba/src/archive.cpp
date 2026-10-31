@@ -3,6 +3,7 @@
 #include "hba/byte_io.h"
 #include "hba/codec.h"
 
+#include "aead_error.h"
 #include "durable_file.h"
 #include "mounted_file.h"
 #include "phase_timer.h"
@@ -1693,6 +1694,88 @@ std::vector<std::uint8_t> archive::decode_stored(std::size_t index, bool name_as
 	return decode_entry(read_stored(index), name_as_stored ? stored_path : m_entries[index].path, stored_path,
 	                    record.flags, record.nonce, record.content_hash, record.raw_size, stored_dictionary(),
 	                    m_key);
+}
+
+void archive::verify_key() const
+{
+	if (m_volumes.empty())
+	{
+		return; // a new archive: nothing was read with a key
+	}
+
+	// The primary's header as this archive read it (the held handle is the same snapshot): the
+	// archive's encryption on disk, not set_encryption()'s, and whether the read decrypted a
+	// dictionary. That dictionary's AEAD tag passed then, under m_key, so the key is proven.
+	std::vector<std::uint8_t> head(header_size);
+	m_volumes.front().file->read_at(0, head);
+	const header_fields h = parse_header(head);
+	if (h.encryption == encryption_algo::none || (h.dict_offset != 0 && h.dict_size != 0))
+	{
+		return;
+	}
+
+	// Up to 3 of the smallest encrypted blobs on disk, by stored_size, ties broken by the entry's
+	// current path (byte order). An entry added or replaced since the read has no blob to probe.
+	constexpr std::size_t probe_count = 3;
+	std::vector<std::size_t> candidates;
+	for (std::size_t i = 0; i < m_records.size(); ++i)
+	{
+		if (m_records[i].on_disk && (m_records[i].flags & entry_flag_encrypted) != 0)
+		{
+			candidates.push_back(i);
+		}
+	}
+	if (candidates.empty())
+	{
+		return;
+	}
+	const std::size_t probes = std::min(probe_count, candidates.size());
+	std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(probes), candidates.end(),
+	                  [this](std::size_t a, std::size_t b)
+	                  {
+		                  if (m_records[a].stored_size != m_records[b].stored_size)
+		                  {
+			                  return m_records[a].stored_size < m_records[b].stored_size;
+		                  }
+		                  return m_entries[a].path < m_entries[b].path;
+	                  });
+
+	// Authenticate only: decrypt each blob under its AAD (the path it was stored under) and drop
+	// the plaintext. One that authenticates proves the key. Only a failed tag check counts against
+	// the key: when none authenticates and a probe failed for another reason (a blob outside its
+	// volume, a short read, a blob shorter than a tag, a crypto provider error), the first such
+	// error is thrown as that entry's read error, never reported as a wrong key.
+	std::optional<std::string> read_error;
+	for (std::size_t p = 0; p < probes; ++p)
+	{
+		const std::size_t index = candidates[p];
+		const lazy_record& record = m_records[index];
+		try
+		{
+			const std::vector<std::uint8_t> stage = read_stored(index);
+			const std::vector<std::uint8_t> aad = build_entry_aad(path_on_disk(index), record.content_hash);
+			const detail::phase_timer timer(detail::phase::decrypt, stage.size());
+			(void)aead_decrypt(m_key, record.nonce, stage, aad);
+			return; // one entry authenticates: the key is the archive's
+		}
+		catch (const detail::aead_authentication_failed&)
+		{
+		}
+		catch (const std::runtime_error& error)
+		{
+			if (!read_error)
+			{
+				read_error = std::format("hba: key check could not read '{}': {}", m_entries[index].path, error.what());
+			}
+		}
+	}
+	if (read_error)
+	{
+		throw std::runtime_error(*read_error);
+	}
+	throw wrong_key_error(std::format(
+		"hba: wrong key for {}: none of its {} smallest encrypted entries authenticates under the key given",
+		m_volumes.front().file->path().string(), probes));
 }
 
 std::vector<std::pair<std::size_t, std::string>> archive::failing_blobs(std::span<const std::size_t> indices) const

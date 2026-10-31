@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-10-01T00:07:33Z",
+  "updated": "2026-10-31T23:47:08Z",
   "links": {
     "commits": [],
     "files": [
@@ -21,5 +21,5 @@
       "HBA-0038"
     ]
   },
-  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n\n**2026-09-30 (from HBA-0038, a duplicate):** seen again by the test agent at ad8cfcb: the Debug selftest still writes into the system temp folder. `hbacs splittest` had the same fault and now takes an output directory (f5e54d6).\n"
+  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n\n**2026-09-30 (from HBA-0038, a duplicate):** seen again by the test agent at ad8cfcb: the Debug selftest still writes into the system temp folder. `hbacs splittest` had the same fault and now takes an output directory (f5e54d6).\n\n**Also, 2026-10-31:** the new selftest block 17 (HBA-0054, `projects/hba/cli/main.cpp`) copies the same pattern and writes its test files to `fs::temp_directory_path()`, which breaks the global rule against writing to system temp. The fix should cover every selftest block.\n\n**Audit, 2026-10-31:** still valid and wider than filed: 12 `fs::temp_directory_path()` calls in `projects/hba/cli/main.cpp` (lines 1039, 1127, 1299, 1423, 1510, 1583, 1656, 1713, 1714, 1946, 2158, 2406, as of 2026-10-31; verified by grep). Fix covers every selftest block.\n"
 }

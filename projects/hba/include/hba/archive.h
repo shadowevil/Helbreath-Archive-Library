@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -63,6 +64,15 @@ struct entry
 	{
 		return static_cast<entry_type>(meta.index());
 	}
+};
+
+// Thrown by archive::verify_key() when none of the entries it probes authenticates under the
+// archive's key: the key is not the one the archive was sealed with (HBA-0054). The message names
+// the archive. A std::runtime_error, so existing handlers still catch it.
+class wrong_key_error : public std::runtime_error
+{
+public:
+	using std::runtime_error::runtime_error;
 };
 
 // Why finish_save() left a set alone (spec sect. 8, "Finishing an interrupted save", step 2).
@@ -239,6 +249,23 @@ public:
 	// parallel. For an entry whose payload is in memory (every entry of an open()ed archive, which
 	// open() already verified, and any entry added or replaced since) it returns a copy of .raw.
 	[[nodiscard]] std::vector<std::uint8_t> materialize(std::string_view path) const;
+
+	// Checks the key this archive was opened with (HBA-0054). open(), edit() and mount() check
+	// only its length; the key is proven at open only when the archive has an encrypted
+	// dictionary, and otherwise a wrong key surfaces at the first payload read. This trial-decrypts
+	// the stored blobs of up to 3 of the smallest encrypted entries (by stored_size, ties broken by
+	// the entry's current path, byte order), wherever their volume is, and only authenticates them:
+	// nothing is decompressed or hashed, so it costs three small reads. Returns when at least one
+	// passes; a failure on any other entry stays an entry-level error (wrong key or tampered) for
+	// the read that meets it. Throws wrong_key_error only when every probed entry fails the AEAD tag
+	// check itself; when none passes and a probe failed for another reason (a bad data range, a
+	// short read, a blob shorter than a tag), throws that entry's read error as std::runtime_error
+	// ("key check could not read '<path>': ..."). Returns at once when the archive is unencrypted,
+	// has no encrypted entries on disk, or has an encrypted dictionary (open already proved the key).
+	// Known limit: AES-GCM cannot tell a wrong key from a changed blob, so if all 3 smallest entries
+	// are tampered, the right key reads as wrong. Safe to call from several threads, like
+	// materialize().
+	void verify_key() const;
 
 	// True when opened via mount(): lazy, file-backed and read-only.
 	[[nodiscard]] bool mounted() const { return m_mounted; }
