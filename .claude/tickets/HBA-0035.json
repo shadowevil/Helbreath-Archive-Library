@@ -6,9 +6,9 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "bug",
-    "xcheck"
+    10,
+    1,
+    14
   ],
   "author": "pm",
   "created": "2026-09-30T22:10:06Z",

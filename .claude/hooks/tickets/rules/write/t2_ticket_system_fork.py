@@ -371,6 +371,17 @@ def run_self_test():
 				finally:
 					os.listdir, ticket_store.jsonfile.load = real_listdir, real_load
 				ok(got == ["TK-0043.json"], "tickets() read a name with a trailing line break (%s): %r" % (label, got))
+				# the number has 4 to 9 digits, as the CLI reads it (tickets.py id_max_digits)
+				ok(ticket_store.is_ticket_file(root2, "TK-123456789.json")
+				   and not ticket_store.is_ticket_file(root2, "TK-1234567890.json")
+				   and not ticket_store.is_ticket_file(root2, "TK-" + "1" * 240 + ".json"),
+				   "a ticket number's digit limit differs from the CLI's (%s)" % label)
+		# a first_ticket_number longer than 8 digits widens the limit to one more digit than it has, as in the CLI
+		with fixtures.scratch_root() as root2:
+			fixtures.write_config(root2, {"id_prefix": "TK-", "first_ticket_number": 10 ** 10})
+			ok(ticket_store.is_ticket_file(root2, "TK-" + "1" * 12 + ".json")
+			   and not ticket_store.is_ticket_file(root2, "TK-" + "1" * 13 + ".json"),
+			   "a long first_ticket_number did not widen the digit limit as the CLI does")
 		fixtures.write_ticket(root, "TK-0010", "in_progress", "Requested by Ticket Master (uds:x) on 2026-10-01 via cross-session message.")
 		ok(verdicts(ev("Write", file_path=serve)) == [TIED], "an in_progress Ticket Master ticket did not tie")
 		write_config(root, {CONFIG_SESSION_KEY: "Ticket Hub"})

@@ -1,16 +1,76 @@
 {
-  "bug": { "color": "#f14c4c", "description": "Behaves wrongly; not a design question." },
-  "build": { "color": "#808080", "description": "Solutions, project files, props, build flags and packaging." },
-  "codec": { "color": "#4fc1ff", "description": "zstd compression, dictionaries and decode paths." },
-  "crypto": { "color": "#f48771", "description": "AES-256-GCM encryption and key handling." },
-  "docs": { "color": "#9cdcfe", "description": "A doc is wrong, stale or missing." },
-  "dotnet": { "color": "#e2a0ff", "description": "C# Hba.Core and the hbacs CLI (projects/hbatool)." },
-  "downstream": { "color": "#b180d7", "description": "Requested by or delivered to a consumer: the Helbreath game or the hba-workshop Workbench." },
-  "feature": { "color": "#89d185", "description": "New capability a consumer would notice." },
-  "format": { "color": "#d7ba7d", "description": "The on-disk .hba byte format (docs/hba/spec.md) - the native/dotnet contract." },
-  "native": { "color": "#4ec9b0", "description": "C++ hb::hba, hbacli and the vendored C/C++ dependencies." },
-  "perf": { "color": "#cca700", "description": "Throughput, latency, memory; measured in Debug and Release." },
-  "tooling": { "color": "#75beff", "description": "Scripts and tools under tools/." },
-  "workflow": { "color": "#a8a8a8", "description": "Team workflow, agent briefs, ticket and changelog process." },
-  "xcheck": { "color": "#ce9178", "description": "Cross-validation between the C++ and C# implementations, golden files, selftest." }
+  "format": 2,
+  "next_id": 15,
+  "tags": {
+    "1": {
+      "name": "bug",
+      "color": "#f14c4c",
+      "description": "Behaves wrongly; not a design question."
+    },
+    "2": {
+      "name": "build",
+      "color": "#808080",
+      "description": "Solutions, project files, props, build flags and packaging."
+    },
+    "3": {
+      "name": "codec",
+      "color": "#4fc1ff",
+      "description": "zstd compression, dictionaries and decode paths."
+    },
+    "4": {
+      "name": "crypto",
+      "color": "#f48771",
+      "description": "AES-256-GCM encryption and key handling."
+    },
+    "5": {
+      "name": "docs",
+      "color": "#9cdcfe",
+      "description": "A doc is wrong, stale or missing."
+    },
+    "6": {
+      "name": "dotnet",
+      "color": "#e2a0ff",
+      "description": "C# Hba.Core and the hbacs CLI (projects/hbatool)."
+    },
+    "7": {
+      "name": "downstream",
+      "color": "#b180d7",
+      "description": "Requested by or delivered to a consumer: the Helbreath game or the hba-workshop Workbench."
+    },
+    "8": {
+      "name": "feature",
+      "color": "#89d185",
+      "description": "New capability a consumer would notice."
+    },
+    "9": {
+      "name": "format",
+      "color": "#d7ba7d",
+      "description": "The on-disk .hba byte format (docs/hba/spec.md) - the native/dotnet contract."
+    },
+    "10": {
+      "name": "native",
+      "color": "#4ec9b0",
+      "description": "C++ hb::hba, hbacli and the vendored C/C++ dependencies."
+    },
+    "11": {
+      "name": "perf",
+      "color": "#cca700",
+      "description": "Throughput, latency, memory; measured in Debug and Release."
+    },
+    "12": {
+      "name": "tooling",
+      "color": "#75beff",
+      "description": "Scripts and tools under tools/."
+    },
+    "13": {
+      "name": "workflow",
+      "color": "#a8a8a8",
+      "description": "Team workflow, agent briefs, ticket and changelog process."
+    },
+    "14": {
+      "name": "xcheck",
+      "color": "#ce9178",
+      "description": "Cross-validation between the C++ and C# implementations, golden files, selftest."
+    }
+  }
 }

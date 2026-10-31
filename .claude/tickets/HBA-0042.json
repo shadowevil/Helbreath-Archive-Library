@@ -1,18 +1,18 @@
 {
   "id": "HBA-0042",
   "summary": "Spec is silent on a spanned set whose parts table records part_size_bytes 0",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "native",
-    "dotnet"
+    9,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-09-30T23:34:38Z",
-  "updated": "2026-10-31T23:47:10Z",
+  "updated": "2026-10-31T23:54:42Z",
   "links": {
     "commits": [],
     "files": [],

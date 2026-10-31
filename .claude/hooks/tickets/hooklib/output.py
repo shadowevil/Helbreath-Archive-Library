@@ -103,7 +103,10 @@ def now_iso():
 
 
 def append_rows(root, rows):
-	"""Append rows to <root>/build/hooks/tickets/hits.jsonl, one ASCII JSON object per line, rotating first."""
+	"""Append rows to <root>/build/hooks/tickets/hits.jsonl, one ASCII JSON object per line, rotating first. Writes
+	nothing inside a release export's payload/ (paths.runtime_allowed())."""
+	if not paths.runtime_allowed(root):
+		return
 	path = paths.hits_path(root)
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	try:

@@ -1,17 +1,17 @@
 {
   "id": "HBA-0052",
   "summary": "Shared (deduplicated) blobs: no fixture, no test, and the spec is silent on preserving them on re-save",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "xcheck"
+    9,
+    14
   ],
   "author": "pm",
   "created": "2026-10-01T02:02:49Z",
-  "updated": "2026-10-31T23:47:10Z",
+  "updated": "2026-10-31T23:54:44Z",
   "links": {
     "commits": [],
     "files": [],

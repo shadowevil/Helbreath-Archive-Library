@@ -62,7 +62,10 @@ def read(root):
 
 
 def write(root, rec):
-	"""Replace the state atomically (temp file + os.replace). Never raises."""
+	"""Replace the state atomically (temp file + os.replace). Never raises. Writes nothing inside a release export's
+	payload/ (paths.runtime_allowed())."""
+	if not paths.runtime_allowed(root):
+		return
 	path = paths.state_path(root)
 	tmp = "%s.%d.tmp" % (path, os.getpid())
 	try:

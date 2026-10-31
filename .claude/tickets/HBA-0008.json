@@ -6,12 +6,12 @@
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "codec",
-    "format",
-    "perf",
-    "native",
-    "dotnet",
-    "downstream"
+    3,
+    9,
+    11,
+    10,
+    6,
+    7
   ],
   "author": "pm",
   "created": "2026-09-30T17:27:27Z",

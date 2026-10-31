@@ -1,6 +1,7 @@
 """Where things live: the project root, and the gitignored runtime directory build/hooks/tickets/ that holds the
 hit log and the prompt clock. Reads the environment only; creates nothing (a writer creates the runtime
-directory when it first writes).
+directory when it first writes), except inside the payload/ of a release export the package runs from
+(runtime_allowed()).
 
 Everything of the ticket-system hooks is namespaced: the code in .claude/hooks/tickets/ (so it never collides
 with a project's own .claude/hooks/), the runtime files in build/hooks/tickets/.
@@ -16,6 +17,9 @@ HOOKS_REL = os.path.join(".claude", "hooks", "tickets")
 RUNTIME_REL = os.path.join("build", "hooks", "tickets")
 HITS_NAME = "hits.jsonl"
 STATE_NAME = "prompt_clock.json"
+# HOOKS_DIR's name and its parents' in a payload tree: a release export (<export>/payload/dot-claude/hooks/tickets),
+# whose payload/ a live hook call must not write into (runtime_allowed())
+PAYLOAD_SHAPE = ("payload", "dot-claude", "hooks", "tickets")
 MSYS_DRIVE = re.compile(r"^/([A-Za-z])(/.*)?\Z")
 
 
@@ -76,6 +80,30 @@ def rel_to_root(path, root):
 	if p.startswith(r + os.sep):
 		return p[len(r) + 1:].replace("\\", "/").lower()
 	return None
+
+
+def payload_root(hooks_dir=None):
+	"""The payload/ folder this package runs from when it sits in a payload tree (<x>/payload/dot-claude/hooks/tickets:
+	a release export, or the ticket system's own source) rather than an installed copy; None otherwise. Read from the
+	real path, so a start through an 8.3 name or a junction is judged as the folder it reaches."""
+	hooks = os.path.realpath(hooks_dir or HOOKS_DIR)
+	parts = []
+	d = hooks
+	for _ in range(len(PAYLOAD_SHAPE)):
+		parts.insert(0, os.path.basename(d).lower())
+		d = os.path.dirname(d)
+	return os.path.join(d, parts[0]) if tuple(parts) == PAYLOAD_SHAPE else None
+
+
+def runtime_allowed(root, hooks_dir=None):
+	"""False when `root`'s runtime directory lies inside the payload/ folder this package runs from (payload_root()):
+	a live hook call run from an export falls back to that folder as its project, and must leave the export as it was
+	extracted. The hit log and the prompt clock are then not written. Never raises; an error reads as True."""
+	try:
+		payload = payload_root(hooks_dir)
+		return payload is None or rel_to_root(os.path.realpath(runtime_dir(root)), payload) is None
+	except Exception:
+		return True
 
 
 def runtime_dir(root):

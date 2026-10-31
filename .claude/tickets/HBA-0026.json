@@ -6,8 +6,8 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "downstream"
+    10,
+    7
   ],
   "author": "pm",
   "created": "2026-09-30T20:03:35Z",

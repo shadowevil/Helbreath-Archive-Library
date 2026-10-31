@@ -6,11 +6,11 @@
   "owner_area": "native",
   "target_patch": "next",
   "tags": [
-    "native",
-    "codec",
-    "perf",
-    "build",
-    "downstream"
+    10,
+    3,
+    11,
+    2,
+    7
   ],
   "author": "pm",
   "created": "2026-09-30T14:18:00Z",

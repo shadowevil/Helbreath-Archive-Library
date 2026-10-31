@@ -6,11 +6,11 @@
   "owner_area": "dotnet",
   "target_patch": "backlog",
   "tags": [
-    "dotnet",
-    "native",
-    "crypto",
-    "feature",
-    "downstream"
+    6,
+    10,
+    4,
+    8,
+    7
   ],
   "author": "pm",
   "created": "2026-10-14T23:12:52Z",

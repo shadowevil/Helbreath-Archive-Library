@@ -1,3 +1,14 @@
+## Ticket system 1.3.0
+
+### Project
+
+**Changed**
+- Ticket system 1.2.2 -> 1.3.0 from Ticket Master: numbered tag store (`tags.json` format 2, 14 tags, per-tag ticket counts unchanged), tickets hold tag ids, new `tools/tickets/author.py`, viewer API `tag_format` 2. 61 tickets converted (176 tag values) (HBA-0057).
+- Rules doc and `tickets` skill take the 1.3.0 text (skill reviewed, PASS); hooks take the 8 changed 1.3.0 files (reviewed, PASS; self-test 382 assertions, 0 failures).
+- `.gitignore`: `.claude/tickets/tags.json.lock`.
+
+Summary: The ticket board moves to 1.3.0 with numbered tags; nothing changes for the libraries. (2026-10-31)
+
 ## Wrong-key check in both libraries, zero-length AEAD fix, Hba.Core concurrent-unload fix and header peek
 
 ### Native

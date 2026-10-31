@@ -22,3 +22,6 @@ __pycache__/
 
 # Ticket CLI's short-lived write files (1.2.2); a killed write can leave one behind.
 .claude/tickets/*.tmp
+
+# Tag-store lock (1.3.0); exists only while author.py changes the store.
+.claude/tickets/tags.json.lock

@@ -6,8 +6,8 @@
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "workflow",
-    "downstream"
+    13,
+    7
   ],
   "author": "pm",
   "created": "2026-09-30T17:58:37Z",

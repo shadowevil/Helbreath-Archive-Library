@@ -1,18 +1,18 @@
 {
   "id": "HBA-0046",
   "summary": "Spec gaps after blob-copy saves: per-entry compress change, failed authentication on re-encrypt, never-opened archives",
-  "status": "open",
+  "status": "in_progress",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "format",
-    "native",
-    "dotnet"
+    9,
+    10,
+    6
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:54Z",
-  "updated": "2026-10-01T01:15:54Z",
+  "updated": "2026-10-31T23:54:43Z",
   "links": {
     "commits": [],
     "files": [],

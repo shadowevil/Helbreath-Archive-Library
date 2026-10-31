@@ -6,9 +6,9 @@
   "owner_area": "dotnet",
   "target_patch": "backlog",
   "tags": [
-    "dotnet",
-    "bug",
-    "downstream"
+    6,
+    1,
+    7
   ],
   "author": "pm",
   "created": "2026-10-31T22:46:14Z",

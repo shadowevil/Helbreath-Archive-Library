@@ -448,6 +448,11 @@ select {
 	white-space: nowrap;
 }
 
+/* A tag value tags.json does not hold: neutral grey (set by app.js), dashed. */
+.tag.tag-unknown {
+	border-style: dashed;
+}
+
 .row.selected .tag {
 	color: var(--selected-text);
 }

@@ -1,6 +1,6 @@
 """Read-only view of the project's ticket store (.claude/tickets/<PREFIX>NNNN.json), for rules that depend on
 which tickets are open. The id prefix comes from .claude/tickets/config.json (`id_prefix`); without one, any
-`<LETTERS>-NNNN.json` file counts. Never writes; a file that does not parse (malformed, truncated past
+`<LETTERS>-NNNN.json` file counts; the number has 4 to 9 digits (more only for a longer first_ticket_number), as the CLI reads it (max_digits). Never writes; a file that does not parse (malformed, truncated past
 TICKET_READ_MAX, or nested deep enough to raise RecursionError) is skipped, and the others still count.
 
 	active_from(root, session) -> [ticket id, ...]   active tickets (in_progress or in_review) whose body
@@ -13,18 +13,31 @@ from hooklib import jsonfile
 from hooklib import project
 
 STORE_REL = os.path.join(".claude", "tickets")
+# A ticket file's number has 4 to MAX_DIGITS digits, or to one more than config.json's first_ticket_number has when
+# that is longer: the CLI's own rule (tickets.py id_max_digits), so a file the CLI does not read as a ticket is none
+# here either.
+MAX_DIGITS = 9
 # \Z, not $: "$" also matches before a final newline, so a name ending in a line feed would count as a ticket file.
-ANY_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]{4,}\.json\Z")
+ANY_ID_RE = re.compile(r"^[A-Z][A-Z0-9]*-[0-9]{4,%d}\.json\Z" % MAX_DIGITS)
 TICKET_READ_MAX = 512 * 1024
 # The statuses in which a requested change is being worked on: in_progress, then in_review (fixes from the
 # review happen there too).
 ACTIVE_STATUSES = ("in_progress", "in_review")
 
 
+def max_digits(cfg):
+	"""The longest ticket number the CLI reads, from the config.json already read for the prefix."""
+	first = cfg.get("first_ticket_number")
+	if isinstance(first, int) and not isinstance(first, bool) and first >= 0:
+		return max(MAX_DIGITS, len(str(first)) + 1)
+	return MAX_DIGITS
+
+
 def id_pattern(root):
-	prefix = project.read_config(root).get("id_prefix")
+	cfg = project.read_config(root)
+	prefix = cfg.get("id_prefix")
 	if isinstance(prefix, str) and prefix:
-		return re.compile("^" + re.escape(prefix) + r"[0-9]{4,}\.json\Z")
+		return re.compile("^" + re.escape(prefix) + r"[0-9]{4,%d}\.json\Z" % max_digits(cfg))
 	return ANY_ID_RE
 
 

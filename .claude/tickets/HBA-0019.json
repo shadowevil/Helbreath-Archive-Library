@@ -6,8 +6,8 @@
   "owner_area": "project",
   "target_patch": "next",
   "tags": [
-    "crypto",
-    "xcheck"
+    4,
+    14
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",

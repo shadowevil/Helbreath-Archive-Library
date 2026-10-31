@@ -20,6 +20,15 @@
 	// Matches the phone breakpoint in style.css: below it, list and detail are separate views.
 	var single_view_query = window.matchMedia("(max-width: 899px)");
 	var theme_colors = { dark: "#2d2d30", light: "#eeeef2" };
+	// A tag's colour is used only when written #rrggbb (as tags.json requires); anything else, and a tag the store
+	// does not hold, shows in this neutral grey.
+	var tag_color_pattern = /^#[0-9a-fA-F]{6}$/;
+	var neutral_tag_color = "#808080";
+	// A ticket's tag is an id (a positive integer, or its digits as a string) or, until the store is converted, a name.
+	var tag_digits_pattern = /^[0-9]+$/;
+	// The tag store format whose ids are real. An older store (tag_format 1) is numbered by the server in name order for
+	// listing only, so a ticket's integer or digit-string tag finds nothing there and shows as unknown, as tickets.py shows it.
+	var numbered_tag_format = 2;
 
 	var columns = [
 		{ key: "id", label: "Key" },
@@ -32,7 +41,7 @@
 
 	var state = {
 		tickets: [],
-		tags: {},
+		tags: index_tags({}),
 		selected: null,
 		sort_key: "severity",
 		sort_descending: false,
@@ -139,7 +148,7 @@
 				state.tickets = (data.tickets || []).filter(function (ticket) {
 					return ticket && typeof ticket === "object" && ticket.id;
 				});
-				state.tags = data.tags || {};
+				state.tags = index_tags(data.tags, data.tag_format === numbered_tag_format);
 				show_problems(data.problems || []);
 				fill_filter_options();
 				render_all();
@@ -177,7 +186,7 @@
 			box.hidden = true;
 			return;
 		}
-		box.appendChild(el("strong", null, "Some ticket files could not be read (run tickets.py validate):"));
+		box.appendChild(el("strong", null, "Problems in the ticket store (run tickets.py validate):"));
 		var list = el("ul");
 		problems.forEach(function (problem) {
 			list.appendChild(el("li", null, problem));
@@ -193,6 +202,77 @@
 			}
 		}
 		return null;
+	}
+
+	/* --- tags: the store maps an id to its name, colour and description ------------------- */
+
+	/* The store's map (id string -> {name, color, description}) as lookups by id and by name, plus the ids in name
+	   order. Every value comes from a file: an entry without a usable id or name is skipped, a colour that is not
+	   #rrggbb becomes the neutral one, and the lookups have no prototype, so a name such as "constructor" finds
+	   nothing it should not. numbered is true only for a store whose ids are real (numbered_tag_format): resolve_tag looks
+	   a ticket's id up only then. */
+	function index_tags(map, numbered) {
+		var index = { by_id: Object.create(null), by_name: Object.create(null), ids: [], numbered: numbered === true };
+		if (!map || typeof map !== "object" || Array.isArray(map)) {
+			return index;
+		}
+		Object.keys(map).forEach(function (key) {
+			var entry = map[key];
+			if (!/^[1-9][0-9]*$/.test(key) || !entry || typeof entry !== "object" || typeof entry.name !== "string" || !entry.name) {
+				return;
+			}
+			var tag = {
+				id: key,
+				name: entry.name,
+				color: typeof entry.color === "string" && tag_color_pattern.test(entry.color) ? entry.color : neutral_tag_color,
+				description: typeof entry.description === "string" ? entry.description : "",
+				known: true
+			};
+			index.by_id[key] = tag;
+			if (!(entry.name in index.by_name)) {
+				index.by_name[entry.name] = tag;
+			}
+			index.ids.push(key);
+		});
+		index.ids.sort(function (a, b) {
+			return index.by_id[a].name.localeCompare(index.by_id[b].name) || Number(a) - Number(b);
+		});
+		return index;
+	}
+
+	/* One value of a ticket's tags as the tag it names: an integer or a digit string by id, any other string by name.
+	   A value the store does not hold comes back as an unknown tag carrying the raw value, shown in neutral grey. So
+	   does every id while the store is not numbered (index_tags): its ids are provisional and name no tag yet. */
+	function resolve_tag(value) {
+		var tags = state.tags;
+		var key = null;
+		if (typeof value === "number" && Math.floor(value) === value && value > 0) {
+			key = String(value);
+		} else if (typeof value === "string" && tag_digits_pattern.test(value)) {
+			key = String(parseInt(value, 10));
+		}
+		var found = key !== null ? (tags.numbered ? tags.by_id[key] : undefined) :
+			typeof value === "string" ? tags.by_name[value] : undefined;
+		if (found) {
+			return found;
+		}
+		return { id: null, name: typeof value === "string" ? value : JSON.stringify(value), color: neutral_tag_color, description: "", known: false };
+	}
+
+	function ticket_tags(ticket) {
+		return Array.isArray(ticket.tags) ? ticket.tags : [];
+	}
+
+	function has_tag(ticket, id) {
+		return ticket_tags(ticket).some(function (value) {
+			return resolve_tag(value).id === id;
+		});
+	}
+
+	function tag_names(ticket) {
+		return ticket_tags(ticket).map(function (value) {
+			return resolve_tag(value).name;
+		});
 	}
 
 	/* --- filters -------------------------------------------------------------------------- */
@@ -227,7 +307,7 @@
 		set_options($("filter-severity"), [["", "All severities"]]
 			.concat(severity_order.map(function (severity) { return [severity, severity_labels[severity]]; })), filters.severity);
 		set_options($("filter-tag"), [["", "All tags"]]
-			.concat(Object.keys(state.tags).sort().map(function (tag) { return [tag, tag]; })), filters.tag);
+			.concat(state.tags.ids.map(function (id) { return [id, state.tags.by_id[id].name]; })), filters.tag);
 		set_options($("filter-owner"), [["", "All owners"]]
 			.concat(distinct("owner_area").map(function (owner) { return [owner, owner]; })), filters.owner);
 		set_options($("filter-target"), [["", "All patches"]]
@@ -258,7 +338,8 @@
 		if (filters.severity && ticket.severity !== filters.severity) {
 			return false;
 		}
-		if (filters.tag && (ticket.tags || []).indexOf(filters.tag) < 0) {
+		// The filter holds a tag id; a ticket matches whether it carries that tag as the id or, unconverted, as the name.
+		if (filters.tag && !has_tag(ticket, filters.tag)) {
 			return false;
 		}
 		if (filters.owner && ticket.owner_area !== filters.owner) {
@@ -268,7 +349,7 @@
 			return false;
 		}
 		if (filters.text) {
-			var haystack = (ticket.id + "\n" + ticket.summary + "\n" + (ticket.body || "") + "\n" + (ticket.tags || []).join(" ")).toLowerCase();
+			var haystack = (ticket.id + "\n" + ticket.summary + "\n" + (ticket.body || "") + "\n" + tag_names(ticket).join(" ")).toLowerCase();
 			if (haystack.indexOf(filters.text.toLowerCase()) < 0) {
 				return false;
 			}
@@ -324,11 +405,14 @@
 
 	/* --- pieces --------------------------------------------------------------------------- */
 
-	function tag_chip(name) {
-		var chip = el("span", "tag", name);
-		var tag = state.tags[name];
-		chip.style.setProperty("--tag-color", tag && tag.color ? tag.color : "#808080");
-		if (tag && tag.description) {
+	/* A chip for one value of a ticket's tags. Text and title only: names and descriptions come from files. */
+	function tag_chip(value) {
+		var tag = resolve_tag(value);
+		var chip = el("span", tag.known ? "tag" : "tag tag-unknown", tag.name);
+		chip.style.setProperty("--tag-color", tag.color);
+		if (!tag.known) {
+			chip.title = "Not in tags.json";
+		} else if (tag.description) {
 			chip.title = tag.description;
 		}
 		return chip;
@@ -407,8 +491,8 @@
 		row.dataset.id = ticket.id;
 		var summary = el("span", "c-summary");
 		summary.appendChild(el("span", "summary-text", ticket.summary));
-		if ((ticket.tags || []).length) {
-			append(summary, [append(el("span", "tags"), ticket.tags.map(tag_chip))]);
+		if (ticket_tags(ticket).length) {
+			append(summary, [append(el("span", "tags"), ticket_tags(ticket).map(tag_chip))]);
 		}
 		var severity = append(el("span", "c-severity"), [severity_badge(ticket.severity)]);
 		var status = append(el("span", "c-status"), [status_pill(ticket.status)]);
@@ -558,7 +642,7 @@
 		}
 		pane.appendChild(detail_bar(ticket.id));
 		var detail = el("article", "detail");
-		var tags = append(el("span", "tags"), (ticket.tags || []).map(tag_chip));
+		var tags = append(el("span", "tags"), ticket_tags(ticket).map(tag_chip));
 		var created = el("span", null, short_date(ticket.created));
 		created.title = ticket.created;
 		var updated = el("span", null, short_date(ticket.updated));
@@ -571,7 +655,7 @@
 			meta_item("Author", el("span", null, ticket.author)),
 			meta_item("Created", created),
 			meta_item("Updated", updated),
-			(ticket.tags || []).length ? meta_item("Tags", tags) : null
+			ticket_tags(ticket).length ? meta_item("Tags", tags) : null
 		]);
 		append(detail, [el("div", "detail-key", ticket.id), el("h1", null, ticket.summary), meta,
 			links_block(ticket), render_markdown(ticket.body)]);
