@@ -4,5 +4,6 @@
   "store_name": "hba-lib",
   "short_name": "HBA Tickets",
   "viewer_port": 18500,
-  "theme_key": "wb-tickets-theme"
+  "theme_key": "wb-tickets-theme",
+  "update_source": "C:\\Users\\ShadowEvil\\source\\master-ticket-site\\ticket-system"
 }

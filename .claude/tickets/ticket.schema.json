@@ -3,6 +3,14 @@
   "$id": "ticket.schema.json",
   "title": "hba-lib ticket",
   "description": "One ticket per file, .claude/tickets/<id>.json. Edit with tickets.py in the tool folder (src/tools/tickets or tools/tickets); rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags held by the tag store tags.json, the tag groups in config.json, ticket links resolve, no ticket links to itself, a block is listed on both tickets).",
+  "x-project-owned": [
+    "/properties/id/pattern",
+    "/$defs/ticket_ids/items/pattern",
+    "/properties/status/enum",
+    "/properties/severity/enum",
+    "/properties/owner_area/enum",
+    "/properties/author/enum"
+  ],
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -179,11 +187,6 @@
     }
   },
   "$defs": {
-    "utc_timestamp": {
-      "description": "ISO 8601 UTC to the second, e.g. 2026-09-29T21:40:00Z.",
-      "type": "string",
-      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
-    },
     "ticket_ids": {
       "type": "array",
       "uniqueItems": true,
@@ -191,6 +194,11 @@
         "type": "string",
         "pattern": "^HBA-[0-9]{4,}$"
       }
+    },
+    "utc_timestamp": {
+      "description": "ISO 8601 UTC to the second, e.g. 2026-09-29T21:40:00Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
     }
   }
 }
