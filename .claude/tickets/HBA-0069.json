@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0069",
+  "summary": "Upgrade the ticket system 1.4.2 -> 1.5.2 (viewer self-update, agents README)",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    7,
+    13,
+    12
+  ],
+  "author": "pm",
+  "created": "2026-11-01T17:22:47Z",
+  "updated": "2026-11-01T17:26:08Z",
+  "links": {
+    "commits": [
+      "89a8ab4"
+    ],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by Ticket Master (local_d3af4ea8-20ec-4c0d-b275-3d2afa3f4150) on 2026-11-01 via cross-session message.\n\nTicket system 1.5.2 is released (tag tickets-v1.5.2), the last manual upgrade. 1.5.x adds a viewer update badge (with `update_source` in config.json, one click backs up, swaps tool files, merges the schema keeping our enums and id patterns, restarts the viewer and validates, rolling back on failure; skill, hooks and rules doc are only staged in build/tickets/staged/<v>/ for review; nothing committed) and an agents README at .claude/tickets/README.md. Upgrade from 1.4.2 by docs/UPGRADING.md sect. 10 (<new> = 1.5.2); restart the viewer after setting `update_source`.\n\n**Done when:** release.py identify matches 1.5.2, validate passes, skill/hook changes passed a read-only review before install, the viewer runs on 18500 with the update source set, and Ticket Master is told the version.\n\n**Closed, 2026-11-01:** landed in 89a8ab4. Verified: release.py identify 19/19 product + 24/24 optional files match 1.5.2; validate 69 OK; skill read-only review PASS; hooks unchanged by the release; viewer restarted, /api/health bind 127.0.0.1, /api/update installed 1.5.2 state current, /api/tickets 69 tickets 0 problems. Ticket Master told the version.\n"
+}
