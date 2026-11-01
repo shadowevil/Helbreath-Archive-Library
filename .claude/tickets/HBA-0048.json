@@ -1,7 +1,7 @@
 {
   "id": "HBA-0048",
   "summary": "The no-replace-while-open save fallback is tested only through hooks on NTFS, never on FAT/exFAT or SMB",
-  "status": "open",
+  "status": "blocked",
   "severity": "low",
   "owner_area": "test",
   "target_patch": "next",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:55Z",
-  "updated": "2026-10-01T01:15:55Z",
+  "updated": "2026-10-31T23:58:48Z",
   "links": {
     "commits": [],
     "files": [],
@@ -21,5 +21,5 @@
       "HBA-0017"
     ]
   },
-  "body": "On a file system without a replacing rename over an open file (FAT/exFAT, some SMB shares), a save falls back to `MoveFileExW`; both libraries then release their own handles on the files being replaced just before the swap and retry. This path has only been exercised on NTFS through Debug hooks (`HBA_TEST_NO_POSIX_RENAME=1` in hb::hba; a held handle in the Hba.Core tests), never on a real such volume. A foreign holder (a mounted game, another reader) still blocks the fallback swap, by design.\n\n**Done when:** add, remove and split are run with both CLIs on a real FAT/exFAT volume or SMB share (a VHD or USB stick is enough), with and without another process holding the set, and the results (works, or fails cleanly with every file unchanged) are recorded in toolkit.md.\n\nSource: native agent report on HBA-0036 and dotnet agent report on HBA-0022, 2026-09-30.\n"
+  "body": "On a file system without a replacing rename over an open file (FAT/exFAT, some SMB shares), a save falls back to `MoveFileExW`; both libraries then release their own handles on the files being replaced just before the swap and retry. This path has only been exercised on NTFS through Debug hooks (`HBA_TEST_NO_POSIX_RENAME=1` in hb::hba; a held handle in the Hba.Core tests), never on a real such volume. A foreign holder (a mounted game, another reader) still blocks the fallback swap, by design.\n\n**Done when:** add, remove and split are run with both CLIs on a real FAT/exFAT volume or SMB share (a VHD or USB stick is enough), with and without another process holding the set, and the results (works, or fails cleanly with every file unchanged) are recorded in toolkit.md.\n\nSource: native agent report on HBA-0036 and dotnet agent report on HBA-0022, 2026-09-30.\n\n**Blocked, 2026-10-31:** needs a FAT32/exFAT volume and an SMB share to run the save-fallback test on. Creating and mounting a VHD needs diskpart/admin rights, which is a system change outside this session's rules; the user can attach a USB stick formatted exFAT or create the VHD, then the test agent runs it.\n"
 }

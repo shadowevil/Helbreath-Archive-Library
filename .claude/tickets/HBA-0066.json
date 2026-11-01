@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0066",
+  "summary": "Save leaves a stray sidecar .tmp past a numbering gap on disk after a passing verify",
+  "status": "wont_do",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    1,
+    10,
+    6
+  ],
+  "author": "pm",
+  "created": "2026-11-01T02:53:22Z",
+  "updated": "2026-11-01T04:06:45Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0051"
+    ]
+  },
+  "body": "After a successful save, both implementations sweep leftover sidecar \".tmp\" files only up to the first missing sidecar number. A stray `<name>p<digits>.tmp` past a gap (for example p4.tmp with no p3) is found by the standing-.tmp check (spec sect. 8, HBA-0051) but never removed, even when the own-set verify has just proved it stale.\n\nEffect (verified by read-only review, 2026-10-31; not measured):\n- every later save over that set re-runs the full verify-first check (cost scales with the whole set);\n- a save from another archive to that set keeps refusing until someone deletes the file by hand.\nNo data is at risk; the spec allows this (\"may remove\").\n\nAlso noted: `p0.tmp` and leading-zero names (`p01.tmp`) match the scan in both libraries although no save writes them; extra refusals only.\n\n**Done when:** after a save over its own set that passed the verify-first check, both libraries remove every `.tmp` the folder scan found for that set (and decide p0/leading-zero names), with a test on each side and an xcheck case.\n\nSource: Opus re-review of the hba-19 backlog wave, 2026-10-31 (notes 4 and 5).\n\n**Closed, 2026-10-31:** Rank: 3/10 - no data at risk; only extra verify cost or a refusal until the stray file is deleted. Below the user's 5/10 filing bar (CLAUDE.md, Tickets), so wont_do.\n"
+}

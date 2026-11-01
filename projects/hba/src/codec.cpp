@@ -132,25 +132,41 @@ std::vector<std::uint8_t> zstd_compress(std::span<const std::uint8_t> raw, int l
 	return out;
 }
 
+int zstd_min_level() { return ZSTD_minCLevel(); }
+
+int zstd_max_level() { return ZSTD_maxCLevel(); }
+
+namespace
+{
+
+[[noreturn]] void throw_decode_failed(const std::string& detail)
+{
+	throw std::runtime_error(std::string(zstd_decode_failed_prefix) + detail);
+}
+
+} // namespace
+
 std::vector<std::uint8_t> zstd_decompress(std::span<const std::uint8_t> compressed,
                                           std::size_t raw_size,
                                           std::span<const std::uint8_t> dictionary)
 {
 	// raw_size comes from the index record, so it is checked before it sizes a buffer (spec sect.
-	// 10): the declared content size, when the frames carry one, must equal it; when they do not,
-	// it must not exceed what the frames can produce. The declared size is summed over every
-	// frame in the blob (one frame, for both toolkit writers).
+	// 10, HBA-0031): the declared content size, when the frames carry one, must equal it, and is
+	// rejected before decoding when it does not. A frame that declares none is accepted: it must not
+	// promise less than raw_size (the bound), and it is decoded into exactly raw_size bytes, so a
+	// frame producing more fails the decode (no room) and one producing fewer fails the length check
+	// below. The declared size is summed over every frame in the blob (one, for both toolkit writers).
 	const unsigned long long declared = ZSTD_findDecompressedSize(compressed.data(), compressed.size());
 	if (declared == ZSTD_CONTENTSIZE_ERROR)
 	{
-		throw std::runtime_error("hba: zstd decompress: not a valid zstd frame (corrupt entry)");
+		throw_decode_failed("not a valid zstd frame (corrupt entry)");
 	}
 	if (declared != ZSTD_CONTENTSIZE_UNKNOWN)
 	{
 		if (declared != raw_size)
 		{
-			throw std::runtime_error(std::format(
-				"hba: zstd decompress: declared content size {} != raw_size {} (corrupt entry)", declared, raw_size));
+			throw_decode_failed(
+				std::format("declared content size {} != raw_size {} (corrupt entry)", declared, raw_size));
 		}
 	}
 	else
@@ -158,8 +174,8 @@ std::vector<std::uint8_t> zstd_decompress(std::span<const std::uint8_t> compress
 		const unsigned long long bound = ZSTD_decompressBound(compressed.data(), compressed.size());
 		if (bound == ZSTD_CONTENTSIZE_ERROR || raw_size > bound)
 		{
-			throw std::runtime_error(std::format(
-				"hba: zstd decompress: raw_size {} exceeds what the frame can produce (corrupt entry)", raw_size));
+			throw_decode_failed(
+				std::format("raw_size {} exceeds what the frame (no declared size) can produce (corrupt entry)", raw_size));
 		}
 	}
 	std::vector<std::uint8_t> out(raw_size);
@@ -181,11 +197,12 @@ std::vector<std::uint8_t> zstd_decompress(std::span<const std::uint8_t> compress
 	}
 	if (ZSTD_isError(written) != 0)
 	{
-		throw std::runtime_error(std::format("hba: zstd decompress: {}", ZSTD_getErrorName(written)));
+		throw_decode_failed(std::format("{} (corrupt entry; a frame larger than raw_size {} fails here)",
+		                                ZSTD_getErrorName(written), raw_size));
 	}
 	if (written != raw_size)
 	{
-		throw std::runtime_error("hba: zstd decompressed size mismatch (corrupt entry)");
+		throw_decode_failed(std::format("the frame produced {} bytes, raw_size is {} (corrupt entry)", written, raw_size));
 	}
 	return out;
 }
@@ -201,15 +218,22 @@ std::vector<std::uint8_t> zstd_train_dictionary(const std::vector<std::vector<st
 		concatenated.insert(concatenated.end(), sample.begin(), sample.end());
 		sizes.push_back(sample.size());
 	}
-	if (concatenated.empty() || sizes.size() < 4)
+	return zstd_train_dictionary(concatenated, sizes, dictionary_capacity);
+}
+
+std::vector<std::uint8_t> zstd_train_dictionary(std::span<const std::uint8_t> concatenated,
+                                                std::span<const std::size_t> sample_sizes,
+                                                std::size_t dictionary_capacity)
+{
+	if (concatenated.empty() || sample_sizes.size() < 4)
 	{
 		return {}; // zstd needs a handful of samples to train anything useful
 	}
 
 	std::vector<std::uint8_t> dictionary(dictionary_capacity);
 	const std::size_t written = ZDICT_trainFromBuffer(dictionary.data(), dictionary.size(),
-	                                                  concatenated.data(), sizes.data(),
-	                                                  static_cast<unsigned>(sizes.size()));
+	                                                  concatenated.data(), sample_sizes.data(),
+	                                                  static_cast<unsigned>(sample_sizes.size()));
 	if (ZDICT_isError(written) != 0)
 	{
 		// Not fatal: too little / too uniform sample material simply yields no dictionary.

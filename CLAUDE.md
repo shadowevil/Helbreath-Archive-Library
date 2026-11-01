@@ -69,6 +69,14 @@ update tickets: [.claude/docs/tickets.md](.claude/docs/tickets.md) (the rules) a
 ([.claude/skills/tickets/SKILL.md](.claude/skills/tickets/SKILL.md), the procedure) - load the skill for any
 ticket read, write, update or close.
 
+**Rank every issue found, out of 10; file only 5 and up** (user rule, 2026-10-31: "we need to focus on
+forward instead of minimal edge cases. For now, if we find an issue, we rank it out of 10. If it falls below
+a 5 (being low) it is ignored. If it is above a 5 it is filed"). This covers findings from reviews, tests,
+xcheck and agents. Below 5 is not filed and not worked on; the report may mention it in one line. 5 or above
+is filed, and its body opens with `Rank: N/10 - <why>`. Briefs to reviewers and agents ask for the rank on
+every finding. Requests from other sessions and the user's own asks are filed as before. Hook rule P1
+(`.claude/hooks/project/`, log-only) logs a `tickets.py new` without the rank line.
+
 **The board is ours; Ticket Master maintains the tool.** (user, 2026-09-30: "The Ticket Master project will
 now be the source of truth for any future changes, so you may get tickets from him to update your ticket
 system", clarified: "Our ticket system is still ours. The ticket master is just the maintainer of the source

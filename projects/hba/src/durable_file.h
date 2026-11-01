@@ -4,6 +4,8 @@
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <string>
+#include <vector>
 
 // Crash-safe file output for archive saves (spec sect. 8, "Saving"). Internal to the library:
 // not part of the public include/hba/ API. archive::save_split writes every volume with
@@ -60,5 +62,14 @@ void test_pause_between_swaps();
 // Deletes path if it is a file (never a directory), ignoring errors: temp files and stale
 // sidecars are inert if one survives. Returns true when a file was deleted.
 bool remove_file_quietly(const std::filesystem::path& path);
+
+// A path as UTF-8 text for a message. Never throws, unlike path::string(), which fails on a name
+// outside the code page.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
+// The sidecars of primary ("<name>pK", K digits) that have a "<name>pK.tmp" in primary's folder,
+// found by listing the folder (gaps in K included), names compared wide and without case. Throws
+// std::runtime_error when the folder cannot be listed, so a save refuses rather than check less.
+[[nodiscard]] std::vector<std::filesystem::path> sidecars_with_temps(const std::filesystem::path& primary);
 
 } // namespace hb::hba::detail

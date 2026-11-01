@@ -1,7 +1,7 @@
 {
   "id": "HBA-0031",
   "summary": "Spec is ambiguous on zstd frames without a declared content size; Hba.Core rejects them",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,13 +12,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:02:34Z",
-  "updated": "2026-10-31T23:54:42Z",
+  "updated": "2026-11-01T04:22:46Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": [
       "HBA-0022"
     ]
   },
-  "body": "Spec sect. 10 says a reader checks \"that the blob's zstd frame declares a content size (when it declares one) equal to raw_size\", which implies a frame without a declared content size is valid. `Hba.Core` rejects such a frame (it did before HBA-0022 too); whether `hb::hba` accepts it is not checked. Both writers always declare the size, so no archive either toolkit writes is affected.\n\nMeasured facts: none; found by the dotnet agent reading `Payload.cs`/`Archive.cs` against the spec during HBA-0022, 2026-09-30. Native behaviour: unverified.\n\n**Done when:** the spec says whether a declared content size is required (simplest: writers MUST declare it and readers MAY reject a frame without one, which bounds allocation), and both readers do the same on a hand-made frame without one; the harness or a selftest covers it.\n\nSource: dotnet agent report on HBA-0022, 2026-09-30.\n\n**Audit, 2026-10-31:** partly fixed. Native accepts a frame without a declared size, bounded by `ZSTD_decompressBound` (`codec.cpp:140-163`); Hba.Core rejects it (`Payload.cs:286-296`). The two still disagree and `spec.md:365` is unchanged. Needs a spec decision first.\n"
+  "body": "Spec sect. 10 says a reader checks \"that the blob's zstd frame declares a content size (when it declares one) equal to raw_size\", which implies a frame without a declared content size is valid. `Hba.Core` rejects such a frame (it did before HBA-0022 too); whether `hb::hba` accepts it is not checked. Both writers always declare the size, so no archive either toolkit writes is affected.\n\nMeasured facts: none; found by the dotnet agent reading `Payload.cs`/`Archive.cs` against the spec during HBA-0022, 2026-09-30. Native behaviour: unverified.\n\n**Done when:** the spec says whether a declared content size is required (simplest: writers MUST declare it and readers MAY reject a frame without one, which bounds allocation), and both readers do the same on a hand-made frame without one; the harness or a selftest covers it.\n\nSource: dotnet agent report on HBA-0022, 2026-09-30.\n\n**Audit, 2026-10-31:** partly fixed. Native accepts a frame without a declared size, bounded by `ZSTD_decompressBound` (`codec.cpp:140-163`); Hba.Core rejects it (`Payload.cs:286-296`). The two still disagree and `spec.md:365` is unchanged. Needs a spec decision first.\n\n**Progress, 2026-10-31:** Spec sect. 10 zstd rule: declared size must equal raw_size; undeclared frames accepted and must decode to exactly raw_size; both libraries.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

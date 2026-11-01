@@ -62,7 +62,7 @@ private:
 
 [[noreturn]] void throw_win32(std::string_view what, const std::filesystem::path& path, DWORD error)
 {
-	throw std::runtime_error(std::format("hba: {} failed for {} (Win32 error {})", what, path.string(), error));
+	throw std::runtime_error(std::format("hba: {} failed for {} (Win32 error {})", what, detail::path_text(path), error));
 }
 
 void write_all(HANDLE out, const std::filesystem::path& path, std::span<const std::uint8_t> bytes)
@@ -79,7 +79,7 @@ void write_all(HANDLE out, const std::filesystem::path& path, std::span<const st
 		}
 		if (wrote != want)
 		{
-			throw std::runtime_error(std::format("hba: short write to {} ({} of {} bytes)", path.string(), wrote, want));
+			throw std::runtime_error(std::format("hba: short write to {} ({} of {} bytes)", detail::path_text(path), wrote, want));
 		}
 		done += wrote;
 	}
@@ -106,7 +106,7 @@ void check_layout(const std::filesystem::path& path, std::span<const file_segmen
 		if (segment.offset < cursor || segment.size > file_size || segment.offset > file_size - segment.size ||
 		    (segment.source == nullptr && segment.bytes.size() != segment.size))
 		{
-			throw std::runtime_error(std::format("hba: internal output layout mismatch for {}", path.string()));
+			throw std::runtime_error(std::format("hba: internal output layout mismatch for {}", detail::path_text(path)));
 		}
 		cursor = segment.offset + segment.size;
 	}
@@ -132,7 +132,7 @@ void prove_contents(const std::filesystem::path& path, std::span<const file_segm
 	if (static_cast<std::uint64_t>(size.QuadPart) != file_size)
 	{
 		throw std::runtime_error(std::format("hba: re-read proof failed for {}: {} bytes on disk, {} written",
-		                                     path.string(), size.QuadPart, file_size));
+		                                     detail::path_text(path), size.QuadPart, file_size));
 	}
 
 	std::vector<std::uint8_t> buffer(proof_chunk);
@@ -159,7 +159,7 @@ void prove_contents(const std::filesystem::path& path, std::span<const file_segm
 			{
 				throw std::runtime_error(std::format(
 					"hba: re-read proof failed for {}: the bytes on disk differ from those written near offset {}",
-					path.string(), position + done));
+					detail::path_text(path), position + done));
 			}
 			done += want;
 		}
@@ -355,7 +355,7 @@ void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path&
 		std::this_thread::sleep_for(swap_retry_delay);
 	}
 	throw std::runtime_error(std::format(
-		"hba: cannot replace {} (Win32 error {}{}); it is unchanged", final_path.string(), error,
+		"hba: cannot replace {} (Win32 error {}{}); it is unchanged", detail::path_text(final_path), error,
 		error == ERROR_SHARING_VIOLATION ? ", another process has it open without FILE_SHARE_DELETE" : ""));
 }
 
@@ -379,6 +379,65 @@ void test_pause_between_swaps()
 bool remove_file_quietly(const std::filesystem::path& path)
 {
 	return DeleteFileW(path.c_str()) != FALSE;
+}
+
+std::string path_text(const std::filesystem::path& path)
+{
+	const std::u8string utf8 = path.u8string();
+	return std::string(utf8.begin(), utf8.end());
+}
+
+std::vector<std::filesystem::path> sidecars_with_temps(const std::filesystem::path& primary)
+{
+	// Wide names throughout: a narrow conversion throws on any name outside the code page (a file
+	// named in another script beside the archive, or the archive's own name). Matched without case,
+	// as the file system matches the names a save writes and its sweep removes.
+	const std::wstring prefix = primary.filename().wstring() + L"p";
+	constexpr std::wstring_view suffix = L".tmp";
+	const auto same = [](std::wstring_view a, std::wstring_view b)
+	{
+		return a.size() == b.size() &&
+		       CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) ==
+		           CSTR_EQUAL;
+	};
+	const std::filesystem::path folder = primary.has_parent_path() ? primary.parent_path() : std::filesystem::path(L".");
+	const auto refuse = [&](const std::error_code& ec)
+	{
+		throw std::runtime_error(std::format(
+			"hba: cannot list {} to check for interrupted save files ({}); nothing was written",
+			path_text(folder), ec.message()));
+	};
+	std::vector<std::filesystem::path> sidecars;
+	std::error_code ec;
+	std::filesystem::directory_iterator it(folder, ec);
+	if (ec)
+	{
+		refuse(ec);
+	}
+	for (const std::filesystem::directory_iterator end; it != end; it.increment(ec))
+	{
+		const std::wstring name = it->path().filename().wstring();
+		if (name.size() <= prefix.size() + suffix.size() ||
+		    !same(std::wstring_view(name).substr(0, prefix.size()), prefix) ||
+		    !same(std::wstring_view(name).substr(name.size() - suffix.size()), suffix))
+		{
+			continue;
+		}
+		const std::wstring_view digits =
+			std::wstring_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+		if (std::ranges::all_of(digits, [](wchar_t c) { return c >= L'0' && c <= L'9'; }))
+		{
+			std::filesystem::path sidecar = primary;
+			sidecar += L"p";
+			sidecar += std::wstring(digits);
+			sidecars.push_back(std::move(sidecar));
+		}
+	}
+	if (ec)
+	{
+		refuse(ec);
+	}
+	return sidecars;
 }
 
 } // namespace hb::hba::detail

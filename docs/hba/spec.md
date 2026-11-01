@@ -120,7 +120,12 @@ entry and is reclaimed by compact (section 8).
     78   2     reserved        u16      must be 0
 
 content_hash doubles as the dedup key: two entries with identical raw bytes may share a
-single blob (same data_offset/stored_size). AEAD additional-authenticated-data (AAD)
+single blob (same data_offset/stored_size, entry_flags, raw_size and content_hash). Only an
+unencrypted blob can be shared, since the AAD below binds a ciphertext to one path. A
+reader reads each sharing entry as an ordinary entry. A save keeps the sharing: unchanged
+entries that shared a blob still share one copy of it, and the save-time check (section 8)
+checks that blob once (HBA-0052). Whether a writer deduplicates new content on add is its
+choice (section 12). AEAD additional-authenticated-data (AAD)
 is the entry's path bytes concatenated with content_hash, binding a ciphertext to its
 identity so blobs cannot be swapped between entries.
 
@@ -184,6 +189,19 @@ entry slices it with path_offset / path_length. Paths use '/' as the virtual fol
 separator, no leading slash, case-sensitive. There is no directory object: the folder
 tree a tool shows is derived by splitting paths on '/'.
 
+A valid path (MUST; HBA-0065) is non-empty, valid UTF-8, and split on '/' gives segments
+that are each non-empty, not "." or "..", free of '\', ':' and control characters
+(U+0000-U+001F, U+007F), not ending in '.' or ' ', and not a reserved device name (CON, PRN,
+AUX, NUL, COM1-COM9, LPT1-LPT9, and COM/LPT followed by superscript one, two or three
+(U+00B9, U+00B2, U+00B3), compared without case, alone or before a '.' extension; the part before the first '.' is
+compared with trailing spaces removed, so "CON .txt" is reserved too). So a
+path can never be absolute, carry a drive or root name, climb out of a folder, or name
+something other than its own file when extracted on Windows. A writer refuses to add or move to an invalid path; a reader rejects
+an archive holding one at open (record validation, section 10). A tool that writes entries
+to disk (extract) additionally checks that each output path, once joined and normalised,
+lies inside the output folder, and refuses the entry otherwise; it does not follow a link
+(symlink, junction or other reparse point) found below the output folder.
+
 
 ## 7. Hash table (name lookup)
 
@@ -212,7 +230,12 @@ name_hash is xxhash3-64 of the path bytes.
 Concurrency: a writer never writes an existing file in place; it swaps a complete new
 file over the name (Saving, below). So a reader that holds its files open with delete
 sharing (and without write sharing) keeps reading the snapshot it opened while the set is
-re-saved; the toolkit's mount holds every volume of the set this way. A reader that
+re-saved; the toolkit's mount holds every volume of the set this way, so an in-place
+write over a mounted file fails with a sharing violation. Hba.Core holds its files shared
+for read, write and delete; an in-place write by another program then succeeds, and the
+holder's later reads of changed entries fail the size or content-hash check rather than
+returning wrong bytes. Writing an archive in place is outside this format's writer
+practice either way. A reader that
 reopens files by name must first re-read the directory. Because a spanned save swaps
 volumes one at a time, a reader opening a spanned set checks, once all volumes are open,
 that each name still holds the file it opened, and retries if not. Many readers may hold
@@ -234,7 +257,17 @@ first swap, so it is the material to finish an interrupted set by hand. Readers 
 once any swap has happened it must NOT delete the remaining ".tmp" files, and its error
 names each final file still waiting for its ".tmp" (renaming each over its final name
 completes the new set). A later successful save may remove orphaned "<file>.tmp" siblings
-of the set it saves, plus sidecars beyond the new sidecar_count. Scope: process death (crash,
+of the set it saves, plus sidecars beyond the new sidecar_count.
+Standing ".tmp" files (HBA-0051): when a ".tmp" sibling of any file the save will write or
+remove (the primary, its sidecars, and sidecars beyond the new sidecar_count) already exists
+before the save starts, this check runs first, before any entry is copied or encoded, so
+its refusal always names the ".tmp" files. Such a ".tmp" may be the material of an interrupted save. If the
+save writes over the archive's own source set, it first runs a full verify of that current
+set (every entry, including those it removes or replaces; section 8 roll-forward rule 2(c)
+terms). If that passes, the ".tmp" files are provably stale (roll-forward would refuse them)
+and the save overwrites or removes them as usual. If it fails, or the save writes to any
+other set, the save refuses before writing anything, changes nothing, and its error names
+the ".tmp" files and points at `finish-save`. Scope: process death (crash,
 kill); a power loss can still lose the directory entry of the last swap.
 
 Unchanged entries (writer practice): a save writes an entry whose content and transform
@@ -251,7 +284,18 @@ entry only when it must:
   and/or encrypted again; its compressed form is kept (raw stays raw, a zstd frame stays
   the same frame);
 - the caller explicitly asks for a recompress: every entry is decoded, verified and encoded
-  again by the writer's current choice (which may compress an entry that was stored raw).
+  again by the writer's current choice (which may compress an entry that was stored raw);
+- the caller changed that entry's own transform choice (whether it is compressed): the
+  entry is decoded, verified and encoded again by the new choice; every other entry is
+  copied (HBA-0046). A loaded entry's choice starts at the writer's default (both toolkit
+  writers: compress unless the type is audio), not at its on-disk state, so "changed" means
+  changed from that starting value; this is also the choice a recompress follows.
+An entry the save must re-seal (path or key changed) whose blob fails authentication or its
+content hash makes the save fail like any other failing entry: before any swap, naming the
+entry, with every final file left as it was.
+After a successful save the writer reads the archive from the files it just wrote, so a
+later save of the same instance copies unchanged blobs from there. This holds for an
+archive created in memory too: its first save encodes everything, and later saves copy.
 A save verifies every blob it copies (user, 2026-09-30: a corrupt entry must not be carried
 along silently; the save refuses): before any ".tmp" is swapped, each copied blob is run
 through the read pipeline (decrypt, decompress) and its content_hash is checked (section 4),
@@ -273,6 +317,10 @@ the writer writes a single file (no parts table), as a first split does; the cap
 no longer recorded on disk, and a later save that grows the archive past it writes one
 file unless the caller asks for a cap again. (A parts table with sidecar_count 0 would keep
 the cap; it is not part of HBA1 minor 0.)
+A writer never records part_size_bytes 0. A set whose parts table records 0 reads normally,
+but a save of it without an explicit cap or an explicit request for a single file refuses
+before writing anything, saying the set records no cap (HBA-0042); it is never silently
+turned into one file.
 
 Finishing an interrupted save (roll-forward). Only an explicit repair operation may do this
 (the toolkit CLIs' `finish-save`). Opening, mounting, reading and ordinary saves never
@@ -355,14 +403,37 @@ in the file that holds the header (the primary, for a spanned set):
   the end of the trailer range. A section with size 0 has its offset inside
   [trailer_offset, end of trailer range], and a dictionary with size 0 has offset 0 (above).
 
+- encryption_algo is 0 or 1 (2, chacha20-poly1305, is reserved: a reader rejects it as
+  unsupported), kdf_algo is 0 (section 9), and header_flags bits 2-15 are 0.
+
 Writers already satisfy all of these; this makes a reader's acceptance of a damaged header
 deterministic, since the two libraries otherwise locate sections differently. The tiling
 rule means any single damaged offset or size field is rejected, even one that still
 points inside the trailer.
 
+Record validation (MUST, at open, once the index is read; HBA-0018, HBA-0021). A reader
+rejects the archive as corrupt if any record fails one of these:
+- its path slice [path_offset, path_offset + path_length) lies inside the path blob
+  (pathblob_size), and its meta slice [meta_offset, meta_offset + meta_size) lies inside the
+  meta region (meta_size) when meta_size > 0; meta_offset is 0 when meta_size is 0;
+- entry_flags bits 4-15 and the reserved field are 0;
+- its path is a valid path (section 6);
+- a blob without entry_flags bit0 (zstd) has stored_size = raw_size, plus 16 when it is
+  encrypted (the tag);
+- entry_flags bit1 (encrypted) is set only when encryption_algo is not 0 and header_flags
+  bit1 (any_entry_encrypted) is set. The converse is not required: header_flags bit1 with
+  no encrypted record is valid (an encrypting writer sets it for an empty archive too), so
+  bit1 reads as "may hold encrypted entries".
+Writers already satisfy these. The trailer hash covers the records, so this only matters for
+a buggy or hostile writer; it keeps a record from reading a neighbouring section's bytes and
+makes both readers refuse the same files.
+
 A reader also never allocates from an unchecked size: before reading an entry it checks
-that [data_offset, data_offset + stored_size) lies inside its volume, and that the blob's
-zstd frame declares a content size (when it declares one) equal to raw_size.
+that [data_offset, data_offset + stored_size) lies inside its volume. A zstd frame that
+declares a content size must declare raw_size, else the blob is rejected before decoding.
+Writers MUST declare the content size. A reader MUST still accept a frame that declares
+none (HBA-0031): it decodes into a buffer of exactly raw_size bytes and rejects the blob if
+the frame produces more or fewer bytes; the content-hash check (section 4) follows as usual.
 
 
 ## 11. Spanned volumes (splitting a large archive across files)

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0020",
   "summary": "hbacli selftest writes scratch to the system temp folder",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,9 +11,11 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:00:05Z",
-  "updated": "2026-10-31T23:54:41Z",
+  "updated": "2026-11-01T04:22:45Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [
       "projects/hba/cli/main.cpp"
     ],
@@ -21,5 +23,5 @@
       "HBA-0038"
     ]
   },
-  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n\n**2026-09-30 (from HBA-0038, a duplicate):** seen again by the test agent at ad8cfcb: the Debug selftest still writes into the system temp folder. `hbacs splittest` had the same fault and now takes an output directory (f5e54d6).\n\n**Also, 2026-10-31:** the new selftest block 17 (HBA-0054, `projects/hba/cli/main.cpp`) copies the same pattern and writes its test files to `fs::temp_directory_path()`, which breaks the global rule against writing to system temp. The fix should cover every selftest block.\n\n**Audit, 2026-10-31:** still valid and wider than filed: 12 `fs::temp_directory_path()` calls in `projects/hba/cli/main.cpp` (lines 1039, 1127, 1299, 1423, 1510, 1583, 1656, 1713, 1714, 1946, 2158, 2406, as of 2026-10-31; verified by grep). Fix covers every selftest block.\n"
+  "body": "The hbacli Debug selftest writes its scratch files to the system temp folder (`fs::temp_directory_path()`, projects/hba/cli/main.cpp, as of 2026-09-30). The project rule puts scratch under `working/.claude-working/<role>/`, not the system temp. This predates HBA-0011/0015. Found by the native agent, 2026-09-30.\n\n**Done when:** the selftest writes its scratch under a folder it is given or a repo-relative working folder, and cleans it up.\n\nSource: native agent report, 2026-09-30.\n\n**2026-09-30 (from HBA-0038, a duplicate):** seen again by the test agent at ad8cfcb: the Debug selftest still writes into the system temp folder. `hbacs splittest` had the same fault and now takes an output directory (f5e54d6).\n\n**Also, 2026-10-31:** the new selftest block 17 (HBA-0054, `projects/hba/cli/main.cpp`) copies the same pattern and writes its test files to `fs::temp_directory_path()`, which breaks the global rule against writing to system temp. The fix should cover every selftest block.\n\n**Audit, 2026-10-31:** still valid and wider than filed: 12 `fs::temp_directory_path()` calls in `projects/hba/cli/main.cpp` (lines 1039, 1127, 1299, 1423, 1510, 1583, 1656, 1713, 1714, 1946, 2158, 2406, as of 2026-10-31; verified by grep). Fix covers every selftest block.\n\n**Progress, 2026-10-31:** hbacli selftest writes only under its own `--scratch` folder and removes it.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

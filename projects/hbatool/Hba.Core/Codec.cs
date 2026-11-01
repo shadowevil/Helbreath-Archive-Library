@@ -9,8 +9,20 @@ namespace Hba.Core;
 // the C++ side (C zstd + Windows CNG) on the same bytes.
 public static class Codec
 {
+    // zstd's whole level range (the negative levels are its fast modes). A level outside it is refused,
+    // as hb::hba refuses it, rather than left to the codec to clamp.
+    internal static void CheckLevel(int level)
+    {
+        if (level < Compressor.MinCompressionLevel || level > Compressor.MaxCompressionLevel)
+        {
+            throw new ArgumentOutOfRangeException("compressionLevel",
+                $"compression level {level} is outside zstd's range {Compressor.MinCompressionLevel} to {Compressor.MaxCompressionLevel}");
+        }
+    }
+
     public static byte[] ZstdCompress(byte[] raw, int level, byte[]? dictionary)
     {
+        CheckLevel(level);
         using var compressor = new Compressor(level);
         if (dictionary is { Length: > 0 })
         {

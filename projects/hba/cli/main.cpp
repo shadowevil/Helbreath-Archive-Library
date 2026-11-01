@@ -4,10 +4,16 @@
 
 #include "shared/util/claude_testing.h"
 
+#ifdef DEF_CLAUDE_TESTING
+#include "hba/src/durable_file.h" // the selftest replaces files the way a save does (swap_durable)
+#endif
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -21,7 +27,19 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_set>
 #include <vector>
+
+// extract-all checks the output folder for links (reparse points) and writes through extended-
+// length paths: Win32 only, like the library's file IO.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN // common.props defines both; kept for a build without it
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 // hbacli - headless authoring / inspection tool for .hba archives. This is the terminal
 // front-end to the hb::hba library: create archives, add/extract/move/remove entries, train
@@ -45,20 +63,24 @@ constexpr std::string_view usage = R"(hbacli - .hba archive tool
 Usage:
   hbacli create   <archive.hba> [--encrypt] [--keyfile <k>]
   hbacli genkey   <keyfile>                       Write a random 32-byte key
-  hbacli add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [--keyfile <k>]
+  hbacli add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [save options]
   hbacli list     <archive.hba> [--json] [--keyfile <k>]
   hbacli tree     <archive.hba> [--keyfile <k>]
   hbacli inspect  <archive.hba> <path> [--json] [--keyfile <k>]
   hbacli extract  <archive.hba> <path> <outfile> [--keyfile <k>]
   hbacli extract-all <archive.hba> <outdir> [--keyfile <k>]
-  hbacli remove   <archive.hba> <path> [<path> ...] [--keyfile <k>]   Remove the entries in one save
-  hbacli move     <archive.hba> <old-prefix> <new-prefix> [--keyfile <k>]
+  hbacli remove   <archive.hba> <path> [<path> ...] [save options]   Remove the entries in one save
+  hbacli move     <archive.hba> <old-prefix> <new-prefix> [save options]
   hbacli train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
-  hbacli compact  <archive.hba> [--keyfile <k>]
+  hbacli compact  <archive.hba> [save options]
   hbacli stats    <archive.hba> [--json] [--keyfile <k>]
   hbacli verify   <archive.hba> [--json] [--keyfile <k>]
-  hbacli split    <archive.hba> --part-size <bytes> [--keyfile <k>]   Re-save as a spanned set (0 = one file)
+  hbacli split    <archive.hba> --part-size <bytes> [--json] [save options]   Re-save as a spanned set (0 = one file)
   hbacli finish-save <archive.hba> [--json] [--keyfile <k>]           Finish an interrupted save from its .tmp files
+
+Save options (add, remove, move, compact, split): [--keyfile <k>] [--recompress] [--level N].
+--recompress decodes and encodes every entry again instead of copying it as stored; --level N (in
+zstd's range) is the zstd level of every entry the save encodes (default 9).
 
 Any command takes --profile: it prints where its time went (read, decode, a save's check of the
 entries it copies, encode, write, flush, re-read proof, swap) to stderr when it ends.
@@ -147,12 +169,45 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 	return out;
 }
 
+// A path as UTF-8 text for output and messages. path::string() throws on a name outside the
+// console code page (a folder or archive named in another script); this never does.
+[[nodiscard]] std::string path_text(const fs::path& path)
+{
+	const std::u8string utf8 = path.u8string();
+	return std::string(utf8.begin(), utf8.end());
+}
+
+// A command-line argument (UTF-8, from wmain) as a path. fs::path(std::string) would read the bytes
+// in the console code page instead.
+[[nodiscard]] fs::path utf8_path(std::string_view utf8)
+{
+	return fs::path(std::u8string(utf8.begin(), utf8.end()));
+}
+
+// The extended-length ("\\?\") form of an absolute path, so a file deep below the output folder is
+// not cut off at MAX_PATH (260 characters). The path is normalised first: that form takes it as is.
+[[nodiscard]] fs::path extended_path(const fs::path& absolute)
+{
+	fs::path normal = absolute.lexically_normal();
+	normal.make_preferred();
+	const std::wstring& text = normal.native();
+	if (text.starts_with(LR"(\\?\)"))
+	{
+		return normal;
+	}
+	if (text.starts_with(LR"(\\)"))
+	{
+		return fs::path(LR"(\\?\UNC\)" + text.substr(2)); // \\server\share\... -> \\?\UNC\server\share\...
+	}
+	return fs::path(LR"(\\?\)" + text);
+}
+
 [[nodiscard]] std::vector<std::uint8_t> read_file(const fs::path& path)
 {
 	std::ifstream in(path, std::ios::binary | std::ios::ate);
 	if (!in)
 	{
-		throw std::runtime_error(std::format("cannot open {}", path.string()));
+		throw std::runtime_error(std::format("cannot open {}", path_text(path)));
 	}
 	const std::streamoff length = in.tellg();
 	std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
@@ -160,7 +215,7 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 	in.read(reinterpret_cast<char*>(bytes.data()), length);
 	if (in.fail())
 	{
-		throw std::runtime_error(std::format("read failed: {}", path.string()));
+		throw std::runtime_error(std::format("read failed: {}", path_text(path)));
 	}
 	return bytes;
 }
@@ -174,7 +229,7 @@ void write_file(const fs::path& path, std::span<const std::uint8_t> bytes)
 	std::ofstream out(path, std::ios::binary | std::ios::trunc);
 	if (!out)
 	{
-		throw std::runtime_error(std::format("cannot write {}", path.string()));
+		throw std::runtime_error(std::format("cannot write {}", path_text(path)));
 	}
 	out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 	out.close();
@@ -183,7 +238,7 @@ void write_file(const fs::path& path, std::span<const std::uint8_t> bytes)
 		// Never leave a partial file behind.
 		std::error_code ec;
 		fs::remove(path, ec);
-		throw std::runtime_error(std::format("write failed: {}", path.string()));
+		throw std::runtime_error(std::format("write failed: {}", path_text(path)));
 	}
 }
 
@@ -213,13 +268,91 @@ void write_file(const fs::path& path, std::span<const std::uint8_t> bytes)
 	{
 		return {};
 	}
-	std::vector<std::uint8_t> key = read_file(fs::path(*path));
+	std::vector<std::uint8_t> key = read_file(utf8_path(*path));
 	if (key.size() != hb::hba::aead_key_size)
 	{
 		throw std::runtime_error(std::format("keyfile must be exactly {} bytes, got {}",
 		                                     hb::hba::aead_key_size, key.size()));
 	}
 	return key;
+}
+
+// A byte count given on the command line: digits only, so 'abc', '-5' and '1e3' are refused with
+// the wording both toolkit CLIs use (HBA-0043) instead of a library parse error or a wrapped value.
+[[nodiscard]] std::uint64_t parse_byte_count(std::string_view option, std::string_view value)
+{
+	std::uint64_t out = 0;
+	const char* const end = value.data() + value.size();
+	const auto [stop, error] = std::from_chars(value.data(), end, out);
+	if (value.empty() || error != std::errc{} || stop != end)
+	{
+		throw std::runtime_error(std::format("invalid {} '{}': expected a number of bytes", option, value));
+	}
+	return out;
+}
+
+// The options every saving command takes (HBA-0045): --recompress encodes every entry again
+// instead of copying it as stored (spec sect. 8, the caller's explicit recompress), and --level N
+// is the zstd level of every entry the save encodes, checked against zstd's real range (HBA-0024).
+struct save_options
+{
+	bool recompress = false;
+	std::optional<int> level;
+};
+
+[[nodiscard]] save_options parse_save_options(std::span<const std::string_view> args)
+{
+	save_options options;
+	options.recompress = has_flag(args, "--recompress");
+	if (has_flag(args, "--level"))
+	{
+		const std::string_view value = option_value(args, "--level").value_or(std::string_view{});
+		int level = 0;
+		const char* const end = value.data() + value.size();
+		const auto [stop, error] = std::from_chars(value.data(), end, level);
+		if (value.empty() || error != std::errc{} || stop != end || level < hb::hba::zstd_min_level() ||
+		    level > hb::hba::zstd_max_level())
+		{
+			throw std::runtime_error(std::format("invalid --level '{}': expected a whole number from {} to {}", value,
+			                                     hb::hba::zstd_min_level(), hb::hba::zstd_max_level()));
+		}
+		options.level = level;
+	}
+	return options;
+}
+
+void apply_save_options(archive& arc, const save_options& options)
+{
+	if (options.level)
+	{
+		arc.set_compression_level(*options.level);
+	}
+	if (options.recompress)
+	{
+		(void)arc.recompress_all();
+	}
+}
+
+// The largest file of the set an archive reads, and whether it is larger than the cap the set was
+// split at (a blob larger than the cap gets a volume of its own: the cap is a target; HBA-0044).
+[[nodiscard]] std::uint64_t largest_volume(const archive& arc)
+{
+	std::uint64_t largest = 0;
+	for (const archive::volume_info& volume : arc.volumes())
+	{
+		largest = std::max(largest, volume.size_bytes);
+	}
+	return largest;
+}
+
+void warn_if_over_cap(std::uint64_t largest, std::uint64_t cap)
+{
+	if (cap != 0 && largest > cap)
+	{
+		std::cerr << std::format("warning: the largest volume ({} bytes) exceeds the part size {}: a blob larger than "
+		                         "the part size gets a volume of its own\n",
+		                         largest, cap);
+	}
 }
 
 nlohmann::ordered_json meta_json(const entry& item)
@@ -307,7 +440,7 @@ int cmd_genkey(const fs::path& keyfile)
 	std::array<std::uint8_t, hb::hba::aead_key_size> key{};
 	hb::hba::random_bytes(key);
 	write_file(keyfile, key);
-	std::cout << std::format("wrote {}-byte key to {}\n", key.size(), keyfile.string());
+	std::cout << std::format("wrote {}-byte key to {}\n", key.size(), path_text(keyfile));
 	return 0;
 }
 
@@ -323,7 +456,7 @@ int cmd_create(const fs::path& archive_path, bool encrypt, key_span key)
 		empty.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
 	}
 	empty.save(archive_path, key);
-	std::cout << std::format("created {}{} (uuid {})\n", archive_path.string(),
+	std::cout << std::format("created {}{} (uuid {})\n", path_text(archive_path),
 	                         encrypt ? " [encrypted]" : "", to_hex(empty.uuid()));
 	return 0;
 }
@@ -333,9 +466,10 @@ int cmd_create(const fs::path& archive_path, bool encrypt, key_span key)
 // entries"), so the cost is the copy plus what changed, plus the save's check of every blob it
 // copies: a corrupt entry makes the save throw, naming each one, with nothing written.
 int cmd_add(const fs::path& archive_path, const std::string& entry_path, const fs::path& file,
-            entry_type type, key_span key)
+            entry_type type, const save_options& options, key_span key)
 {
 	archive arc = edit_checked(archive_path, key);
+	apply_save_options(arc, options);
 	entry item;
 	item.path = entry_path;
 	item.raw = read_file(file);
@@ -414,7 +548,7 @@ int cmd_tree(const fs::path& archive_path, key_span key)
 			start = slash + 1;
 		}
 	}
-	std::cout << std::format("{}\n", archive_path.filename().string());
+	std::cout << std::format("{}\n", path_text(archive_path.filename()));
 	std::function<void(const std::string&, int)> print = [&](const std::string& folder, int depth) {
 		std::vector<std::string> seen;
 		for (const std::string& name : children[folder])
@@ -490,29 +624,76 @@ int cmd_extract(const fs::path& archive_path, const std::string& entry_path, con
 		std::cerr << std::format("not found: {}\n", entry_path);
 		return 1;
 	}
+	// The output file is the one named on the command line, not joined from the entry path; an
+	// invalid entry path is still refused (mount already rejects one; spec sect. 6, HBA-0065).
+	if (const std::string reason = hb::hba::invalid_path_reason(entry_path); !reason.empty())
+	{
+		throw std::runtime_error(std::format("refused: invalid entry path '{}': {}", hb::hba::printable_path(entry_path),
+		                                     reason));
+	}
 	const std::vector<std::uint8_t> raw = arc.materialize(entry_path);
 	write_file(out, raw);
-	std::cout << std::format("extracted {} -> {} ({} bytes)\n", entry_path, out.string(), raw.size());
+	std::cout << std::format("extracted {} -> {} ({} bytes)\n", entry_path, path_text(out), raw.size());
 	return 0;
 }
 
 int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_span key)
 {
 	// open() verifies every entry's content_hash before returning, so nothing is written unless
-	// the whole archive decodes clean.
+	// the whole archive decodes clean. open() also rejects an invalid entry path (spec sect. 6/10);
+	// as defence in depth every output path is checked to stay inside the output folder once joined
+	// and normalised, all of them before the first file is written (HBA-0065).
+	// Spec sect. 6: extract does not follow a link (junction, symbolic link: any reparse point) below
+	// the output folder, so each existing folder on the way down is checked here, in the pre-pass,
+	// before anything is written. (A link created between this check and the write is not caught.)
+	// Files are written through extended-length paths, so a long output path does not fail part-way.
 	const archive arc = open_checked(archive_path, key);
+	const fs::path root = fs::weakly_canonical(fs::absolute(out_dir)); // absolute: a relative folder that does not exist yet stays relative otherwise
+	std::vector<std::pair<fs::path, const entry*>> outputs;
+	std::unordered_set<std::wstring> checked; // components already known not to be links
 	for (const entry* item : arc.entries())
 	{
-		write_file(out_dir / fs::path(item->path), item->raw);
+		const std::string reason = hb::hba::invalid_path_reason(item->path);
+		const fs::path target = (root / utf8_path(item->path)).lexically_normal(); // entry paths are UTF-8
+		const fs::path inside = target.lexically_relative(root);
+		if (!reason.empty() || inside.empty() || inside.is_absolute() || *inside.begin() == ".." || *inside.begin() == ".")
+		{
+			throw std::runtime_error(std::format("refused: entry '{}' would be written outside {}{}{}; nothing was extracted",
+			                                     hb::hba::printable_path(item->path), path_text(root),
+			                                     reason.empty() ? "" : ": ", reason));
+		}
+		fs::path walked = root;
+		for (const fs::path& component : inside)
+		{
+			walked /= component;
+			if (!checked.insert(walked.native()).second)
+			{
+				continue;
+			}
+			const DWORD attributes = GetFileAttributesW(extended_path(walked).c_str());
+			if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+			{
+				throw std::runtime_error(std::format(
+					"refused: entry '{}' would be written through a link below the output folder ({}); nothing was "
+					"extracted",
+					hb::hba::printable_path(item->path), path_text(walked)));
+			}
+		}
+		outputs.emplace_back(target, item);
 	}
-	std::cout << std::format("extracted {} entries -> {}\n", arc.size(), out_dir.string());
+	for (const auto& [target, item] : outputs)
+	{
+		write_file(extended_path(target), item->raw);
+	}
+	std::cout << std::format("extracted {} entries -> {}\n", arc.size(), path_text(out_dir));
 	return 0;
 }
 
 // Removes every path in one save, which is how an archive with several corrupt entries is made
 // saveable again (the save refuses while one it copies is corrupt). A path that is not in the
 // archive fails the command before anything is saved; one given twice counts once.
-int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_paths, key_span key)
+int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_paths, const save_options& options,
+               key_span key)
 {
 	archive arc = edit_checked(archive_path, key);
 	bool all_found = true;
@@ -536,6 +717,7 @@ int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_
 			removed.push_back(entry_path);
 		}
 	}
+	apply_save_options(arc, options);
 	arc.save(archive_path, key);
 	for (const std::string& entry_path : removed)
 	{
@@ -545,12 +727,13 @@ int cmd_remove(const fs::path& archive_path, std::span<const std::string> entry_
 }
 
 int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const std::string& new_prefix,
-             key_span key)
+             const save_options& options, key_span key)
 {
 	// An encrypted entry is bound to its path, so each moved one is decrypted and sealed again
 	// under a fresh nonce by the save; nothing is decompressed.
 	archive arc = edit_checked(archive_path, key);
 	const std::size_t moved = arc.move(old_prefix, new_prefix);
+	apply_save_options(arc, options);
 	arc.save(archive_path, key);
 	std::cout << std::format("moved {} entr{} : {} -> {}\n", moved, moved == 1 ? "y" : "ies",
 	                         old_prefix, new_prefix);
@@ -559,10 +742,12 @@ int cmd_move(const fs::path& archive_path, const std::string& old_prefix, const 
 
 int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span key)
 {
-	// Training reads every payload, so the archive is open()ed (decoded and verified) once. A save
-	// would by itself encode again only the entries compressed against the old dictionary; the
-	// explicit recompress makes it compress every entry against the new one.
-	archive arc = open_checked(archive_path, key);
+	// The archive is edit()ed, not decoded whole (HBA-0047): training decodes a bounded sample of
+	// the payloads, and the explicit recompress makes the save decode, verify and encode every entry
+	// against the new dictionary one at a time, so a corrupt entry still refuses the save and
+	// nothing changes. A save would by itself encode again only the entries compressed against the
+	// old dictionary.
+	archive arc = edit_checked(archive_path, key);
 	const std::size_t size = arc.train_dictionary(capacity);
 	(void)arc.recompress_all();
 	arc.save(archive_path, key);
@@ -575,13 +760,14 @@ int cmd_train_dict(const fs::path& archive_path, std::size_t capacity, key_span 
 	return 0;
 }
 
-int cmd_compact(const fs::path& archive_path, key_span key)
+int cmd_compact(const fs::path& archive_path, const save_options& options, key_span key)
 {
 	// save() always writes a clean, dead-space-free file, so compact == edit + save: every live
-	// blob is copied as stored, in index order.
+	// blob is copied as stored, in index order (a shared blob once).
 	archive arc = edit_checked(archive_path, key);
+	apply_save_options(arc, options);
 	arc.save(archive_path, key);
-	std::cout << std::format("compacted {} ({} entries)\n", archive_path.string(), arc.size());
+	std::cout << std::format("compacted {} ({} entries)\n", path_text(archive_path), arc.size());
 	return 0;
 }
 
@@ -602,6 +788,8 @@ int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 	}
 	const double ratio = (raw_total > 0) ? static_cast<double>(stored_total) / static_cast<double>(raw_total) : 1.0;
 	const bool is_encrypted = arc.encryption() != hb::hba::encryption_algo::none;
+	const std::uint64_t largest = largest_volume(arc);
+	warn_if_over_cap(largest, arc.part_size_bytes());
 	if (as_json)
 	{
 		nlohmann::ordered_json out = {{"entries", arc.size()},
@@ -611,7 +799,8 @@ int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 		                              {"compressed_entries", compressed},
 		                              {"encrypted", is_encrypted},
 		                              {"encrypted_entries", encrypted},
-		                              {"dictionary_bytes", arc.dictionary().size()}};
+		                              {"dictionary_bytes", arc.dictionary().size()},
+		                              {"largest_volume_bytes", largest}};
 		std::cout << out.dump(2) << '\n';
 		return 0;
 	}
@@ -621,6 +810,7 @@ int cmd_stats(const fs::path& archive_path, bool as_json, key_span key)
 	std::cout << std::format("ratio:        {:.3f} ({} compressed)\n", ratio, compressed);
 	std::cout << std::format("dictionary:   {} bytes\n", arc.dictionary().size());
 	std::cout << std::format("encryption:   {}\n", is_encrypted ? "aes-256-gcm" : "none");
+	std::cout << std::format("largest volume: {} bytes\n", largest);
 	return 0;
 }
 
@@ -680,11 +870,14 @@ int cmd_verify(const fs::path& archive_path, std::string_view archive_arg, bool 
 	return 1;
 }
 
-int cmd_split(const fs::path& archive_path, std::uint64_t part_size, key_span key)
+int cmd_split(const fs::path& archive_path, std::uint64_t part_size, bool as_json, const save_options& options,
+              key_span key)
 {
 	// The archive is written in the new shape: a spanned set at part_size, or one file (sidecars
-	// removed) for 0. Later commands keep that shape. The blobs are copied as stored.
+	// removed) for 0. Later commands keep that shape. The blobs are copied as stored. After the save
+	// the archive reads the files it wrote, so their sizes are the set's volumes (HBA-0044).
 	archive arc = edit_checked(archive_path, key);
+	apply_save_options(arc, options);
 	std::vector<fs::path> files{archive_path};
 	if (part_size == 0)
 	{
@@ -695,12 +888,26 @@ int cmd_split(const fs::path& archive_path, std::uint64_t part_size, key_span ke
 	{
 		files = arc.save_split(archive_path, part_size, key);
 	}
-	std::cout << std::format("split {} at part size {}: {} file(s):", archive_path.string(), part_size, files.size());
+	const std::uint64_t largest = largest_volume(arc);
+	warn_if_over_cap(largest, part_size);
+	if (as_json)
+	{
+		nlohmann::ordered_json names = nlohmann::ordered_json::array();
+		for (const fs::path& file : files)
+		{
+			names.push_back(path_text(file.filename()));
+		}
+		nlohmann::ordered_json out = {{"part_size", part_size}, {"files", names}, {"largest_volume_bytes", largest}};
+		std::cout << out.dump(2) << '\n';
+		return 0;
+	}
+	std::cout << std::format("split {} at part size {}: {} file(s):", path_text(archive_path), part_size, files.size());
 	for (const fs::path& file : files)
 	{
-		std::cout << ' ' << file.filename().string();
+		std::cout << ' ' << path_text(file.filename());
 	}
 	std::cout << '\n';
+	std::cout << std::format("largest volume: {} bytes\n", largest);
 	return 0;
 }
 
@@ -716,12 +923,12 @@ int cmd_finish_save(const fs::path& archive_path, bool as_json, key_span key)
 		nlohmann::ordered_json swapped = nlohmann::ordered_json::array();
 		for (const fs::path& file : result.swapped)
 		{
-			swapped.push_back(file.filename().string());
+			swapped.push_back(path_text(file.filename()));
 		}
 		nlohmann::ordered_json removed = nlohmann::ordered_json::array();
 		for (const fs::path& file : result.removed)
 		{
-			removed.push_back(file.filename().string());
+			removed.push_back(path_text(file.filename()));
 		}
 		nlohmann::ordered_json out = {{"ok", result.finished},
 		                              {"finished", result.finished},
@@ -737,15 +944,15 @@ int cmd_finish_save(const fs::path& archive_path, bool as_json, key_span key)
 	}
 	if (result.finished)
 	{
-		std::cout << std::format("finished {}: {} file(s) swapped, {} removed\n", archive_path.string(),
+		std::cout << std::format("finished {}: {} file(s) swapped, {} removed\n", path_text(archive_path),
 		                         result.swapped.size(), result.removed.size());
 		for (const fs::path& file : result.swapped)
 		{
-			std::cout << std::format("  swapped {}\n", file.filename().string());
+			std::cout << std::format("  swapped {}\n", path_text(file.filename()));
 		}
 		for (const fs::path& file : result.removed)
 		{
-			std::cout << std::format("  removed {}\n", file.filename().string());
+			std::cout << std::format("  removed {}\n", path_text(file.filename()));
 		}
 		return 0;
 	}
@@ -777,6 +984,81 @@ int cmd_finish_save(const fs::path& archive_path, bool as_json, key_span key)
 }
 
 #ifdef DEF_CLAUDE_TESTING
+// Replaces a file's contents the way a writer does, by swapping a complete new file over the name
+// (the library's own swap), never by writing in place: an archive object that saved or opened the
+// file holds it without write sharing, and keeps reading the old bytes (spec, "Concurrency").
+void overwrite_file(const fs::path& path, std::span<const std::uint8_t> bytes)
+{
+	const fs::path staged = fs::path(path) += ".swap";
+	write_file(staged, bytes);
+	hb::hba::detail::swap_durable(staged, path);
+}
+
+// Saves a copy of source, so the files written are not held afterwards: after a save the saver
+// reads (and holds) the files it wrote (HBA-0046), which tests that write in place, or force the
+// rename that cannot replace open files, must not meet.
+std::vector<fs::path> save_split_copy(const archive& source, const fs::path& path, std::uint64_t cap, key_span key)
+{
+	archive writer = source;
+	return writer.save_split(path, cap, key);
+}
+
+void save_copy(const archive& source, const fs::path& path, key_span key)
+{
+	archive writer = source;
+	writer.save(path, key);
+}
+
+// Little-endian field access on a file's bytes, for the tests that hand-damage an archive.
+[[nodiscard]] std::uint64_t get_le(const std::vector<std::uint8_t>& bytes, std::size_t at, std::size_t width)
+{
+	std::uint64_t value = 0;
+	for (std::size_t i = width; i-- > 0;)
+	{
+		value = (value << 8) | bytes[at + i];
+	}
+	return value;
+}
+
+void put_le(std::vector<std::uint8_t>& bytes, std::size_t at, std::size_t width, std::uint64_t value)
+{
+	for (std::size_t i = 0; i < width; ++i)
+	{
+		bytes[at + i] = static_cast<std::uint8_t>((value >> (i * 8)) & 0xFF);
+	}
+}
+
+// Recomputes the footer's trailer hash after a test changed a trailer byte (a record, the parts
+// table), so only the check under test stands in the way.
+void reseal_trailer(std::vector<std::uint8_t>& bytes)
+{
+	const std::size_t footer_at = bytes.size() - hb::hba::footer_size;
+	const std::size_t trailer_at = static_cast<std::size_t>(get_le(bytes, footer_at, 8));
+	const hb::hba::content_digest seal =
+		hb::hba::hash_content(std::span<const std::uint8_t>(bytes.data() + trailer_at, footer_at - trailer_at));
+	std::copy(seal.begin(), seal.end(), bytes.begin() + static_cast<std::ptrdiff_t>(footer_at + 8));
+}
+
+// Where index record `index` starts in a single file (or a primary): index_offset + index * 80.
+[[nodiscard]] std::size_t record_at(const std::vector<std::uint8_t>& bytes, std::size_t index)
+{
+	return static_cast<std::size_t>(get_le(bytes, 96, 8)) + index * hb::hba::entry_record_size;
+}
+
+// Phase totals of one library call, for tests that count what a save did.
+[[nodiscard]] std::map<std::string, hb::hba::phase_time> phases_of(const std::function<void()>& call)
+{
+	hb::hba::set_phase_timing(true);
+	call();
+	std::map<std::string, hb::hba::phase_time> out;
+	for (const hb::hba::phase_time& phase : hb::hba::phase_times())
+	{
+		out[std::string(phase.name)] = phase;
+	}
+	hb::hba::set_phase_timing(false);
+	return out;
+}
+
 [[nodiscard]] bool entries_equal(const entry& a, const entry& b)
 {
 	if (a.path != b.path || a.type() != b.type() || a.raw != b.raw || a.content_hash != b.content_hash)
@@ -858,7 +1140,8 @@ int cmd_finish_save(const fs::path& archive_path, bool as_json, key_span key)
 
 [[nodiscard]] bool round_trip_matches(const archive& source, const fs::path& temp, key_span key)
 {
-	source.save(temp, key);
+	archive writer = source; // a save makes the saver read (and hold) the files it wrote; this copy goes out of scope
+	writer.save(temp, key);
 	const archive loaded = archive::open(temp, key);
 	if (loaded.size() != source.size())
 	{
@@ -1009,7 +1292,7 @@ int cmd_splitwrite(const fs::path& path, std::uint64_t part_max_bytes)
 	std::cout << std::format("wrote {} file(s):", files.size());
 	for (const auto& file : files)
 	{
-		std::cout << ' ' << file.filename().string();
+		std::cout << ' ' << path_text(file.filename());
 	}
 	std::cout << '\n';
 	return 0;
@@ -1029,14 +1312,56 @@ int cmd_splitread(const fs::path& path)
 		}
 	}
 	std::cout << std::format("splitread {}: {} entries, spanned={}, cap={} -> {}\n",
-	                         path.filename().string(), arc.size(), arc.spanned(), arc.part_size_bytes(),
+	                         path_text(path.filename()), arc.size(), arc.spanned(), arc.part_size_bytes(),
 	                         bad == 0 ? "OK" : "FAIL");
 	return bad == 0 ? 0 : 1;
 }
 
-int cmd_selftest()
+// Every selftest file lives under one fresh folder (HBA-0020): created inside --scratch <dir> when
+// given, else inside the current directory, never the system temp, and removed at the end. Only
+// that new folder is removed, never the directory given.
+[[nodiscard]] fs::path make_scratch_root(std::optional<std::string_view> parent)
 {
-	const fs::path temp = fs::temp_directory_path() / "hba_selftest.hba";
+	const fs::path base = parent ? utf8_path(*parent) : fs::current_path();
+	std::array<std::uint8_t, 6> tag{};
+	hb::hba::random_bytes(tag);
+	const fs::path root = base / std::format("hba_selftest_{}", to_hex(tag));
+	fs::create_directories(base);
+	if (!fs::create_directory(root))
+	{
+		// Never adopt (and later remove) a folder this run did not create.
+		throw std::runtime_error(std::format("selftest: scratch folder {} already exists", path_text(root)));
+	}
+	return root;
+}
+
+int run_selftest(const fs::path& scratch);
+
+int cmd_selftest(std::optional<std::string_view> scratch_parent)
+{
+	const fs::path scratch = make_scratch_root(scratch_parent);
+	std::cout << std::format("  scratch: {}\n", path_text(scratch));
+	int result = 1;
+	try
+	{
+		result = run_selftest(scratch);
+	}
+	catch (const std::exception& error)
+	{
+		std::cout << std::format("  selftest threw: {}\nselftest FAIL\n", error.what());
+	}
+	std::error_code ec;
+	fs::remove_all(scratch, ec);
+	if (ec)
+	{
+		std::cout << std::format("  note: could not remove {}: {}\n", path_text(scratch), ec.message());
+	}
+	return result;
+}
+
+int run_selftest(const fs::path& scratch)
+{
+	const fs::path temp = scratch / "hba_selftest.hba";
 	bool ok = true;
 
 	// 1) plain round trip
@@ -1124,7 +1449,7 @@ int cmd_selftest()
 		{
 			spanned_source.add(split_blob(i));
 		}
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_split.hba";
+		const fs::path base = scratch / "hba_selftest_split.hba";
 		const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, {});
 		const archive loaded = archive::open(base, {});
 		bool span_ok = loaded.spanned() && files.size() > 1 && loaded.size() == spanned_source.size();
@@ -1198,7 +1523,7 @@ int cmd_selftest()
 		{
 			const auto at = static_cast<std::size_t>(marker.begin() - bytes.begin()) + 100;
 			bytes[at] ^= 0x01;
-			write_file(temp, bytes);
+			overwrite_file(temp, bytes);
 
 			bool open_rejected = false;
 			try
@@ -1264,7 +1589,7 @@ int cmd_selftest()
 		{
 			std::vector<std::uint8_t> bytes = intact;
 			bytes[d.offset] ^= d.mask;
-			write_file(temp, bytes);
+			overwrite_file(temp, bytes);
 			const auto rejects = [&](auto&& load)
 			{
 				try
@@ -1294,9 +1619,9 @@ int cmd_selftest()
 	// 8) a mounted archive is read-only: every mutation and save throws, and nothing is written.
 	// It still reports each entry's sizes and flags without decoding a payload.
 	{
-		const archive source = build_sample_archive();
+		archive source = build_sample_archive();
 		source.save(temp, {});
-		const fs::path copy = fs::temp_directory_path() / "hba_selftest_mounted_save.hba";
+		const fs::path copy = scratch / "hba_selftest_mounted_save.hba";
 		std::error_code rm;
 		fs::remove(copy, rm);
 		archive mounted = archive::mount(temp, {});
@@ -1384,7 +1709,7 @@ int cmd_selftest()
 			const hb::hba::content_digest seal = hb::hba::hash_content(
 				std::span<const std::uint8_t>(bytes.data() + trailer_at, footer_at - trailer_at));
 			std::copy(seal.begin(), seal.end(), bytes.begin() + static_cast<std::ptrdiff_t>(footer_at + 8));
-			write_file(temp, bytes);
+			overwrite_file(temp, bytes);
 			const auto fails_with = [&](auto&& load)
 			{
 				try
@@ -1420,7 +1745,7 @@ int cmd_selftest()
 	// keeps the remaining .tmp files, names them in the error, and renaming them by hand finishes
 	// the new set.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_atomic.hba";
+		const fs::path base = scratch / "hba_selftest_atomic.hba";
 		const auto temp_of = [](fs::path file) { return file += ".tmp"; };
 		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
 		archive source;
@@ -1465,7 +1790,7 @@ int cmd_selftest()
 		const std::vector<fs::path> orphans{temp_of(base), temp_of(part_of(1)), temp_of(part_of(next)), part_of(next + 1)};
 		for (const fs::path& orphan : orphans)
 		{
-			write_file(orphan, std::vector<std::uint8_t>{'j', 'u', 'n', 'k'});
+			overwrite_file(orphan, std::vector<std::uint8_t>{'j', 'u', 'n', 'k'});
 		}
 		const auto saved = source.save_split(base, 4ull * 1024 * 1024, {});
 		bool sweep_ok = saved.size() == files.size() && archive::open(base, {}).size() == source.size();
@@ -1507,7 +1832,7 @@ int cmd_selftest()
 		{
 			archive intended = changed;
 			intended.put(split_blob(split_blob_count + 1));
-			const fs::path reference = fs::temp_directory_path() / "hba_selftest_atomic_ref.hba";
+			const fs::path reference = scratch / "hba_selftest_atomic_ref.hba";
 			const auto reference_files = intended.save_split(reference, 4ull * 1024 * 1024, {});
 			std::vector<std::vector<std::uint8_t>> expected;
 			for (const auto& file : reference_files)
@@ -1536,8 +1861,8 @@ int cmd_selftest()
 			for (std::size_t i = 1; i < after.size() && midway_ok; ++i)
 			{
 				const fs::path waiting = temp_of(after[i]);
-				midway_ok = fs::exists(waiting, ec) && message.find(waiting.string()) != std::string::npos &&
-				            message.find(after[i].string()) != std::string::npos;
+				midway_ok = fs::exists(waiting, ec) && message.find(path_text(waiting)) != std::string::npos &&
+				            message.find(path_text(after[i])) != std::string::npos;
 			}
 			bool mixed_refused = false;
 			try
@@ -1551,7 +1876,7 @@ int cmd_selftest()
 			midway_ok = midway_ok && mixed_refused;
 			for (std::size_t i = 1; i < after.size(); ++i)
 			{
-				fs::rename(temp_of(after[i]), after[i], ec); // finish the set by hand
+				hb::hba::detail::swap_durable(temp_of(after[i]), after[i]); // finish the set by hand
 			}
 			for (std::size_t i = 0; i < after.size() && midway_ok; ++i)
 			{
@@ -1580,7 +1905,7 @@ int cmd_selftest()
 	// reuses those names. Writing into a mounted file in place is refused. A fresh mount sees the
 	// newest save. materialize() on an open()ed archive returns the verified in-memory payload.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_snapshot.hba";
+		const fs::path base = scratch / "hba_selftest_snapshot.hba";
 		const auto matches = [](const archive& reader, const archive& expected)
 		{
 			if (reader.size() != expected.size())
@@ -1611,17 +1936,17 @@ int cmd_selftest()
 		archive larger = first; // back to the first set's sidecar count, and one more entry
 		larger.put(split_blob(split_blob_count));
 
-		const auto first_files = first.save_split(base, 4ull * 1024 * 1024, {});
+		const auto first_files = save_split_copy(first, base, 4ull * 1024 * 1024, {});
 		bool snapshot_ok = first_files.size() >= 3;
 		{
 			const archive mounted = archive::mount(base, {});
 			const archive copy = mounted; // shares the held files
-			const auto smaller_files = smaller.save_split(base, 4ull * 1024 * 1024, {});
+			const auto smaller_files = save_split_copy(smaller, base, 4ull * 1024 * 1024, {});
 			std::error_code ec;
 			snapshot_ok = snapshot_ok && smaller_files.size() < first_files.size() &&
 			              !fs::exists(first_files.back(), ec); // the held last sidecar was swept
 			snapshot_ok = snapshot_ok && matches(mounted, first) && matches(archive::mount(base, {}), smaller);
-			const auto larger_files = larger.save_split(base, 4ull * 1024 * 1024, {});
+			const auto larger_files = save_split_copy(larger, base, 4ull * 1024 * 1024, {});
 			snapshot_ok = snapshot_ok && larger_files.size() >= first_files.size() && matches(copy, first) &&
 			              matches(archive::mount(base, {}), larger);
 
@@ -1653,7 +1978,7 @@ int cmd_selftest()
 	// that shrinks under its cap is written as one file, but the archive object keeps the cap and
 	// splits again once it outgrows it. set_part_size_bytes(0) writes one file and drops the sidecars.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_resave.hba";
+		const fs::path base = scratch / "hba_selftest_resave.hba";
 		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
 		constexpr std::uint64_t cap = 4ull * 1024 * 1024;
 		std::error_code ec;
@@ -1710,9 +2035,9 @@ int cmd_selftest()
 	// an encrypted set comes without its key. Otherwise it swaps the .tmp files in, removes the old
 	// set's extra sidecars and leaves exactly the new set; an interrupted run is simply run again.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_finish.hba";
-		const fs::path reference = fs::temp_directory_path() / "hba_selftest_finish_ref.hba";
-		constexpr std::uint64_t cap = 4ull * 1024 * 1024;
+		const fs::path base = scratch / "hba_selftest_finish.hba";
+		const fs::path reference = scratch / "hba_selftest_finish_ref.hba";
+		constexpr std::uint64_t cap = 3ull * 1024 * 1024; // the new set needs 2+ sidecars, the old one more
 		const auto temp_of = [](fs::path file) { return file += ".tmp"; };
 		const auto part_of = [](const fs::path& primary, int k) { return fs::path(primary) += std::format("p{}", k); };
 		const auto set_files = [&](const fs::path& primary)
@@ -1746,7 +2071,7 @@ int cmd_selftest()
 			{
 				if (fs::exists(file, ec))
 				{
-					bytes[file.string()] = read_file(file);
+					bytes[path_text(file)] = read_file(file);
 				}
 			}
 			return bytes;
@@ -1769,7 +2094,7 @@ int cmd_selftest()
 
 		// Leaves base as the new set's primary over the old set's sidecars, the new sidecars waiting
 		// in .tmp files. True when the save failed that way and its error points at finish-save.
-		const auto make_mixed = [&](const archive& from, const archive& to, key_span k)
+		const auto make_mixed = [&](archive from, archive to, key_span k) // copies: a saver holds what it wrote
 		{
 			(void)from.save_split(base, cap, k);
 			std::ifstream held(part_of(base, 1), std::ios::binary);
@@ -1816,7 +2141,7 @@ int cmd_selftest()
 		{
 			const fs::path from = (k == 0) ? reference : part_of(reference, static_cast<int>(k));
 			const fs::path to = temp_of((k == 0) ? base : part_of(base, static_cast<int>(k)));
-			write_file(to, read_file(from));
+			overwrite_file(to, read_file(from));
 		}
 		before = snapshot();
 		finish_ok = finish_ok &&
@@ -1830,7 +2155,7 @@ int cmd_selftest()
 		{
 			std::vector<std::uint8_t> bytes = read_file(temp_of(part_of(base, 1)));
 			bytes[bytes.size() / 2] ^= 0x01;
-			write_file(temp_of(part_of(base, 1)), bytes);
+			overwrite_file(temp_of(part_of(base, 1)), bytes);
 		}
 		before = snapshot();
 		const hb::hba::finish_save_result invalid = hb::hba::finish_save(base);
@@ -1909,7 +2234,7 @@ int cmd_selftest()
 			source.save(temp, k);
 			std::vector<std::uint8_t> bytes = read_file(temp);
 			bytes[d.offset] ^= 0x5A;
-			write_file(temp, bytes);
+			overwrite_file(temp, bytes);
 			const auto names_it = [&](auto&& load)
 			{
 				try
@@ -1918,7 +2243,10 @@ int cmd_selftest()
 				}
 				catch (const std::exception& error)
 				{
-					return std::string_view(error.what()).ends_with(std::format(" for {}", d.path));
+					// zstd: the wording both toolkits share (HBA-0024); decrypt: "... for <path>".
+					const std::string_view text = error.what();
+					return d.encrypted ? text.ends_with(std::format(" for {}", d.path))
+					                   : text.starts_with(std::format("entry '{}': zstd decode failed: ", d.path));
 				}
 				return false;
 			};
@@ -1943,7 +2271,7 @@ int cmd_selftest()
 	// dictionary was removed, everything after recompress_all(), and every entry re-sealed when
 	// encryption is turned on.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_copy.hba";
+		const fs::path base = scratch / "hba_selftest_copy.hba";
 		std::error_code ec;
 		constexpr std::uint16_t zstd = hb::hba::entry_flag_zstd;
 		constexpr std::uint16_t dict = hb::hba::entry_flag_dict;
@@ -2029,6 +2357,7 @@ int cmd_selftest()
 			with_dict.add(std::move(e));
 		}
 		bool dict_ok = with_dict.train_dictionary(default_dictionary_capacity) > 0;
+		(void)with_dict.recompress_all(); // with_dict's entries are on disk since source's save (HBA-0046)
 		with_dict.save(base, {});
 		const auto dict_before = stored_blobs(base);
 		archive without_dict = archive::edit(base, {});
@@ -2108,7 +2437,7 @@ int cmd_selftest()
 			{
 				spanned_source.add(noise_blob(i));
 			}
-			const auto files = spanned_source.save_split(base, 4ull * 1024 * 1024, {});
+			const auto files = save_split_copy(spanned_source, base, 4ull * 1024 * 1024, {});
 			_putenv_s("HBA_TEST_NO_POSIX_RENAME", "1");
 			try
 			{
@@ -2117,21 +2446,34 @@ int cmd_selftest()
 				lazy.save(base, {});
 				fallback_ok = fallback_ok && files.size() >= 3 && reads_back(base, archive::open(base, {}), {}) &&
 				              archive::open(base, {}).size() == spanned_source.size() - 1;
-				bool refused = false;
-				try
+				// The save released its old handles and now reads the files it wrote (HBA-0046), so the
+				// same edit()ed object saves again.
+				lazy.save(base, {});
+				fallback_ok = fallback_ok && reads_back(base, lazy, {});
+				lazy = archive{}; // without a replacing rename, a file another object holds cannot be swapped
 				{
-					lazy.save(base, {});
-				}
-				catch (const std::exception& error)
-				{
-					refused = std::string_view(error.what()).find("no longer holds open") != std::string_view::npos;
+					// A copy still on the released handles says so.
+					archive stale = archive::edit(base, {});
+					archive stale_copy = stale;
+					(void)stale.remove(noise_blob(2).path);
+					stale.save(base, {});
+					bool refused = false;
+					try
+					{
+						stale_copy.save(base, {});
+					}
+					catch (const std::exception& error)
+					{
+						refused = std::string_view(error.what()).find("no longer holds open") != std::string_view::npos;
+					}
+					fallback_ok = fallback_ok && refused;
 				}
 				archive full = archive::open(base, {});
 				(void)full.remove(noise_blob(1).path);
 				full.save(base, {});
-				full.save(base, {}); // its files are released: encoded from the payloads in memory
-				fallback_ok = fallback_ok && refused && reads_back(base, full, {}) &&
-				              archive::open(base, {}).size() == spanned_source.size() - 2;
+				full.save(base, {});
+				fallback_ok = fallback_ok && reads_back(base, full, {}) &&
+				              archive::open(base, {}).size() == spanned_source.size() - 3;
 			}
 			catch (const std::exception& error)
 			{
@@ -2155,7 +2497,7 @@ int cmd_selftest()
 	// or encrypted, with every file byte-identical afterwards and no .tmp left. Two corrupt entries
 	// are both named, and removing or replacing both in one save makes the archive verify again.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_refuse.hba";
+		const fs::path base = scratch / "hba_selftest_refuse.hba";
 		std::error_code ec;
 		const auto file_of = [&base](int v) { return v == 0 ? base : fs::path(base) += std::format("p{}", v); };
 		const auto cleanup = [&]
@@ -2176,7 +2518,7 @@ int cmd_selftest()
 				{
 					if (fs::exists(file, ec))
 					{
-						files[file.filename().string()] = read_file(file);
+						files[path_text(file.filename())] = read_file(file);
 					}
 				}
 			}
@@ -2186,7 +2528,7 @@ int cmd_selftest()
 		{
 			std::vector<std::uint8_t> bytes = read_file(file);
 			bytes[at] ^= 0x01;
-			write_file(file, bytes);
+			overwrite_file(file, bytes);
 		};
 		// Flips one byte in the middle of an entry's stored blob (single-file archive).
 		const auto corrupt = [&](std::string_view entry_path)
@@ -2312,7 +2654,7 @@ int cmd_selftest()
 					both_ok = both_ok && healed.size() == source.size() - 2 && !healed.contains(raw_victim) &&
 					          healed.find("data/blob/002")->raw == split_blob(2).raw;
 				}
-				write_file(base, damaged.at(base.filename().string())); // damaged again (nothing holds it now)
+				overwrite_file(base, damaged.at(path_text(base.filename()))); // damaged again (nothing holds it now)
 				archive replacing = archive::edit(base, k);
 				(void)replacing.remove(zstd_victim);
 				replacing.put(split_blob(1));
@@ -2403,7 +2745,7 @@ int cmd_selftest()
 	// zero-length entry authenticates only under the right key; and a probe that fails other than
 	// by its tag is reported as that entry's read error.
 	{
-		const fs::path base = fs::temp_directory_path() / "hba_selftest_key.hba";
+		const fs::path base = scratch / "hba_selftest_key.hba";
 		std::error_code ec;
 		const auto file_of = [&base](int v) { return v == 0 ? base : fs::path(base) += std::format("p{}", v); };
 		const auto cleanup = [&]
@@ -2417,7 +2759,7 @@ int cmd_selftest()
 		{
 			std::vector<std::uint8_t> bytes = read_file(file);
 			bytes[static_cast<std::size_t>(at)] ^= 0x01;
-			write_file(file, bytes);
+			overwrite_file(file, bytes);
 		};
 		// 0 = returns, 1 = wrong_key_error naming the archive, 2 = any other error.
 		const auto outcome = [&](const std::function<void()>& call)
@@ -2431,7 +2773,7 @@ int cmd_selftest()
 			{
 				const std::string_view text = error.what();
 				return text.find("wrong key for") != std::string_view::npos &&
-				               text.find(base.filename().string()) != std::string_view::npos
+				               text.find(path_text(base.filename())) != std::string_view::npos
 				           ? 1
 				           : 2;
 			}
@@ -2514,9 +2856,10 @@ int cmd_selftest()
 		}
 		const bool trained = dict_archive.train_dictionary(default_dictionary_capacity) > 0;
 		dict_archive.save(base, key);
-		const bool dict_ok = trained && outcome([&] { (void)archive::open(base, wrong); }) == 2 &&
-		                     outcome([&] { (void)archive::edit(base, wrong); }) == 2 &&
-		                     outcome([&] { (void)archive::mount(base, wrong); }) == 2 &&
+		// The dictionary's failed tag is a wrong_key_error naming the archive (HBA-0061).
+		const bool dict_ok = trained && outcome([&] { (void)archive::open(base, wrong); }) == 1 &&
+		                     outcome([&] { (void)archive::edit(base, wrong); }) == 1 &&
+		                     outcome([&] { (void)archive::mount(base, wrong); }) == 1 &&
 		                     outcome([&] { archive::mount(base, key).verify_key(); }) == 0;
 		std::cout << std::format("  a wrong key with an encrypted dictionary is refused at open: {}\n",
 		                         dict_ok ? "ok" : "FAIL");
@@ -2588,10 +2931,14 @@ int cmd_selftest()
 		// A probe that fails for a reason other than the tag (here a blob shorter than a tag: the
 		// record's stored_size patched to 8, the trailer hash recomputed) is that entry's read
 		// error, with the right key or a wrong one, never wrong_key_error.
+		// Compressed, so a short stored_size passes the open-time record check (a blob without zstd
+		// must be raw_size + tag long, spec sect. 10) and only the probe meets it.
 		archive one_entry;
-		one_entry.add(small_entry(0));
+		entry squeezable = small_entry(0);
+		squeezable.compress = true;
+		one_entry.add(squeezable);
 		one_entry.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
-		one_entry.save(base, key);
+		save_copy(one_entry, base, key);
 		bool short_ok = false;
 		{
 			std::vector<std::uint8_t> bytes = read_file(base);
@@ -2614,7 +2961,7 @@ int cmd_selftest()
 			const hb::hba::content_digest digest =
 				hb::hba::hash_content(std::span<const std::uint8_t>(bytes.data() + trailer, footer - trailer));
 			std::copy(digest.begin(), digest.end(), bytes.begin() + static_cast<std::ptrdiff_t>(footer + 8));
-			write_file(base, bytes);
+			overwrite_file(base, bytes);
 			const auto read_error = [&](key_span k)
 			{
 				try
@@ -2639,6 +2986,1131 @@ int cmd_selftest()
 		cleanup();
 
 		ok = ok && right_ok && wrong_ok && tamper_ok && dict_ok && clear_ok && spanned_ok && empty_ok && short_ok;
+	}
+
+	// 18) header and record validation at open (spec sect. 10; HBA-0018, HBA-0021). Header fields
+	// (not under the trailer hash): an unsupported encryption_algo or kdf_algo, an undefined
+	// header_flags bit. Records (trailer resealed so only the record check stands in the way): a path
+	// slice past the path blob, a meta slice past the meta region or a non-zero meta_offset with
+	// meta_size 0, an undefined entry flag, a non-zero reserved field, an encrypted record in a clear
+	// archive, and an encrypted record whose header has any_entry_encrypted clear. open() and mount()
+	// both refuse each with "corrupt archive: "; an empty encrypted archive (header bit1, no
+	// encrypted record) is valid.
+	{
+		save_copy(build_sample_archive(), temp, {});
+		const std::vector<std::uint8_t> intact = read_file(temp);
+		const std::uint64_t meta_region = get_le(intact, 72, 8);
+		const std::uint64_t path_blob = get_le(intact, 88, 8);
+		struct damage
+		{
+			const char* name;
+			std::function<void(std::vector<std::uint8_t>&)> apply;
+			bool reseal;
+			const char* expect;
+		};
+		const std::vector<damage> cases = {
+			{"encryption_algo 2", [](auto& b) { put_le(b, 24, 4, 2); }, false, "corrupt archive: unsupported encryption_algo 2"},
+			{"encryption_algo 7", [](auto& b) { put_le(b, 24, 4, 7); }, false, "corrupt archive: unsupported encryption_algo 7"},
+			{"kdf_algo 1", [](auto& b) { put_le(b, 28, 4, 1); }, false, "corrupt archive: unsupported kdf_algo 1"},
+			{"header_flags bit 2", [](auto& b) { b[6] |= 0x04; }, false, "corrupt archive: "},
+			{"header_flags bit 15", [](auto& b) { b[7] |= 0x80; }, false, "corrupt archive: "},
+			{"path slice past the path blob", [&](auto& b) { put_le(b, record_at(b, 3) + 48, 4, path_blob - 2); }, true,
+			 "corrupt archive: "},
+			{"meta_offset with meta_size 0", [&](auto& b) { put_le(b, record_at(b, 0) + 58, 4, 4); }, true,
+			 "corrupt archive: "},
+			{"meta slice past the meta region", [&](auto& b) { put_le(b, record_at(b, 1) + 62, 4, meta_region + 1); }, true,
+			 "corrupt archive: "},
+			{"entry_flags bit 4", [&](auto& b) { b[record_at(b, 0) + 56] |= 0x10; }, true, "corrupt archive: "},
+			{"reserved", [&](auto& b) { b[record_at(b, 2) + 78] = 1; }, true, "corrupt archive: "},
+			{"encrypted record, encryption_algo 0", [&](auto& b) { b[record_at(b, 0) + 56] |= 0x02; }, true,
+			 "corrupt archive: "},
+			// sound/music/town.ogg is stored raw: its stored_size must equal its raw_size.
+			{"raw blob stored_size != raw_size",
+			 [&](auto& b) { put_le(b, record_at(b, 3) + 32, 8, get_le(b, record_at(b, 3) + 40, 8) + 1); }, true,
+			 "corrupt archive: "},
+		};
+		bool valid_ok = true;
+		const auto refused_with = [&](const char* expect, auto&& load)
+		{
+			try
+			{
+				load();
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).starts_with(expect);
+			}
+			return false;
+		};
+		for (const damage& d : cases)
+		{
+			std::vector<std::uint8_t> bytes = intact;
+			d.apply(bytes);
+			if (d.reseal)
+			{
+				reseal_trailer(bytes);
+			}
+			overwrite_file(temp, bytes);
+			const bool open_refused = refused_with(d.expect, [&] { (void)archive::open(temp, {}); });
+			const bool mount_refused = refused_with(d.expect, [&] { (void)archive::mount(temp, {}); });
+			if (!open_refused || !mount_refused)
+			{
+				std::cout << std::format("  {} not refused (open {}, mount {})\n", d.name, open_refused, mount_refused);
+				valid_ok = false;
+			}
+		}
+
+		// Encrypted: header bit1 cleared over encrypted records is refused; an empty encrypted
+		// archive, which has bit1 and no encrypted record, opens.
+		const std::vector<std::uint8_t> key(hb::hba::aead_key_size, 0x21);
+		archive sealed = build_sample_archive();
+		sealed.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		save_copy(sealed, temp, key);
+		std::vector<std::uint8_t> bytes = read_file(temp);
+		bytes[6] &= static_cast<std::uint8_t>(~0x02);
+		overwrite_file(temp, bytes);
+		valid_ok = refused_with("corrupt archive: ", [&] { (void)archive::mount(temp, key); }) && valid_ok;
+		archive empty_sealed;
+		empty_sealed.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		save_copy(empty_sealed, temp, key);
+		valid_ok = valid_ok && (read_file(temp)[6] & 0x02) != 0 && archive::open(temp, key).empty();
+		ok = ok && valid_ok;
+		std::cout << std::format("  header and record validation at open (corrupt archive: ...): {}\n",
+		                         valid_ok ? "ok" : "FAIL");
+	}
+
+	// 19) zstd frames (spec sect. 10; HBA-0031): a hand-made frame that declares no content size (a
+	// raw block of 300 bytes) is accepted and decoded into exactly raw_size bytes; with raw_size 299
+	// or 301 it is rejected, named as "entry '<path>': zstd decode failed: ". A frame that declares
+	// a size other than raw_size is rejected before decoding (the codec, directly).
+	{
+		std::vector<std::uint8_t> payload(300);
+		for (std::size_t i = 0; i < payload.size(); ++i)
+		{
+			payload[i] = static_cast<std::uint8_t>(i * 7 + 1);
+		}
+		std::vector<std::uint8_t> frame = {0x28, 0xB5, 0x2F, 0xFD, // magic
+		                                   0x00,                   // descriptor: no content size, no checksum
+		                                   0x38};                  // window: 2^17
+		const std::uint32_t block = (300u << 3) | 1u;              // last block, raw, 300 bytes
+		frame.push_back(static_cast<std::uint8_t>(block & 0xFF));
+		frame.push_back(static_cast<std::uint8_t>((block >> 8) & 0xFF));
+		frame.push_back(static_cast<std::uint8_t>((block >> 16) & 0xFF));
+		frame.insert(frame.end(), payload.begin(), payload.end());
+
+		bool frame_ok = hb::hba::zstd_decompress(frame, 300) == payload;
+		const std::vector<std::uint8_t> declared = hb::hba::zstd_compress(payload, 3);
+		try
+		{
+			(void)hb::hba::zstd_decompress(declared, 299);
+			frame_ok = false;
+		}
+		catch (const std::exception& error)
+		{
+			frame_ok = frame_ok && std::string_view(error.what()).find("declared content size 300 != raw_size 299") !=
+			                           std::string_view::npos;
+		}
+
+		// The same frame as an archive entry: stored raw (its bytes are the frame), then its record
+		// patched to say zstd with raw_size and content_hash of the payload.
+		archive holder;
+		entry e;
+		e.path = "data/frame";
+		e.raw = frame;
+		e.compress = false;
+		holder.add(e);
+		save_copy(holder, temp, {});
+		const std::vector<std::uint8_t> intact = read_file(temp);
+		const hb::hba::content_digest payload_hash = hb::hba::hash_content(payload);
+		for (const std::uint64_t raw_size : {300ull, 299ull, 301ull})
+		{
+			std::vector<std::uint8_t> bytes = intact;
+			const std::size_t record = record_at(bytes, 0);
+			std::copy(payload_hash.begin(), payload_hash.end(), bytes.begin() + static_cast<std::ptrdiff_t>(record));
+			put_le(bytes, record + 40, 8, raw_size);
+			put_le(bytes, record + 56, 2, hb::hba::entry_flag_zstd);
+			reseal_trailer(bytes);
+			overwrite_file(temp, bytes);
+			if (raw_size == 300)
+			{
+				frame_ok = frame_ok && archive::open(temp, {}).find("data/frame")->raw == payload;
+				continue;
+			}
+			try
+			{
+				(void)archive::open(temp, {});
+				frame_ok = false;
+			}
+			catch (const std::exception& error)
+			{
+				frame_ok = frame_ok && std::string_view(error.what()).starts_with("entry 'data/frame': zstd decode failed: ");
+			}
+		}
+		ok = ok && frame_ok;
+		std::cout << std::format("  zstd frame without a declared size: exact raw_size accepted, else rejected: {}\n",
+		                         frame_ok ? "ok" : "FAIL");
+	}
+
+	// 20) a spanned set whose parts table records part_size_bytes 0 (spec sect. 8; HBA-0042) reads
+	// normally, but save() refuses before writing, with every file unchanged, until the caller asks
+	// for a single file or a cap; save_split is explicit.
+	{
+		const fs::path base = scratch / "hba_selftest_cap0.hba";
+		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
+		archive source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		const auto files = save_split_copy(source, base, 4ull * 1024 * 1024, {});
+		std::vector<std::uint8_t> primary = read_file(base);
+		const std::size_t footer_at = primary.size() - hb::hba::footer_size;
+		const std::size_t parts_at = footer_at - static_cast<std::size_t>(get_le(primary, footer_at + 24, 4));
+		put_le(primary, parts_at + 4, 4, 0);
+		reseal_trailer(primary);
+		overwrite_file(base, primary);
+		const auto snapshot = [&]
+		{
+			std::vector<std::vector<std::uint8_t>> out;
+			for (const fs::path& file : files)
+			{
+				out.push_back(read_file(file));
+			}
+			return out;
+		};
+		const auto before = snapshot();
+		bool cap_ok = files.size() >= 3;
+		{
+			const archive loaded = archive::open(base, {});
+			cap_ok = cap_ok && loaded.spanned() && loaded.part_size_bytes() == 0 && loaded.cap_unrecorded() &&
+			         loaded.size() == source.size();
+		}
+		try
+		{
+			archive arc = archive::edit(base, {});
+			(void)arc.remove(split_blob(0).path);
+			arc.save(base, {});
+			cap_ok = false;
+		}
+		catch (const std::exception& error)
+		{
+			cap_ok = cap_ok && std::string_view(error.what()).find("the set records no cap (part_size_bytes 0); give an "
+			                                                       "explicit cap or ask for a single file") !=
+			                       std::string_view::npos;
+		}
+		std::error_code ec;
+		cap_ok = cap_ok && snapshot() == before && !fs::exists(fs::path(base) += ".tmp", ec);
+		{
+			archive capped = archive::edit(base, {});
+			(void)capped.save_split(base, 4ull * 1024 * 1024, {}); // explicit cap: written, and recorded
+		}
+		cap_ok = cap_ok && archive::open(base, {}).part_size_bytes() == 4ull * 1024 * 1024;
+		overwrite_file(base, primary); // the cap-0 primary again: same sidecars
+		{
+			archive single = archive::edit(base, {});
+			single.set_part_size_bytes(0); // explicit single file
+			single.save(base, {});
+		}
+		cap_ok = cap_ok && !archive::open(base, {}).spanned() && !fs::exists(part_of(1), ec);
+		for (int v = 0; v < 16; ++v)
+		{
+			fs::remove(v == 0 ? base : part_of(v), ec);
+		}
+		ok = ok && cap_ok;
+		std::cout << std::format("  a set recording cap 0 reads, and save() refuses until a shape is chosen: {}\n",
+		                         cap_ok ? "ok" : "FAIL");
+	}
+
+	// 21) unchanged entries, the three cases of HBA-0046 (spec sect. 8): (1) a changed compress
+	// choice encodes just that entry again, the rest is copied; (2) a re-seal (move, new key) of a
+	// blob that fails authentication refuses the save naming the entry, nothing changed; (3) after a
+	// successful save the instance reads from the files it wrote, also when created in memory, so its
+	// second save copies (an encrypted blob keeps its nonce, nothing is compressed).
+	{
+		const fs::path base = scratch / "hba_selftest_unchanged.hba";
+		std::error_code ec;
+		archive source = build_sample_archive();
+		source.add(split_blob(1));
+		save_copy(source, base, {});
+		const auto first = stored_blobs(base);
+		bool choice_ok = (first.at("sprites/icon").flags & hb::hba::entry_flag_zstd) != 0;
+		{
+			archive arc = archive::edit(base, {});
+			choice_ok = choice_ok && arc.set_compress("sprites/icon", false) && !arc.set_compress("no/such", false);
+			arc.save(base, {});
+			const auto after = stored_blobs(base);
+			choice_ok = choice_ok && after.at("sprites/icon").flags == 0 &&
+			            after.at("sprites/icon").stored_size == source.find("sprites/icon")->raw.size();
+			for (const auto& [path, blob] : first)
+			{
+				choice_ok = choice_ok && (path == "sprites/icon" || after.at(path) == blob);
+			}
+			// The same object, which now reads the raw blob it wrote: the choice back on compresses it
+			// again. (A fresh load starts every non-audio entry at compress = true, so there setting
+			// true is no change and the raw blob is copied.)
+			(void)arc.set_compress("sprites/icon", true);
+			arc.save(base, {});
+		}
+		choice_ok = choice_ok && stored_blobs(base).at("sprites/icon") == first.at("sprites/icon") &&
+		            archive::open(base, {}).find("sprites/icon")->raw == source.find("sprites/icon")->raw;
+		std::cout << std::format("  a changed compress choice encodes that entry again, the rest is copied: {}\n",
+		                         choice_ok ? "ok" : "FAIL");
+
+		// (2) Re-seal of a corrupt encrypted blob: a move of it, and a save under another key.
+		const std::vector<std::uint8_t> key(hb::hba::aead_key_size, 0x44);
+		const std::vector<std::uint8_t> other(hb::hba::aead_key_size, 0x45);
+		archive sealed = source;
+		sealed.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		save_copy(sealed, base, key);
+		{
+			std::vector<std::uint8_t> bytes = read_file(base);
+			const blob_span at = stored_span(base, "data/blob/001");
+			bytes[static_cast<std::size_t>(at.offset + at.size / 2)] ^= 0x01;
+			overwrite_file(base, bytes);
+		}
+		const std::vector<std::uint8_t> damaged = read_file(base);
+		const auto reseal_refused = [&](const std::function<void(archive&)>& mutate)
+		{
+			try
+			{
+				archive arc = archive::edit(base, key);
+				mutate(arc);
+				return false;
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find("\n  data/blob/001: ") != std::string_view::npos &&
+				       read_file(base) == damaged && !fs::exists(fs::path(base) += ".tmp", ec);
+			}
+		};
+		const bool reseal_ok = reseal_refused([&](archive& arc) { (void)arc.move("data/blob", "data/moved"); arc.save(base, key); }) &&
+		                       reseal_refused([&](archive& arc) { arc.save(base, other); });
+		std::cout << std::format("  a re-seal of a blob that fails authentication refuses the save: {}\n",
+		                         reseal_ok ? "ok" : "FAIL");
+
+		// (3) Created in memory, saved twice: the second save copies everything.
+		archive fresh = build_sample_archive();
+		fresh.set_encryption(hb::hba::encryption_algo::aes_256_gcm);
+		const auto first_save = phases_of([&] { fresh.save(base, key); });
+		const auto sealed_once = stored_blobs(base);
+		const auto second_save = phases_of([&] { fresh.save(base, key); });
+		bool adopt_ok = first_save.at("compress").calls > 0 && second_save.at("compress").calls == 0 &&
+		                second_save.at("encrypt").calls == 0 && stored_blobs(base) == sealed_once &&
+		                fresh.volumes().size() == 1 && fresh.find("sprites/icon")->raw == build_sample_archive().find("sprites/icon")->raw;
+		// An open()ed archive saved elsewhere reads from the new file afterwards.
+		const fs::path elsewhere = scratch / "hba_selftest_unchanged_copy.hba";
+		{
+			archive opened = archive::open(base, key);
+			opened.save(elsewhere, key);
+			adopt_ok = adopt_ok && fs::equivalent(opened.volumes().front().path, elsewhere) &&
+			           stored_blobs(elsewhere) == sealed_once;
+		}
+		fs::remove(elsewhere, ec);
+		fresh = archive{};
+		fs::remove(base, ec);
+		std::cout << std::format("  after a save the archive reads the files it wrote (in memory too): {}\n",
+		                         adopt_ok ? "ok" : "FAIL");
+		ok = ok && choice_ok && reseal_ok && adopt_ok;
+	}
+
+	// 22) standing ".tmp" files (spec sect. 8; HBA-0051). Saving over the archive's own set with a
+	// ".tmp" next to a file it writes: the current set is verified first, and when it verifies the
+	// save goes on and replaces the ".tmp". When it does not (here an entry this save removes is
+	// corrupt), the save is refused listing the failure and the ".tmp", nothing changed. Saving
+	// another archive to that path, or over a sidecar's ".tmp", is refused before anything is written.
+	{
+		const fs::path base = scratch / "hba_selftest_standing.hba";
+		const fs::path base_tmp = fs::path(base) += ".tmp";
+		std::error_code ec;
+		const std::vector<std::uint8_t> junk{'j', 'u', 'n', 'k'};
+		archive source = build_sample_archive();
+		source.add(split_blob(1));
+		save_copy(source, base, {});
+		write_file(base_tmp, junk);
+		bool standing_ok = true;
+		{
+			archive arc = archive::edit(base, {});
+			(void)arc.remove("data/config.json");
+			arc.save(base, {});
+			standing_ok = !fs::exists(base_tmp, ec) && archive::open(base, {}).size() == source.size() - 1;
+		}
+
+		// Own set, current set does not verify.
+		save_copy(source, base, {});
+		{
+			std::vector<std::uint8_t> bytes = read_file(base);
+			const blob_span at = stored_span(base, "data/blob/001");
+			bytes[static_cast<std::size_t>(at.offset + at.size / 2)] ^= 0x01;
+			overwrite_file(base, bytes);
+		}
+		write_file(base_tmp, junk);
+		const std::vector<std::uint8_t> damaged = read_file(base);
+		const std::string listed = std::format("interrupted save files present: {}; run finish-save", path_text(base_tmp));
+		try
+		{
+			archive arc = archive::edit(base, {});
+			(void)arc.remove("data/blob/001"); // not copied, so only the current-set verify meets it
+			arc.save(base, {});
+			standing_ok = false;
+		}
+		catch (const std::exception& error)
+		{
+			const std::string_view text = error.what();
+			const std::size_t failure = text.find("\n  data/blob/001: ");
+			standing_ok = standing_ok && failure != std::string_view::npos && text.find(listed) > failure &&
+			              text.find(listed) != std::string_view::npos;
+		}
+		standing_ok = standing_ok && read_file(base) == damaged && read_file(base_tmp) == junk;
+
+		// Another set: refused at once, nothing written.
+		fs::remove(base_tmp, ec);
+		save_copy(source, base, {});
+		write_file(base_tmp, junk);
+		const std::vector<std::uint8_t> intact = read_file(base);
+		const auto refused_other = [&](const std::function<void()>& call, const std::string& expect)
+		{
+			try
+			{
+				call();
+				return false;
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find(expect) != std::string_view::npos;
+			}
+		};
+		archive other = build_sample_archive();
+		standing_ok = standing_ok && refused_other([&] { other.save(base, {}); }, listed) &&
+		              read_file(base) == intact && read_file(base_tmp) == junk;
+		fs::remove(base_tmp, ec);
+
+		// A sidecar's ".tmp": a spanned save of another archive is refused.
+		archive spanned;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			spanned.add(split_blob(i));
+		}
+		const auto files = save_split_copy(spanned, base, 4ull * 1024 * 1024, {});
+		const fs::path side_tmp = fs::path(files[1]) += ".tmp";
+		write_file(side_tmp, junk);
+		archive other_spanned = spanned;
+		other_spanned.put(split_blob(split_blob_count));
+		standing_ok = standing_ok && files.size() >= 3 &&
+		              refused_other([&] { (void)other_spanned.save_split(base, 4ull * 1024 * 1024, {}); },
+		                            std::format("interrupted save files present: {}; run finish-save", path_text(side_tmp))) &&
+		              read_file(side_tmp) == junk;
+		fs::remove(side_tmp, ec);
+
+		// A sidecar ".tmp" past the new count (the sweep would remove it) counts too: another set is
+		// refused; the own set, once it verifies, saves and the sweep removes it.
+		const fs::path past_tmp = fs::path(base) += std::format("p{}.tmp", files.size());
+		write_file(past_tmp, junk);
+		standing_ok = standing_ok &&
+		              refused_other([&] { (void)other_spanned.save_split(base, 4ull * 1024 * 1024, {}); },
+		                            std::format("interrupted save files present: {}; run finish-save", path_text(past_tmp))) &&
+		              read_file(past_tmp) == junk;
+		{
+			archive own = archive::edit(base, {});
+			(void)own.save_split(base, 4ull * 1024 * 1024, {});
+		}
+		standing_ok = standing_ok && !fs::exists(past_tmp, ec);
+
+		// The check runs first: with a corrupt entry the save would copy, the refusal still names the
+		// ".tmp" (after the verify failure), not only the copy check's list.
+		std::string past_listed;
+		{
+			std::vector<std::uint8_t> bytes = read_file(files[1]);
+			bytes[100] ^= 0x01; // inside the first blob of sidecar 1
+			overwrite_file(files[1], bytes);
+			write_file(past_tmp, junk);
+			past_listed = std::format("interrupted save files present: {}; run finish-save", path_text(past_tmp));
+			try
+			{
+				archive own = archive::edit(base, {});
+				(void)own.save_split(base, 4ull * 1024 * 1024, {});
+				standing_ok = false;
+			}
+			catch (const std::exception& error)
+			{
+				const std::string_view text = error.what();
+				standing_ok = standing_ok && text.find("the current set does not verify") != std::string_view::npos &&
+				              text.find(past_listed) != std::string_view::npos && read_file(past_tmp) == junk;
+			}
+		}
+		for (int v = 0; v < 16; ++v)
+		{
+			const fs::path file = v == 0 ? base : fs::path(base) += std::format("p{}", v);
+			fs::remove(file, ec);
+			fs::remove(fs::path(file) += ".tmp", ec);
+		}
+		ok = ok && standing_ok;
+		std::cout << std::format("  standing .tmp: verified own set saves over them, otherwise refused: {}\n",
+		                         standing_ok ? "ok" : "FAIL");
+	}
+
+	// 23) shared blobs (spec sect. 4; HBA-0052): two records hand-pointed at one stored blob both
+	// read and verify; a re-save (edit and open, a compact and a move) keeps one copy that both
+	// records point at, and the save's check decodes that blob once.
+	{
+		const fs::path base = scratch / "hba_selftest_shared.hba";
+		std::error_code ec;
+		archive source;
+		entry one = split_blob(3);
+		one.path = "shared/one";
+		entry two = split_blob(3);
+		two.path = "shared/two";
+		source.add(one);
+		source.add(two);
+		source.add(split_blob(4));
+		save_copy(source, base, {});
+		std::vector<std::uint8_t> bytes = read_file(base);
+		put_le(bytes, record_at(bytes, 1) + 24, 8, get_le(bytes, record_at(bytes, 0) + 24, 8));
+		reseal_trailer(bytes);
+		overwrite_file(base, bytes);
+		const std::uint64_t dedup_size = bytes.size();
+		const auto shares = [&](std::string_view a, std::string_view b)
+		{
+			return stored_span(base, a).offset == stored_span(base, b).offset;
+		};
+		bool shared_ok = shares("shared/one", "shared/two");
+		{
+			const archive opened = archive::open(base, {});
+			shared_ok = shared_ok && opened.find("shared/two")->raw == split_blob(3).raw;
+		}
+		const std::uint64_t blob = split_blob(3).raw.size();
+		for (const bool lazy : {true, false})
+		{
+			archive arc = lazy ? archive::edit(base, {}) : archive::open(base, {});
+			const auto phases = phases_of([&] { arc.save(base, {}); });
+			shared_ok = shared_ok && shares("shared/one", "shared/two") &&
+			            fs::file_size(base) < dedup_size - blob + 64 && // the dead copy is gone, one copy kept
+			            (!lazy || phases.at("verify").bytes == blob + split_blob(4).raw.size());
+		}
+		{
+			archive arc = archive::edit(base, {});
+			(void)arc.move("shared", "kept");
+			arc.save(base, {});
+		}
+		shared_ok = shared_ok && shares("kept/one", "kept/two") && archive::open(base, {}).find("kept/two")->raw == split_blob(3).raw;
+		fs::remove(base, ec);
+		ok = ok && shared_ok;
+		std::cout << std::format("  shared blobs stay shared through re-save, move and compact, checked once: {}\n",
+		                         shared_ok ? "ok" : "FAIL");
+	}
+
+	// 24) open() of a spanned set while it is re-saved (HBA-0034): one thread alternates two saves of
+	// different sizes (so sidecars come and go) while another opens the set; open() holds the
+	// volumes and retries a set that changed under it, so every open must succeed and read exactly
+	// one of the two sets.
+	{
+		const fs::path base = scratch / "hba_selftest_concurrent.hba";
+		std::error_code ec;
+		archive big;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			big.add(split_blob(i));
+		}
+		archive small;
+		for (int i = 0; i < split_blob_count / 2; ++i)
+		{
+			entry changed = split_blob(i);
+			changed.raw.front() ^= 0xFF;
+			small.add(std::move(changed));
+		}
+		(void)big.save_split(base, 2ull * 1024 * 1024, {});
+		std::atomic<bool> saving{true};
+		std::atomic<int> save_failures{0};
+		std::thread saver([&]
+		{
+			for (int round = 0; round < 12; ++round)
+			{
+				try
+				{
+					(void)(round % 2 == 0 ? small : big).save_split(base, 2ull * 1024 * 1024, {});
+				}
+				catch (const std::exception&)
+				{
+					++save_failures;
+				}
+			}
+			saving = false;
+		});
+		int opens = 0;
+		int bad = 0;
+		std::string first_error;
+		while (saving || opens < 3)
+		{
+			try
+			{
+				const archive got = archive::open(base, {});
+				const bool is_big = got.size() == big.size() && got.find(split_blob(0).path)->raw == split_blob(0).raw;
+				const bool is_small = got.size() == small.size() && got.find(split_blob(0).path)->raw != split_blob(0).raw;
+				bad += (is_big || is_small) ? 0 : 1;
+			}
+			catch (const std::exception& error)
+			{
+				if (first_error.empty())
+				{
+					first_error = error.what();
+				}
+				++bad;
+			}
+			++opens;
+		}
+		saver.join();
+		const bool concurrent_ok = bad == 0 && save_failures == 0 && opens >= 3;
+		if (!concurrent_ok)
+		{
+			std::cout << std::format("  concurrent: {} of {} opens failed, {} saves failed: {}\n", bad, opens,
+			                         save_failures.load(), first_error);
+		}
+		big = archive{};
+		small = archive{};
+		for (int v = 0; v < 16; ++v)
+		{
+			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+		}
+		ok = ok && concurrent_ok;
+		std::cout << std::format("  open() of a spanned set during re-saves reads one whole set ({} opens): {}\n", opens,
+		                         concurrent_ok ? "ok" : "FAIL");
+	}
+
+	// 25) the compression level (HBA-0024, HBA-0045): outside zstd's range it is refused; inside it,
+	// a recompress at level 1 and at the maximum gives different blobs that both read back.
+	{
+		bool level_ok = false;
+		archive arc = build_sample_archive();
+		try
+		{
+			arc.set_compression_level(hb::hba::zstd_max_level() + 1);
+		}
+		catch (const std::invalid_argument&)
+		{
+			level_ok = true;
+		}
+		entry text;
+		text.path = "data/text";
+		for (int i = 0; i < 4000; ++i)
+		{
+			const std::string word = std::format("w{} ", (i * 37) % 501);
+			text.raw.insert(text.raw.end(), word.begin(), word.end());
+		}
+		arc.add(text);
+		arc.set_compression_level(1);
+		arc.save(temp, {});
+		const std::uint64_t fast = stored_blobs(temp).at("data/text").stored_size;
+		arc.set_compression_level(hb::hba::zstd_max_level());
+		(void)arc.recompress_all();
+		arc.save(temp, {});
+		const std::uint64_t best = stored_blobs(temp).at("data/text").stored_size;
+		level_ok = level_ok && best < fast && archive::open(temp, {}).find("data/text")->raw == text.raw;
+		ok = ok && level_ok;
+		std::cout << std::format("  compression level range-checked and applied ({} -> {} bytes): {}\n", fast, best,
+		                         level_ok ? "ok" : "FAIL");
+	}
+
+	// 26) the smallest workable part size (HBA-0062): min_part_size_bytes() is the header, the whole
+	// trailer, the largest parts table, the footer and one aligned data slot. One byte less is
+	// refused before anything is written, naming the minimum; the minimum itself saves a set that
+	// reads back (and spans, since the primary has room for at most one small blob).
+	{
+		const fs::path base = scratch / "hba_selftest_minpart.hba";
+		std::error_code ec;
+		archive source;
+		for (int i = 0; i < 6; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		const std::uint64_t minimum = source.min_part_size_bytes();
+		bool min_ok = minimum > hb::hba::header_size + hb::hba::footer_size && minimum < 64 * 1024;
+		try
+		{
+			(void)save_split_copy(source, base, minimum - 1, {});
+			min_ok = false;
+		}
+		catch (const std::exception& error)
+		{
+			min_ok = min_ok && std::string_view(error.what()).find(std::format(
+			                       "part size {} is too small; the smallest workable cap is {} bytes", minimum - 1,
+			                       minimum)) != std::string_view::npos &&
+			         !fs::exists(base, ec) && !fs::exists(fs::path(base) += ".tmp", ec);
+		}
+		const auto files = save_split_copy(source, base, minimum, {});
+		const archive loaded = archive::open(base, {});
+		min_ok = min_ok && files.size() >= 6 && loaded.size() == source.size() &&
+		         loaded.find("data/blob/005")->raw == split_blob(5).raw;
+		// The directory grows past the recorded cap: save() refuses and points at split.
+		try
+		{
+			archive grown = archive::edit(base, {});
+			grown.put(split_blob(6));
+			grown.save(base, {});
+			min_ok = false;
+		}
+		catch (const std::exception& error)
+		{
+			min_ok = min_ok && std::string_view(error.what()).ends_with(
+			                       "bytes; run split with a larger --part-size");
+		}
+		for (const fs::path& file : files)
+		{
+			fs::remove(file, ec);
+		}
+		ok = ok && min_ok;
+		std::cout << std::format("  part size below the minimum ({} bytes) refused, the minimum works: {}\n", minimum,
+		                         min_ok ? "ok" : "FAIL");
+	}
+
+	// 27) a standing sidecar ".tmp" past a gap in the numbering (review of HBA-0051): with p1, p2
+	// and a planted p4.tmp (no p3), another archive's save is refused naming p4.tmp, and the own set's
+	// split into more sidecars runs the current-set verify first (here it fails on an entry the save
+	// removes), so p4.tmp is never overwritten unchecked.
+	{
+		const fs::path base = scratch / "hba_selftest_gap.hba";
+		std::error_code ec;
+		const auto part_of = [&](int k) { return fs::path(base) += std::format("p{}", k); };
+		archive source;
+		for (int i = 0; i < 8; ++i)
+		{
+			entry e = noise_blob(i);
+			e.raw.resize(300000, 0x5A);
+			e.compress = false;
+			source.add(std::move(e));
+		}
+		const auto files = save_split_copy(source, base, 1000000, {});
+		const fs::path gap_tmp = fs::path(part_of(4)) += ".tmp";
+		const std::vector<std::uint8_t> junk{'j', 'u', 'n', 'k'};
+		write_file(gap_tmp, junk);
+		bool gap_ok = files.size() == 3 && !fs::exists(part_of(3), ec);
+		const std::string listed = std::format("interrupted save files present: {}; run finish-save", path_text(gap_tmp));
+		const auto refused = [&](const std::function<void()>& call)
+		{
+			try
+			{
+				call();
+				return false;
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find(listed) != std::string_view::npos;
+			}
+		};
+		archive other = source;
+		gap_ok = gap_ok && refused([&] { (void)other.save_split(base, 700000, {}); }) && read_file(gap_tmp) == junk;
+		{
+			// Damage the last entry (in p2) and remove it in the same save: only the verify meets it.
+			std::vector<std::uint8_t> bytes = read_file(files[2]);
+			bytes[bytes.size() - 1000] ^= 0x01;
+			overwrite_file(files[2], bytes);
+		}
+		gap_ok = gap_ok && refused([&]
+		{
+			archive own = archive::edit(base, {});
+			(void)own.remove(noise_blob(7).path);
+			(void)own.save_split(base, 700000, {});
+		}) && read_file(gap_tmp) == junk;
+		for (int v = 0; v < 8; ++v)
+		{
+			fs::remove(v == 0 ? base : part_of(v), ec);
+			fs::remove(fs::path(v == 0 ? base : part_of(v)) += ".tmp", ec);
+		}
+		ok = ok && gap_ok;
+		std::cout << std::format("  a sidecar .tmp past a numbering gap is checked before the save: {}\n",
+		                         gap_ok ? "ok" : "FAIL");
+	}
+
+	// 27b) the standing files are listed in sidecar-number order: ".tmp", p2.tmp, p10.tmp (not p10 first).
+	{
+		const fs::path base = scratch / "hba_selftest_order.hba";
+		std::error_code ec;
+		const auto tmp_of = [&](const char* suffix) { return fs::path(base) += suffix; };
+		const std::vector<std::uint8_t> junk{'j', 'u', 'n', 'k'};
+		const std::string names[] = {".tmp", "p2.tmp", "p10.tmp"};
+		for (const std::string& name : names)
+		{
+			write_file(tmp_of(name.c_str()), junk);
+		}
+		const std::string listed = std::format("interrupted save files present: {}, {}, {}; run finish-save",
+		                                       path_text(tmp_of(".tmp")), path_text(tmp_of("p2.tmp")),
+		                                       path_text(tmp_of("p10.tmp")));
+		bool order_ok = false;
+		try
+		{
+			archive other;
+			other.add(noise_blob(0));
+			other.save(base, {});
+		}
+		catch (const std::exception& error)
+		{
+			order_ok = std::string_view(error.what()).find(listed) != std::string_view::npos;
+		}
+		for (const std::string& name : names)
+		{
+			fs::remove(tmp_of(name.c_str()), ec);
+		}
+		fs::remove(base, ec);
+		ok = ok && order_ok;
+		std::cout << std::format("  standing .tmp files are listed by sidecar number (p2 before p10): {}\n",
+		                         order_ok ? "ok" : "FAIL");
+	}
+
+	// 28) a shared blob in a sidecar stays shared (review of HBA-0052): z/two is hand-pointed at the
+	// first blob of the last sidecar (offset 0 in that file, like the first blob of every sidecar);
+	// a re-save of the spanned set keeps both records on one copy.
+	{
+		const fs::path base = scratch / "hba_selftest_shared_spanned.hba";
+		std::error_code ec;
+		archive source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		entry two = split_blob(0);
+		two.path = "z/two";
+		source.add(two);
+		const auto files = save_split_copy(source, base, 4ull * 1024 * 1024, {});
+		std::vector<std::uint8_t> primary = read_file(base);
+		const std::size_t footer_at = primary.size() - hb::hba::footer_size;
+		const std::uint64_t trailer_at = get_le(primary, footer_at, 8);
+		const std::size_t parts_at = footer_at - static_cast<std::size_t>(get_le(primary, footer_at + 24, 4));
+		const std::size_t sidecars = static_cast<std::size_t>(get_le(primary, parts_at + 2, 2));
+		std::uint64_t last_start = trailer_at; // logical start of the last sidecar
+		for (std::size_t k = 0; k + 1 < sidecars; ++k)
+		{
+			last_start += get_le(primary, parts_at + 8 + k * 8, 8);
+		}
+		const std::size_t count = static_cast<std::size_t>(get_le(primary, 120, 4));
+		std::size_t first_of_last = count;
+		for (std::size_t i = 0; i < count; ++i)
+		{
+			if (get_le(primary, record_at(primary, i) + 24, 8) == last_start)
+			{
+				first_of_last = i;
+			}
+		}
+		bool spanned_shared_ok = sidecars >= 2 && first_of_last < count - 1;
+		if (spanned_shared_ok)
+		{
+			// z/two (the last record) takes over that entry's blob: offset, sizes, flags and hash.
+			const std::size_t from = record_at(primary, first_of_last);
+			const std::size_t to = record_at(primary, count - 1);
+			std::copy(primary.begin() + static_cast<std::ptrdiff_t>(from),
+			          primary.begin() + static_cast<std::ptrdiff_t>(from + 16), primary.begin() + static_cast<std::ptrdiff_t>(to));
+			for (const std::size_t field : {24u, 32u, 40u})
+			{
+				put_le(primary, to + field, 8, get_le(primary, from + field, 8));
+			}
+			put_le(primary, to + 56, 2, get_le(primary, from + 56, 2));
+			reseal_trailer(primary);
+			overwrite_file(base, primary);
+			const std::vector<std::uint8_t> expected = archive::open(base, {}).find("z/two")->raw;
+			{
+				archive arc = archive::edit(base, {});
+				arc.save(base, {});
+			}
+			const std::vector<std::uint8_t> after = read_file(base);
+			std::uint64_t z_two = 0;
+			std::uint64_t owner = 1;
+			const std::string owner_path = std::format("data/blob/{:03}", first_of_last);
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				const std::size_t record = record_at(after, i);
+				const std::size_t path_at = static_cast<std::size_t>(get_le(after, 80, 8) + get_le(after, record + 48, 4));
+				const std::string name(after.begin() + static_cast<std::ptrdiff_t>(path_at),
+				                       after.begin() + static_cast<std::ptrdiff_t>(path_at + get_le(after, record + 52, 2)));
+				if (name == "z/two")
+				{
+					z_two = get_le(after, record + 24, 8);
+				}
+				if (name == owner_path)
+				{
+					owner = get_le(after, record + 24, 8);
+				}
+			}
+			spanned_shared_ok = z_two == owner && archive::open(base, {}).find("z/two")->raw == expected;
+		}
+		for (int v = 0; v < 16; ++v)
+		{
+			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+		}
+		ok = ok && spanned_shared_ok;
+		std::cout << std::format("  a shared blob in a sidecar stays shared through a re-save: {}\n",
+		                         spanned_shared_ok ? "ok" : "FAIL");
+	}
+
+	// 29) volumes respect the cap including the alignment padding (review, spec sect. 11): ten raw
+	// 1000-byte blobs at part size 3016 give no file larger than 3016 bytes.
+	{
+		const fs::path base = scratch / "hba_selftest_padding.hba";
+		std::error_code ec;
+		archive source;
+		for (int i = 0; i < 10; ++i)
+		{
+			entry e = noise_blob(i);
+			e.raw.resize(1000);
+			e.compress = false;
+			source.add(std::move(e));
+		}
+		const auto files = save_split_copy(source, base, 3016, {});
+		bool padding_ok = files.size() >= 3 && archive::open(base, {}).size() == source.size();
+		for (const fs::path& file : files)
+		{
+			padding_ok = padding_ok && fs::file_size(file) <= 3016;
+		}
+		for (const fs::path& file : files)
+		{
+			fs::remove(file, ec);
+		}
+		ok = ok && padding_ok;
+		std::cout << std::format("  no volume exceeds the cap through alignment padding ({} files): {}\n", files.size(),
+		                         padding_ok ? "ok" : "FAIL");
+	}
+
+	// 30) names outside the console code page (re-review of HBA-0051): a file named in another script
+	// beside the archive, and an archive so named, save, split, re-save and read back normally; the
+	// standing-.tmp scan compares wide names. A ".TMP" of a sidecar in other case still counts.
+	{
+		const fs::path folder = scratch / L"names";
+		fs::create_directories(folder);
+		std::error_code ec;
+		write_file(folder / L"\u4E2D\u6587.txt", std::vector<std::uint8_t>{'x'});
+		archive source;
+		for (int i = 0; i < split_blob_count; ++i)
+		{
+			source.add(split_blob(i));
+		}
+		bool names_ok = true;
+		for (const fs::path& base : {folder / L"plain.hba", folder / L"\u6863\u6848.hba"})
+		{
+			try
+			{
+				save_copy(source, base, {});
+				const auto files = save_split_copy(source, base, 4ull * 1024 * 1024, {});
+				{
+					archive arc = archive::edit(base, {});
+					(void)arc.remove(split_blob(0).path);
+					arc.save(base, {});
+				}
+				names_ok = names_ok && files.size() >= 3 && archive::open(base, {}).size() == source.size() - 1;
+				// A sidecar ".tmp" in other case is found by the wide, case-blind scan.
+				fs::path upper = base;
+				upper += L"p9.TMP";
+				write_file(upper, std::vector<std::uint8_t>{'j'});
+				archive other = source;
+				try
+				{
+					(void)other.save_split(base, 4ull * 1024 * 1024, {});
+					names_ok = false;
+				}
+				catch (const std::exception& error)
+				{
+					names_ok = names_ok && std::string_view(error.what()).find("interrupted save files present") !=
+					                           std::string_view::npos;
+				}
+				fs::remove(upper, ec);
+			}
+			catch (const std::exception& error)
+			{
+				std::cout << std::format("  save of {} failed: {}\n", path_text(base.filename()), error.what());
+				names_ok = false;
+			}
+			for (int v = 0; v < 16; ++v)
+			{
+				fs::path file = base;
+				if (v > 0)
+				{
+					file += std::format(L"p{}", v);
+				}
+				fs::remove(file, ec);
+			}
+		}
+		fs::remove(folder / L"\u4E2D\u6587.txt", ec);
+		ok = ok && names_ok;
+		std::cout << std::format("  a non-code-page file beside it and a non-code-page archive name save and split: {}\n",
+		                         names_ok ? "ok" : "FAIL");
+	}
+
+	// 31) entry paths (spec sect. 6 and 10; HBA-0065). add and move refuse an invalid path. Five
+	// escaping paths, hand-written into an archive's path blob (add refuses them) with the trailer
+	// resealed: "../x", "..\x", "a/../../x", a non-ASCII "<e-acute>/../../x" and "C:/x"; open() and
+	// mount() reject each as corrupt, and extract-all writes nothing anywhere. A deep valid path and
+	// a non-ASCII one add, save, open and extract into the output folder.
+	{
+		const fs::path folder = scratch / "paths";
+		const fs::path out = folder / "out";
+		fs::create_directories(folder);
+		const fs::path base = folder / "paths.hba";
+		std::error_code ec;
+		bool paths_ok = true;
+		const auto refuses = [](const std::function<void()>& call, std::string_view expect)
+		{
+			try
+			{
+				call();
+				return false;
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find(expect) != std::string_view::npos;
+			}
+		};
+		archive writer;
+		for (const std::string_view bad : {"../x", "a\\b", "a//b", "/a", "a/", ".", "a/./b", "C:/x", "a\x01" "b", "\xC3"})
+		{
+			entry e;
+			e.path = std::string(bad);
+			paths_ok = refuses([&] { writer.add(e); }, "invalid entry path") && paths_ok;
+			paths_ok = refuses([&] { writer.put(e); }, "invalid entry path") && paths_ok;
+		}
+		// Segments ending in '.' or ' ', and reserved device names (alone or before an extension).
+		for (const std::string_view bad : {"a./x", "a /x", "CON", "a/aux.txt", "nul.bin", "com1", "x/LpT9.log", "Prn",
+		                                   "COM\xC2\xB9", "lpt\xC2\xB3.txt", "a/Com\xC2\xB2", "CON .txt", "nul .x", "LPT3 .a", "x/com1  .log"})
+		{
+			entry e;
+			e.path = std::string(bad);
+			paths_ok = refuses([&] { writer.add(e); }, "invalid entry path") && paths_ok;
+		}
+		for (const std::string_view fine : {"a.b/x", "console/x", "com10", "auxiliary.txt", "x/.hidden", "lpt0",
+		                                    "com\xC2\xB4", "lpt\xC2\xB9x", "CONx .txt", "a .b"})
+		{
+			paths_ok = paths_ok && hb::hba::invalid_path_reason(fine).empty();
+		}
+		{
+			entry e;
+			e.path = "ok/one";
+			writer.add(e);
+			paths_ok = refuses([&] { (void)writer.move("ok", ".."); }, "invalid entry path") && writer.contains("ok/one") &&
+			           paths_ok;
+		}
+
+		// The five escapes, plus one name of each extended rule (a trailing dot, a device name).
+		const std::vector<std::string> escapes = {"../x", "..\\x", "a/../../x", "\xC3\xA9/../../x", "C:/x", "a./x", "a/aux.txt"};
+		for (const std::string& bad : escapes)
+		{
+			archive holder;
+			entry e;
+			e.path = std::string(bad.size(), 'q'); // a valid stand-in of the same length
+			e.raw = {'e', 's', 'c'};
+			holder.add(e);
+			save_copy(holder, base, {});
+			std::vector<std::uint8_t> bytes = read_file(base);
+			const std::size_t path_at = static_cast<std::size_t>(get_le(bytes, 80, 8)); // the only path
+			std::copy(bad.begin(), bad.end(), bytes.begin() + static_cast<std::ptrdiff_t>(path_at));
+			reseal_trailer(bytes);
+			overwrite_file(base, bytes);
+			const bool open_refused = refuses([&] { (void)archive::open(base, {}); }, "corrupt archive: invalid entry path");
+			const bool mount_refused = refuses([&] { (void)archive::mount(base, {}); }, "corrupt archive: invalid entry path");
+			const bool extract_refused = refuses([&] { (void)cmd_extract_all(base, out, {}); }, "invalid entry path");
+			if (!open_refused || !mount_refused || !extract_refused)
+			{
+				std::cout << std::format("  escape '{}' not refused (open {}, mount {}, extract-all {})\n",
+				                         hb::hba::printable_path(bad), open_refused, mount_refused, extract_refused);
+				paths_ok = false;
+			}
+		}
+		paths_ok = paths_ok && !fs::exists(out, ec) && !fs::exists(folder / "x", ec) && !fs::exists(scratch / "x", ec);
+
+		// Valid: deep, and non-ASCII (UTF-8), extracted under the output folder.
+		archive good;
+		entry deep;
+		deep.path = "a/b/c/d/e/f/g/h/deep.bin";
+		deep.raw = {1, 2, 3};
+		good.add(deep);
+		entry wide;
+		wide.path = "\xE6\xA1\xA3/\xE6\xA1\x88.bin";
+		wide.raw = {4, 5};
+		good.add(wide);
+		save_copy(good, base, {});
+		paths_ok = paths_ok && archive::open(base, {}).find(wide.path)->raw == wide.raw && cmd_extract_all(base, out, {}) == 0 &&
+		           read_file(out / "a/b/c/d/e/f/g/h/deep.bin") == deep.raw &&
+		           read_file(out / utf8_path(wide.path)) == wide.raw;
+		fs::remove(out / "a/b/c/d/e/f/g/h/deep.bin", ec);
+		fs::remove(out / utf8_path(wide.path), ec);
+		for (const char* dir : {"a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g", "a/b/c/d/e/f", "a/b/c/d/e", "a/b/c/d", "a/b/c", "a/b", "a"})
+		{
+			fs::remove(out / dir, ec);
+		}
+		fs::remove(out / utf8_path("\xE6\xA1\xA3"), ec);
+
+		// A relative output folder that does not exist yet (made absolute before the long form).
+		const fs::path relative_out = fs::relative(folder / "rel_out");
+		const fs::path rel_file = folder / "rel_out" / utf8_path(wide.path);
+		paths_ok = paths_ok && relative_out.is_relative() && cmd_extract_all(base, relative_out, {}) == 0 &&
+		           read_file(folder / "rel_out" / "a/b/c/d/e/f/g/h/deep.bin") == deep.raw && read_file(rel_file) == wide.raw;
+		fs::remove(folder / "rel_out" / "a/b/c/d/e/f/g/h/deep.bin", ec);
+		fs::remove(rel_file, ec);
+		for (const char* dir : {"a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g", "a/b/c/d/e/f", "a/b/c/d/e", "a/b/c/d", "a/b/c", "a/b", "a"})
+		{
+			fs::remove(folder / "rel_out" / dir, ec);
+		}
+		fs::remove(rel_file.parent_path(), ec);
+		fs::remove(folder / "rel_out", ec);
+
+		// A junction already inside the output folder (out\link -> elsewhere): extract-all does not
+		// follow it, refuses in its pre-pass, and writes nothing on either side.
+		const fs::path elsewhere = folder / "elsewhere";
+		fs::create_directories(elsewhere);
+		const fs::path link = out / "link";
+		const std::wstring mklink = std::format(LR"(mklink /J "{}" "{}" >nul)", link.native(), elsewhere.native());
+		bool junction_ok = _wsystem(mklink.c_str()) == 0 && fs::exists(link, ec);
+		if (junction_ok)
+		{
+			archive through;
+			entry escaped;
+			escaped.path = "link/escaped.txt";
+			escaped.raw = {'x'};
+			through.add(escaped);
+			entry first;
+			first.path = "aaa/first.txt"; // sorted first: still not written, the check is a pre-pass
+			first.raw = {'y'};
+			through.add(first);
+			save_copy(through, base, {});
+			junction_ok = refuses([&] { (void)cmd_extract_all(base, out, {}); }, "through a link below the output folder") &&
+			              !fs::exists(elsewhere / "escaped.txt", ec) && !fs::exists(out / "aaa", ec);
+		}
+		fs::remove(link, ec); // the junction itself, not its target
+		fs::remove(elsewhere, ec);
+		if (!junction_ok)
+		{
+			std::cout << "  junction escape not refused\n";
+		}
+		paths_ok = paths_ok && junction_ok;
+
+		// An output path past MAX_PATH (260) is written through the extended-length form.
+		std::string long_path;
+		for (int i = 0; i < 6; ++i)
+		{
+			long_path += std::format("{}segment_{:02}_abcdefghijklmnopqrstuvwxyz0123456789", i == 0 ? "" : "/", i);
+		}
+		long_path += "/long.bin";
+		archive deep_archive;
+		entry long_entry;
+		long_entry.path = long_path;
+		long_entry.raw = {7, 7, 7};
+		deep_archive.add(long_entry);
+		save_copy(deep_archive, base, {});
+		const fs::path long_target = fs::weakly_canonical(out) / utf8_path(long_path);
+		bool long_ok = long_target.native().size() > 260;
+		try
+		{
+			long_ok = long_ok && cmd_extract_all(base, out, {}) == 0 && read_file(extended_path(long_target)) == long_entry.raw;
+		}
+		catch (const std::exception& error)
+		{
+			std::cout << std::format("  long output path failed: {}\n", error.what());
+			long_ok = false;
+		}
+		for (fs::path level = long_target; level != fs::weakly_canonical(out); level = level.parent_path())
+		{
+			fs::remove(extended_path(level), ec);
+		}
+		paths_ok = paths_ok && long_ok;
+
+		fs::remove(out, ec);
+		fs::remove(base, ec);
+		ok = ok && paths_ok;
+		std::cout << std::format("  invalid entry paths refused on add/move, at open and by extract-all: {}\n",
+		                         paths_ok ? "ok" : "FAIL");
 	}
 
 	std::error_code ec;
@@ -2673,9 +4145,18 @@ void print_profile(std::chrono::steady_clock::duration wall)
 
 } // namespace
 
-int main(int argc, char* argv[])
+// The wide entry point: Windows hands the arguments over as UTF-16, so an archive path outside the
+// console code page arrives intact. Each argument is kept as UTF-8; utf8_path turns one back into a
+// path. Output is unchanged (bytes to the console as before).
+int wmain(int argc, wchar_t* argv[])
 {
-	const std::vector<std::string_view> args(argv + 1, argv + argc);
+	std::vector<std::string> storage;
+	storage.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+	for (int i = 1; i < argc; ++i)
+	{
+		storage.push_back(path_text(fs::path(argv[i])));
+	}
+	const std::vector<std::string_view> args(storage.begin(), storage.end());
 	if (args.empty())
 	{
 		std::cout << usage;
@@ -2703,20 +4184,20 @@ int run(std::span<const std::string_view> args)
 #ifdef DEF_CLAUDE_TESTING
 		if (command == "selftest")
 		{
-			return cmd_selftest();
+			return cmd_selftest(option_value(args, "--scratch"));
 		}
 		if (command == "splitwrite" && args.size() >= 2)
 		{
 			std::uint64_t part = 4ull * 1024 * 1024;
 			if (const auto value = option_value(args, "--part-mb"))
 			{
-				part = static_cast<std::uint64_t>(std::stoull(std::string(*value))) * 1024 * 1024;
+				part = parse_byte_count("--part-mb", *value) * 1024 * 1024;
 			}
-			return cmd_splitwrite(fs::path(args[1]), part);
+			return cmd_splitwrite(utf8_path(args[1]), part);
 		}
 		if (command == "splitread" && args.size() >= 2)
 		{
-			return cmd_splitread(fs::path(args[1]));
+			return cmd_splitread(utf8_path(args[1]));
 		}
 #endif
 		const std::vector<std::uint8_t> key = load_key(args);
@@ -2724,11 +4205,11 @@ int run(std::span<const std::string_view> args)
 
 		if (command == "genkey" && args.size() >= 2)
 		{
-			return cmd_genkey(fs::path(args[1]));
+			return cmd_genkey(utf8_path(args[1]));
 		}
 		if (command == "create" && args.size() >= 2)
 		{
-			return cmd_create(fs::path(args[1]), has_flag(args, "--encrypt"), key);
+			return cmd_create(utf8_path(args[1]), has_flag(args, "--encrypt"), key);
 		}
 		if (command == "add" && args.size() >= 4)
 		{
@@ -2737,35 +4218,36 @@ int run(std::span<const std::string_view> args)
 			{
 				type = parse_type(*value);
 			}
-			return cmd_add(fs::path(args[1]), std::string(args[2]), fs::path(args[3]), type, key);
+			return cmd_add(utf8_path(args[1]), std::string(args[2]), utf8_path(args[3]), type, parse_save_options(args), key);
 		}
 		if (command == "list" && args.size() >= 2)
 		{
-			return cmd_list(fs::path(args[1]), json, key);
+			return cmd_list(utf8_path(args[1]), json, key);
 		}
 		if (command == "tree" && args.size() >= 2)
 		{
-			return cmd_tree(fs::path(args[1]), key);
+			return cmd_tree(utf8_path(args[1]), key);
 		}
 		if (command == "inspect" && args.size() >= 3)
 		{
-			return cmd_inspect(fs::path(args[1]), std::string(args[2]), json, key);
+			return cmd_inspect(utf8_path(args[1]), std::string(args[2]), json, key);
 		}
 		if (command == "extract" && args.size() >= 4)
 		{
-			return cmd_extract(fs::path(args[1]), std::string(args[2]), fs::path(args[3]), key);
+			return cmd_extract(utf8_path(args[1]), std::string(args[2]), utf8_path(args[3]), key);
 		}
 		if (command == "extract-all" && args.size() >= 3)
 		{
-			return cmd_extract_all(fs::path(args[1]), fs::path(args[2]), key);
+			return cmd_extract_all(utf8_path(args[1]), utf8_path(args[2]), key);
 		}
 		if (command == "remove" && args.size() >= 3)
 		{
-			// Every argument after the archive that is not an option (or --keyfile's value) is a path.
+			// Every argument after the archive that is not an option (or --keyfile's or --level's value)
+			// is a path.
 			std::vector<std::string> entry_paths;
 			for (std::size_t i = 2; i < args.size(); ++i)
 			{
-				if (args[i] == "--keyfile")
+				if (args[i] == "--keyfile" || args[i] == "--level")
 				{
 					++i;
 				}
@@ -2779,32 +4261,32 @@ int run(std::span<const std::string_view> args)
 				std::cout << usage;
 				return 1;
 			}
-			return cmd_remove(fs::path(args[1]), entry_paths, key);
+			return cmd_remove(utf8_path(args[1]), entry_paths, parse_save_options(args), key);
 		}
 		if (command == "move" && args.size() >= 4)
 		{
-			return cmd_move(fs::path(args[1]), std::string(args[2]), std::string(args[3]), key);
+			return cmd_move(utf8_path(args[1]), std::string(args[2]), std::string(args[3]), parse_save_options(args), key);
 		}
 		if (command == "train-dict" && args.size() >= 2)
 		{
 			std::size_t capacity = default_dictionary_capacity;
 			if (const auto value = option_value(args, "--capacity"))
 			{
-				capacity = static_cast<std::size_t>(std::stoull(std::string(*value)));
+				capacity = static_cast<std::size_t>(parse_byte_count("--capacity", *value));
 			}
-			return cmd_train_dict(fs::path(args[1]), capacity, key);
+			return cmd_train_dict(utf8_path(args[1]), capacity, key);
 		}
 		if (command == "compact" && args.size() >= 2)
 		{
-			return cmd_compact(fs::path(args[1]), key);
+			return cmd_compact(utf8_path(args[1]), parse_save_options(args), key);
 		}
 		if (command == "stats" && args.size() >= 2)
 		{
-			return cmd_stats(fs::path(args[1]), json, key);
+			return cmd_stats(utf8_path(args[1]), json, key);
 		}
 		if (command == "verify" && args.size() >= 2)
 		{
-			return cmd_verify(fs::path(args[1]), args[1], json, key);
+			return cmd_verify(utf8_path(args[1]), args[1], json, key);
 		}
 		if (command == "split" && args.size() >= 2)
 		{
@@ -2813,18 +4295,18 @@ int run(std::span<const std::string_view> args)
 			{
 				throw std::runtime_error("split needs --part-size <bytes> (0 = one file)");
 			}
-			const std::uint64_t part_size = std::stoull(std::string(*value));
+			const std::uint64_t part_size = parse_byte_count("--part-size", *value);
 			if (part_size > 0xFFFFFFFFull)
 			{
 				// The parts table records the cap as a u32 (spec sect. 11); a larger cap could not be kept.
 				throw std::runtime_error(std::format("--part-size {} is larger than the most a set can record, {}",
 				                                     part_size, 0xFFFFFFFFull));
 			}
-			return cmd_split(fs::path(args[1]), part_size, key);
+			return cmd_split(utf8_path(args[1]), part_size, json, parse_save_options(args), key);
 		}
 		if (command == "finish-save" && args.size() >= 2)
 		{
-			return cmd_finish_save(fs::path(args[1]), json, key);
+			return cmd_finish_save(utf8_path(args[1]), json, key);
 		}
 
 		std::cout << usage;
@@ -2843,9 +4325,11 @@ int run(std::span<const std::string_view> args)
 		// sect. 8). Not for commands that create a file or are finish-save itself, and not twice.
 		static constexpr std::array<std::string_view, 5> no_hint{"genkey", "create", "finish-save", "splitwrite",
 		                                                          "selftest"};
+		const std::string_view text = error.what();
 		if (args.size() >= 2 && std::ranges::find(no_hint, command) == no_hint.end() &&
-		    std::string_view(error.what()).find(pending_save_hint_marker) == std::string_view::npos &&
-		    has_tmp_sibling(fs::path(args[1])))
+		    text.find(pending_save_hint_marker) == std::string_view::npos &&
+		    text.find("interrupted save files present") == std::string_view::npos && // says it already
+		    has_tmp_sibling(utf8_path(args[1])))
 		{
 			std::cerr << pending_save_hint(args[1]) << '\n';
 		}

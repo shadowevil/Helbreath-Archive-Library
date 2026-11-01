@@ -1,7 +1,7 @@
 {
   "id": "HBA-0042",
   "summary": "Spec is silent on a spanned set whose parts table records part_size_bytes 0",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,13 +12,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T23:34:38Z",
-  "updated": "2026-10-31T23:54:42Z",
+  "updated": "2026-11-01T04:22:46Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": [
       "HBA-0027"
     ]
   },
-  "body": "A spanned primary whose parts table records `part_size_bytes` 0 is not described by the spec: sect. 11 calls the field \"the cap the writer used\", and sect. 8 (HBA-0027) makes it the default cap of a re-save. `Hba.Core`'s `Save` refuses such a set (the caller must set a cap); the native writer's behaviour is unchecked. Neither toolkit writer produces a 0 there.\n\n**Done when:** spec sect. 8 or 11 says what a writer does with part_size_bytes 0 in a spanned set (refuse without an explicit cap, or pick a default), both writers do it, and a hand-made case covers it.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid, and the readers now differ: native treats cap 0 as unbounded and writes a single file (`archive.cpp:1380-1386`); Hba.Core refuses the save (`Archive.cs:153,501-502`).\n"
+  "body": "A spanned primary whose parts table records `part_size_bytes` 0 is not described by the spec: sect. 11 calls the field \"the cap the writer used\", and sect. 8 (HBA-0027) makes it the default cap of a re-save. `Hba.Core`'s `Save` refuses such a set (the caller must set a cap); the native writer's behaviour is unchecked. Neither toolkit writer produces a 0 there.\n\n**Done when:** spec sect. 8 or 11 says what a writer does with part_size_bytes 0 in a spanned set (refuse without an explicit cap, or pick a default), both writers do it, and a hand-made case covers it.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid, and the readers now differ: native treats cap 0 as unbounded and writes a single file (`archive.cpp:1380-1386`); Hba.Core refuses the save (`Archive.cs:153,501-502`).\n\n**Progress, 2026-10-31:** Spec sect. 8 cap 0: reads normally, a save without an explicit cap or single-file request is refused with the contract message; both libraries.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

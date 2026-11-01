@@ -1,7 +1,7 @@
 {
   "id": "HBA-0034",
   "summary": "archive::open() of a spanned set has no identity check or retry while a save swaps volumes",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,13 +11,15 @@
   ],
   "author": "pm",
   "created": "2026-09-30T22:02:34Z",
-  "updated": "2026-10-31T23:54:42Z",
+  "updated": "2026-11-01T04:22:46Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": [
       "HBA-0026"
     ]
   },
-  "body": "`hb::hba::archive::open()` (the full load, not `mount()`) still reads the primary and then each sidecar by name, with no check that the names still hold the files of one save and no retry. A spanned save landing at that moment makes `open()` fail (cleanly: section 11 lengths or content hashes), where `mount()` since HBA-0026 would detect it and retry.\n\n**Done when:** `open()` reads a spanned set with the same identity check and retry as `mount()` (or reads through the same held handles), with a selftest or stress case; Release and Debug build clean.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n\n**Update, 2026-09-30:** with HBA-0036, `open()` and `edit()` hold every volume and re-check identity with retries, like `mount()` (native report). Covered by the Debug selftest and the harness's spanned section passing; no dedicated concurrent-re-save test of `open()` was run, so this stays open until one is.\n\n**Audit, 2026-10-31:** native fix is in: `archive::open()` uses `mount_retrying` (5 attempts, 50 ms; `archive.cpp:41-42,1396,1418-1440`). Only the concurrent re-save stress test is missing. The C# half is HBA-0041.\n"
+  "body": "`hb::hba::archive::open()` (the full load, not `mount()`) still reads the primary and then each sidecar by name, with no check that the names still hold the files of one save and no retry. A spanned save landing at that moment makes `open()` fail (cleanly: section 11 lengths or content hashes), where `mount()` since HBA-0026 would detect it and retry.\n\n**Done when:** `open()` reads a spanned set with the same identity check and retry as `mount()` (or reads through the same held handles), with a selftest or stress case; Release and Debug build clean.\n\nSource: native agent report on HBA-0026, 2026-09-30.\n\n**Update, 2026-09-30:** with HBA-0036, `open()` and `edit()` hold every volume and re-check identity with retries, like `mount()` (native report). Covered by the Debug selftest and the harness's spanned section passing; no dedicated concurrent-re-save test of `open()` was run, so this stays open until one is.\n\n**Audit, 2026-10-31:** native fix is in: `archive::open()` uses `mount_retrying` (5 attempts, 50 ms; `archive.cpp:41-42,1396,1418-1440`). Only the concurrent re-save stress test is missing. The C# half is HBA-0041.\n\n**Progress, 2026-10-31:** hb::hba open() of a spanned set checks part identity and retries; selftest stress case of open() during concurrent re-save.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

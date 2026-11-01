@@ -16,6 +16,9 @@ obj/
 # Per-role agent scratch (deleted before each report) and pre-change backup sets.
 working/
 .claude/.backups/
+.claude/scratch/
+# Hook hit logs written at run time.
+.claude/hooks/log/
 # build/ above already covers the ticket viewer's runtime state (build/tickets/: pid + log).
 # Python bytecode (the ticket tools import each other).
 __pycache__/

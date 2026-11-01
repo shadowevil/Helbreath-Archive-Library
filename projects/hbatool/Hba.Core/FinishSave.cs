@@ -22,21 +22,51 @@ public sealed class FinishSaveResult
 
 public sealed partial class Archive
 {
-    // Every ".tmp" standing next to the set whose primary is path: "path.tmp", then "pathpK.tmp" for
-    // K = 1, 2, ... until neither pathpK nor pathpK.tmp exists. These may be the kept new volumes of an
-    // interrupted save (spec sect. 8), so a tool that fails to open or verify the set points at
-    // FinishSave when this is not empty. Nothing is opened or read.
+    // Every ".tmp" standing next to the set whose primary is path: "path.tmp", then each
+    // "<name>p<digits>.tmp" in its folder, found by listing the folder, so a ".tmp" past a gap in the
+    // sidecar numbers (p1, p2, then p4.tmp) is found too (spec sect. 8: every file a save may write or
+    // remove). Names match without case on Windows, as the file system does; each is returned as
+    // path + "p" + digits + ".tmp", spelled as path is, not as on disk. These may be the kept new
+    // volumes of an interrupted save, so a save refuses over them (CheckStandingTempFiles) and a tool
+    // that fails to open or verify the set points at FinishSave when this is not empty. Nothing is
+    // opened or read. A folder that cannot be listed throws IOException.
     public static IReadOnlyList<string> FindSaveTempFiles(string path)
     {
         var found = new List<string>();
         if (File.Exists(path + ".tmp")) found.Add(path + ".tmp");
-        for (int k = 1; ; k++)
+        string full = Path.GetFullPath(path);
+        string folder = Path.GetDirectoryName(full) ?? ".";
+        if (!Directory.Exists(folder)) return found; // nothing can stand in a folder that is not there
+        string prefix = Path.GetFileName(full) + "p";
+        const string suffix = ".tmp";
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var sidecars = new List<(string Digits, string File)>();
+        try
         {
-            string sidecar = SidecarPath(path, k);
-            bool tmp = File.Exists(sidecar + ".tmp");
-            if (tmp) found.Add(sidecar + ".tmp");
-            else if (!File.Exists(sidecar)) break;
+            // The pattern only narrows the listing (on Windows it can also match short 8.3 names); each
+            // name is matched exactly below.
+            foreach (string file in Directory.EnumerateFiles(folder, "*" + suffix))
+            {
+                string name = Path.GetFileName(file);
+                if (name.Length <= prefix.Length + suffix.Length ||
+                    !name.StartsWith(prefix, comparison) || !name.EndsWith(suffix, comparison))
+                {
+                    continue;
+                }
+                string digits = name.Substring(prefix.Length, name.Length - prefix.Length - suffix.Length);
+                if (digits.AsSpan().ContainsAnyExceptInRange('0', '9')) continue;
+                sidecars.Add((digits, path + "p" + digits + suffix)); // named from the primary's spelling
+            }
         }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"cannot list {folder} to check for interrupted save files ({ex.Message}); nothing was written", ex);
+        }
+        // In sidecar order: by number (a shorter digit string first, then digit by digit).
+        sidecars.Sort((a, b) => a.Digits.Length != b.Digits.Length
+            ? a.Digits.Length.CompareTo(b.Digits.Length)
+            : string.CompareOrdinal(a.Digits, b.Digits));
+        foreach (var (_, file) in sidecars) found.Add(file);
         return found;
     }
 

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0058",
   "summary": "Stale hbacs binaries in Hba.Cli/bin/x64/ (2026-09-30) shadow the current bin/<config>/ build output",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "backlog",
@@ -11,11 +11,13 @@
   ],
   "author": "pm",
   "created": "2026-10-31T22:46:13Z",
-  "updated": "2026-10-31T23:54:44Z",
+  "updated": "2026-11-01T04:22:48Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "Stale `hbacs` binaries sit at `projects/hbatool/Hba.Cli/bin/x64/{Debug,Release}/net8.0/`, dated 2026-09-30, from before multi-path `remove`. A `hba_full.slnx` build now writes `projects/hbatool/Hba.Cli/bin/{Debug,Release}/net8.0/`, with no `x64` segment. Anyone who runs the `x64` path tests an old build.\n\nFound by the dotnet agent, 2026-10-31 (HBA-0055/0056 work). xcheck uses `bin/<config>/net8.0` and is unaffected. Not checked: whether any doc or agent brief still names the `x64` path (`test.md` names `bin/{Debug,Release}/net8.0`, which is fine).\n\n**Done when:** the stale `x64` output folders are deleted (gitignored build output; literal-path deletes), and no doc or brief points at them.\n\n**Audit, 2026-10-31:** still valid: `projects/hbatool/Hba.Cli/bin/x64/{Debug,Release}/net8.0/` still exist (Sep 30, hbacs.exe/.dll). No doc references `bin/x64` (verified by grep), so only the delete remains.\n"
+  "body": "Stale `hbacs` binaries sit at `projects/hbatool/Hba.Cli/bin/x64/{Debug,Release}/net8.0/`, dated 2026-09-30, from before multi-path `remove`. A `hba_full.slnx` build now writes `projects/hbatool/Hba.Cli/bin/{Debug,Release}/net8.0/`, with no `x64` segment. Anyone who runs the `x64` path tests an old build.\n\nFound by the dotnet agent, 2026-10-31 (HBA-0055/0056 work). xcheck uses `bin/<config>/net8.0` and is unaffected. Not checked: whether any doc or agent brief still names the `x64` path (`test.md` names `bin/{Debug,Release}/net8.0`, which is fine).\n\n**Done when:** the stale `x64` output folders are deleted (gitignored build output; literal-path deletes), and no doc or brief points at them.\n\n**Audit, 2026-10-31:** still valid: `projects/hbatool/Hba.Cli/bin/x64/{Debug,Release}/net8.0/` still exist (Sep 30, hbacs.exe/.dll). No doc references `bin/x64` (verified by grep), so only the delete remains.\n\n**Progress, 2026-10-31:** Stale Hba.Cli/Hba.Core bin/x64 and obj/x64 deleted; builds do not recreate them.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

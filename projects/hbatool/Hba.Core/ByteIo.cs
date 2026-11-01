@@ -7,58 +7,73 @@ namespace Hba.Core;
 // written spec, not a serialized struct, so both languages move each field through helpers
 // like these and therefore agree byte-for-byte.
 
+// Appends into one growable array. A writer given its final size as capacity never reallocates, and
+// a save writes the bytes out through AsSpan without copying them again (HBA-0064).
 public sealed class ByteWriter
 {
-    private readonly List<byte> _buffer = new();
+    private byte[] _buffer;
+    private int _length;
 
-    public int Length => _buffer.Count;
-
-    public void PutU8(byte value) => _buffer.Add(value);
-
-    public void PutU16(ushort value)
+    public ByteWriter() : this(0)
     {
-        Span<byte> tmp = stackalloc byte[2];
-        BinaryPrimitives.WriteUInt16LittleEndian(tmp, value);
-        _buffer.AddRange((ReadOnlySpan<byte>)tmp);
     }
+
+    public ByteWriter(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(capacity);
+        _buffer = capacity == 0 ? Array.Empty<byte>() : new byte[capacity];
+    }
+
+    public int Length => _length;
+
+    // Reserves count bytes at the end and returns them for the caller to fill.
+    private Span<byte> Grow(int count)
+    {
+        int need = _length + count;
+        if (need > _buffer.Length)
+        {
+            int size = Math.Max(need, Math.Max(256, (int)Math.Min(Array.MaxLength, 2L * _buffer.Length)));
+            Array.Resize(ref _buffer, size);
+        }
+        var span = _buffer.AsSpan(_length, count);
+        _length = need;
+        return span;
+    }
+
+    public void PutU8(byte value) => Grow(1)[0] = value;
+
+    public void PutU16(ushort value) => BinaryPrimitives.WriteUInt16LittleEndian(Grow(2), value);
 
     public void PutI16(short value) => PutU16(unchecked((ushort)value));
 
-    public void PutU32(uint value)
-    {
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(tmp, value);
-        _buffer.AddRange((ReadOnlySpan<byte>)tmp);
-    }
+    public void PutU32(uint value) => BinaryPrimitives.WriteUInt32LittleEndian(Grow(4), value);
 
-    public void PutU64(ulong value)
-    {
-        Span<byte> tmp = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(tmp, value);
-        _buffer.AddRange((ReadOnlySpan<byte>)tmp);
-    }
+    public void PutU64(ulong value) => BinaryPrimitives.WriteUInt64LittleEndian(Grow(8), value);
 
-    public void PutBytes(ReadOnlySpan<byte> bytes) => _buffer.AddRange(bytes);
+    public void PutBytes(ReadOnlySpan<byte> bytes) => bytes.CopyTo(Grow(bytes.Length));
 
-    public void PutText(string text) => _buffer.AddRange((ReadOnlySpan<byte>)Encoding.UTF8.GetBytes(text));
+    // Appends the UTF-8 bytes of text, encoded in place (no intermediate array).
+    public void PutText(string text) => Encoding.UTF8.GetBytes(text, Grow(Encoding.UTF8.GetByteCount(text)));
 
     // Appends zero bytes until the length reaches target (target must be >= Length).
     public void PadUntil(ulong target)
     {
-        if (target < (ulong)_buffer.Count)
+        if (target < (ulong)_length)
         {
             throw new InvalidOperationException("ByteWriter.PadUntil target is behind the cursor");
         }
-        while ((ulong)_buffer.Count < target)
-        {
-            _buffer.Add(0);
-        }
+        Grow(checked((int)(target - (ulong)_length))).Clear();
     }
 
-    public ReadOnlySpan<byte> AsSpan(int start, int length) =>
-        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_buffer).Slice(start, length);
+    public ReadOnlySpan<byte> AsSpan(int start, int length) => _buffer.AsSpan(0, _length).Slice(start, length);
 
-    public byte[] ToArray() => _buffer.ToArray();
+    // Everything written so far.
+    public ReadOnlySpan<byte> AsSpan() => _buffer.AsSpan(0, _length);
+
+    public byte[] ToArray() => _buffer.AsSpan(0, _length).ToArray();
+
+    // Empties the writer and keeps its buffer for reuse.
+    public void Clear() => _length = 0;
 }
 
 public ref struct ByteReader
