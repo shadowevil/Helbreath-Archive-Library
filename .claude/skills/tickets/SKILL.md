@@ -1,6 +1,6 @@
 ---
 name: tickets
-description: Use to read, file, update, close or list tickets in this project's JSON ticket store. Use it for bare requests such as "new ticket", "file a ticket", "open a ticket", "log a finding", "ticket list", "list tickets", "show a ticket", "show ticket 12", "mark it done", "set a status", "ticket status" or "what's on the board", for a ticket id (the project's prefix and a number), and whenever a finding needs writing down or a ticketed item starts, blocks, goes to review or finishes. Also covers filing a ticket another session requests, asking a peer project's session to file on its own board, and reporting a ticket-system problem to Ticket Master. Works in any project carrying the ticket system (tickets.py + .claude/tickets/), set up through its Settings table.
+description: Use to read, file, update, close or list tickets in this project's JSON ticket store. Use it for bare requests such as "new ticket", "file a ticket", "open a ticket", "log a finding", "ticket list", "list tickets", "show a ticket", "show ticket 12", "mark it done", "set a status", "ticket status" or "what's on the board", for a ticket id (the project's prefix and a number), and whenever a finding needs writing down or a ticketed item starts, blocks, goes to review or finishes. Also covers filing a ticket another session requests, asking a peer project's session to file on its own board, and reporting a ticket-system problem to its maintainer. Works in any project carrying the ticket system (tickets.py + .claude/tickets/), set up through its Settings table.
 ---
 
 # tickets
@@ -9,20 +9,20 @@ This skill is the procedure. The **CLI is the only writer**: never hand-edit a t
 are the project's `CLAUDE.md`, its rules doc and its agent briefs or dispatch prompt (see Settings); when this
 skill and they differ, they win. Lines marked *(guidance)* are practice, not rules.
 
-The ticket system and this skill belong to the `Ticket Master` session, which owns their source and versions. The
-project owns its board: its tickets, `config.json`, tags and running viewer.
+The ticket system and this skill belong to its maintainer (Settings, ticket system source), who owns their source
+and versions. The project owns its board: its tickets, `config.json`, tags and running viewer.
 
 ## Settings (per project)
 
 | setting | this project |
 |---|---|
-| Ticket system version | 1.3.0 |
+| Ticket system version | 1.4.0 |
 | CLI | `python tools/tickets/tickets.py` |
 | Store | `.claude/tickets/` (`config.json` for the id prefix, first number, name, viewer port and tag groups; `tags.json`, the tag store of numbered tags; `ticket.schema.json` for fields and enums) |
 | Store, absolute (for replies to a peer) | `C:\Users\ShadowEvil\source\Helbreath-SDL\hba-lib\.claude\tickets\` |
 | Rules doc | `.claude/docs/tickets.md`; its sections by the names this skill uses: the severity scale sect. 2, the rules section sect. 5, the peer exchange section sect. 5a and 6 (incoming requests in sect. 6), the ticket-system section sect. 6a |
 | Agent briefs | `.claude/agents/*.md` (`native`, `dotnet`, `test`) |
-| Viewer | `python tools/tickets/serve.py --stop`, then `python -u tools/tickets/serve.py --foreground` as a session background task (port 18500, `viewer_port` in `config.json`) |
+| Viewer | `python tools/tickets/serve.py --stop`, then `python -u tools/tickets/serve.py --foreground` as a session background task (port 18500, `viewer_port` in `config.json`). It binds 127.0.0.1; add `--all-interfaces` only where the LAN must reach it (a phone, another PC) |
 | Scratch for body files | `working/.claude-working/<role>/`; `--body-file -` (stdin) needs no file |
 | Backup before editing an existing file (PM only) | from PowerShell: `& .\tools\scripts\backup.ps1 save -Label <task> -Files <ticket json paths>` |
 | Design questions | a plan or decision doc linked from the ticket; a format question goes into `docs/hba/spec.md` |
@@ -31,11 +31,11 @@ project owns its board: its tickets, `config.json`, tags and running viewer.
 | Tag for an issue a peer sends | `downstream` |
 | Ticket system source | the `Ticket Master` session; source `C:\Users\ShadowEvil\source\master-ticket-site\ticket-system` (`docs\ADOPTING.md`, `docs\UPGRADING.md`, `tools\release.py identify <repo>`) |
 
-**Adopting or upgrading.** Follow Ticket Master's `docs/ADOPTING.md` or `docs/UPGRADING.md` (Settings, ticket
-system source). A project's own values live in `.claude/tickets/config.json`, `tags.json`, the enums of
+**Adopting or upgrading.** Follow the source's `docs/ADOPTING.md` or `docs/UPGRADING.md` (Settings, ticket system
+source). A project's own values live in `.claude/tickets/config.json`, `tags.json`, the enums of
 `ticket.schema.json`, the rules doc and the rows of this table. Everything else in this skill is the release's
 text:
-- a change wanted in it goes to Ticket Master (File on a peer project's board, step 6), never into the local copy
+- a change wanted in it goes to the maintainer (File on a peer project's board, step 6), never into the local copy
   alone, so `release.py identify` can match the copy to a release;
 - any edit to this file, its rows included, is a skill write, reviewed by a separate read-only agent before
   install.
@@ -62,7 +62,8 @@ only log; they never block a tool call.
 
 ## Read
 
-- One ticket: `<CLI> show <id>`. A bare number works: `show 12` shows the ticket numbered 12.
+- One ticket: `<CLI> show <id>`. A bare number works: `show 12` shows the ticket numbered 12. It also prints the
+  typed links, the mentions and the comments (newest first).
 - A list: `<CLI> list --active`, narrowed with `--owner`, `--tag`, `--severity`, `--status`, `--target` or
   `--text <substring>`.
 - The body exactly as stored: read `<store>/<id>.json` and take `body`. `show` prints the body with non-ASCII
@@ -90,10 +91,12 @@ only log; they never block a tool call.
    Add as they apply:
    - `--status in_progress` if work starts now;
    - `--target <patch>` if it is not the default;
-   - `--link-ticket`, `--link-file` or `--link-commit`.
+   - `--link-ticket`, `--link-file` or `--link-commit`;
+   - `--block <id>`, `--blocked-by <id>` or `--relates <id>` for a typed link to another ticket (the other ticket
+     must exist; a block is written on both).
 
    Instead of the flags, `--from-json <file|->` takes one JSON object with the same fields (`summary`,
-   `severity`, `owner`, `author`, `status`, `target`, `tags`, `body`, `links`). `draft` writes nothing: it prints
+   `severity`, `owner`, `author`, `status`, `target`, `tags`, `body`, `links`). It refuses `comments`: add each with `comment` once the ticket exists. `draft` writes nothing: it prints
    the ticket, or the problems. Field problems come first; the tags and the tag groups are checked once the fields
    pass, so run `draft` again after each fix until it prints the ticket. Then run `<AUTHOR> new` with the same
    input to file it. `--json` prints one JSON object for either.
@@ -106,8 +109,12 @@ only log; they never block a tool call.
 
 - **Status tracks the work** (the rules doc's rules section):
   - `in_progress` when an agent is dispatched on it or the work starts;
-  - `in_review` when the work is done and handed to a reviewer (or the user) for review; back to `in_progress`
-    if the review sends it back;
+  - `in_review` when the work is done and handed to a reviewer for review; back to `in_progress` if the review
+    sends it back;
+  - `verified` once the review has passed and the checks are green, so only landing it (commit, merge,
+    delivery) is left;
+  - `user_review`, from any active status, when the user has to look at it or decide, with a comment or an
+    appended line saying what; the viewer highlights it. Move it on once the user has answered;
   - `blocked` plus an appended line saying what it waits on;
   - back to `open` if the work is dropped.
 
@@ -118,8 +125,17 @@ only log; they never block a tool call.
   earlier text as it is. Change `--summary` if it named the wrong cause.
 - *(guidance)* A ticket that turns into a design question moves its reasoning to the place Settings names for
   design questions and links it; the ticket keeps the ask (the rules doc's rules section).
+- **Links between tickets.** `set <id> --block <other>`, `--blocked-by <other>` or `--relates <other>`; undo with
+  `--remove-block`, `--remove-blocked-by` or `--remove-relates`. A block is written on both tickets by the one
+  command, so never edit the other side by hand. The old `links.tickets` is read as relates-to.
+- **Comments.** `<AUTHOR> comment <id> --author <you> --body-file <file|->` appends a comment (the viewer is
+  read-only, so this is the only way). Use one for a short update or an answer; use `--append-body-file` for
+  findings that belong to the ticket itself. A comment is never edited: correct it with a later one.
+- **Mention a ticket by writing its id** (`XY-0004`) in a body or a comment: the viewer links it and both tickets
+  show the mention, so no link command is needed. Put an id in inline code or a code block only when you do not
+  want a mention. `validate` warns about a mentioned id that has no ticket.
 - Other fields: `--severity`, `--owner`, `--target`, `--tags` / `--add-tag` / `--remove-tag` (tag names),
-  `--link-*`. Who decides severity and target on user-filed tickets: the rules doc's rules section.
+  `--link-*`. A tag name has no hyphen: `re_docs`, not `re-docs`. Who decides severity and target on user-filed tickets: the rules doc's rules section.
 - `set` refuses any change to a ticket that breaks a tag group, its status included. Fix the tags in the same
   call (`--add-tag`, `--remove-tag`).
 - Run `<CLI> validate` after every batch of edits, and before any commit that touches the store.
@@ -127,8 +143,8 @@ only log; they never block a tool call.
 ## Close
 
 - `done`: `<CLI> set <id> --status done --link-commit <hash>`, plus an appended line saying what verified it
-  (the check and its result). Close only on evidence, and for reviewed work only after the review passes; an
-  `unverified` result keeps the ticket open.
+  (the check and its result). Close only on evidence, and for reviewed work only after the review passes
+  (usually from `verified`); `done` always needs the commit link. An `unverified` result keeps the ticket open.
   - The hash exists only after the fix is committed, so closing is a second, small ticket edit, committed with
     the next change set.
 - `wont_do`: the status, plus an appended line saying why.
@@ -188,22 +204,27 @@ system, reports it to the PM. Where Settings sets a rule for a peer (such as ask
 4. Its board is its own. Status there is its to change; never edit its files.
 5. When it ships a new build or says its ticket is done, re-check and append what we found, with its id, to our
    linked ticket, or report it in chat.
-6. **The ticket system itself goes to `Ticket Master`** (Settings, ticket system source), never to a board.
+6. **The ticket system itself goes to its maintainer** (Settings, ticket system source), never to a board.
    - A fault in the CLI, viewer, schema, this skill, the rules doc template or the hooks, or a change we want in
-     them, goes to it as a plain `SendMessage`: what we saw against what we expected, the recreation steps, and the
-     version we run (Settings).
-   - Ticket Master keeps no board. It records the report on its backlog, confirms in a line and files no ticket,
-     so there is no id or path to record. File no ticket on our own board for it either, and make no local fix:
-     our copy changes only by an upgrade.
+     them, goes to it: an issue on the GitHub repo, or, on the maintainer's machine, a plain `SendMessage` to
+     `Ticket Master`. Give what we saw against what we expected, the recreation steps, and the version we run
+     (Settings).
+   - **An issue is public: the user decides.** Draft it, with no private paths and no ticket text the user hasn't
+     approved, show it to the user, and post it only with their OK.
+   - The maintainer keeps no board for it here. Ticket Master records the report on its backlog, confirms in a
+     line and files no ticket, so there is no id or path to record. File no ticket on our own board for it
+     either, and make no local fix: our copy changes only by an upgrade.
    - Steps 1-3 still apply to every adopter's board: a fault in a peer's own project goes to that peer.
-   - **When Ticket Master announces a release,** file it as a request (the section above; the provenance line
-     names `Ticket Master`) and set that ticket `in_progress` when the upgrade starts. The optional hooks look for
-     it before a write into the tool's source. Upgrade by `UPGRADING.md`:
+   - **When the maintainer releases** (Ticket Master announces it, or a new release appears on GitHub), file it as
+     a request (the section above; the provenance line names `Ticket Master` either way) and set that ticket
+     `in_progress` when the upgrade starts. The optional hooks look for it
+     before a write into the tool's source. Upgrade by `UPGRADING.md`:
      - take the release as its steps say, keeping `config.json`, the enums and the Settings rows; the tags and
        tickets change only as those steps say (a release may migrate them, as 1.3.0 numbers the tags);
      - have a skill or hook change reviewed before install;
      - set the version row;
-     - tell Ticket Master the version we now run, and close the ticket on that evidence.
+     - tell the maintainer the version we now run (Ticket Master on the maintainer's machine, else the user), and
+       close the ticket on that evidence.
 
 ## Agents
 

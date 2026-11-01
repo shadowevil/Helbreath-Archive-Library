@@ -11,7 +11,7 @@ A write (Write/Edit/MultiEdit/NotebookEdit, or a shell command's redirect, copy,
 delete) that lands in the ticket system's source - the tool's folder (config tool_dir, else the folder of
 viewer_script, else tools/tickets or src/tools/tickets, whichever holds tickets.py), .claude/skills/tickets/**
 or .claude/hooks/tickets/** - is "fork" unless a ticket requested by the maintaining session is active
-(in_progress or in_review): then it is "tied". THE BOARD IS NEVER JUDGED: tickets (written by tickets.py
+(in_progress, in_review or verified; not user_review): then it is "tied". THE BOARD IS NEVER JUDGED: tickets (written by tickets.py
 new/set), tags.json and the settings (config.json) are the project's own, and a tool_dir that overlaps the
 board is ignored with a breadcrumb. ticket.schema.json is left out too: it mixes the maintained format with
 the project's own enums and id pattern, which a static check cannot tell apart. The hooks' policy.py is the
@@ -33,6 +33,7 @@ from hooklib.policy import ENFORCE, MODE
 RULE = "T2"
 SOURCE_OF_TRUTH = "Ticket Master"  # the maintaining session's name; config.json "source_of_truth_session" overrides
 CONFIG_SESSION_KEY = "source_of_truth_session"
+ISSUES_URL = "https://github.com/shadowevil/claude-ticket-system/issues"  # upstream reports without that session
 SKILL_DIR = ".claude/skills/tickets"
 HOOKS_DIR = ".claude/hooks/tickets"
 PROTECTED_DIRS = project.TOOL_DIR_CANDIDATES + (SKILL_DIR, HOOKS_DIR)  # when no tool folder is known
@@ -48,7 +49,9 @@ MSG = {
 		  "maintains the ticket system (CLI, viewer, schema format, tickets skill, these hooks) and its "
 		  "versions, and it is not changed locally (the tickets skill). No {session} ticket is in progress or "
 		  "in review, so this is a local fork: send the fault or wanted change to {session} as a request "
-		  "instead. If this IS a {session} update, file it as a ticket carrying the provenance line "
+		  "instead (with no such session on this machine, draft an issue for " + ISSUES_URL + " for the user to "
+		  "post, or post it only with their OK). If this IS a "
+		  "{session} update, file it as a ticket carrying the provenance line "
 		  "(\"Requested by {session} ...\") and set it in_progress before applying it. Board edits (tickets, "
 		  "tags, config) are never affected.",
 }
@@ -336,7 +339,7 @@ def run_self_test():
 		ok(verdicts(ev("PowerShell", command="Copy-Item tools\\tickets\\serve.py working\\s.py")) == [],
 		   "copying out of the system was judged")
 
-		# which tickets tie a write: one the maintaining session requested, while it is in_progress or in_review
+		# which tickets tie a write: one the maintaining session requested, while it is in_progress, in_review or verified
 		fixtures.write_ticket(root, "TK-0007", "in_progress", "Adopt the viewer fix.")
 		ok(verdicts(ev("Write", file_path=serve)) == [FORK], "an unrelated in_progress ticket tied the write")
 		fixtures.write_ticket(root, "TK-0008", "done", "Requested by Ticket Master (x) on 2026-10-01 via cross-session message.")
@@ -350,6 +353,15 @@ def run_self_test():
 		   "an in_review Ticket Master ticket did not tie (past a deeply nested and a truncated ticket): %r" % (hits,))
 		ok([t.get("id") for t in ticket_store.tickets(root)] == ["TK-0007", "TK-0008", "TK-0009", "TK-0010"],
 		   "the store view did not skip exactly the unreadable tickets")
+		# 1.4.0: user_review (paused, waiting on the user) does not tie; verified (landing the work) does
+		fixtures.write_ticket(root, "TK-0013", "user_review", "Requested by Ticket Master (uds:x) on 2026-10-01 via cross-session message.")
+		hits = evaluate_tool(ev("Write", file_path=serve), {"root": root})
+		ok([(h["verdict"], h["tied"]) for h in hits] == [(TIED, ["TK-0010"])],
+		   "a user_review Ticket Master ticket tied the write: %r" % (hits,))
+		fixtures.write_ticket(root, "TK-0014", "verified", "Requested by Ticket Master (uds:x) on 2026-10-01 via cross-session message.")
+		hits = evaluate_tool(ev("Write", file_path=serve), {"root": root})
+		ok([(h["verdict"], h["tied"]) for h in hits] == [(TIED, ["TK-0010", "TK-0014"])],
+		   "a verified Ticket Master ticket did not tie: %r" % (hits,))
 
 		# a file name is a ticket file only as a whole: a trailing line feed ("$" would let it through) is not one
 		ids = {"with a prefix": "TK-", "without a prefix": None}

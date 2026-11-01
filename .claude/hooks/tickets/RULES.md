@@ -330,7 +330,7 @@ use the board." The tickets skill and `.claude/docs/tickets.md` carry the proced
 
 **Class (c), partly checkable.** A write into the ticket system's source is exactly detectable. "Tied to a
 Ticket Master request" is approximated as "a ticket whose body carries the provenance line `Requested by
-Ticket Master ...` is active (`in_progress` or `in_review`)". The provenance line is the skill's format:
+Ticket Master ...` is active (`in_progress`, `in_review` or, from 1.4.0, `verified`)". The provenance line is the skill's format:
 `Requested by <session name> (<from-session id>) on <YYYY-MM-DD> via cross-session message.` Filing the
 request, replying, and telling Ticket Master when an update is committed are about message content, which no
 hook sees. A git pre-commit hook could catch a commit touching the tool, but the rule is about making the
@@ -373,16 +373,20 @@ change from a settings change. `hooklib/policy.py` is the project's own enforce 
    - A delete of an ancestor (`rm -r tools`, `rm -r .claude`) counts. A write into an ancestor (a copy into
      `tools/`) does not.
    - `__pycache__` and `.claude/hooks/tickets/hooklib/policy.py` never count.
-4. **Verdict.** `tied` if `ticket_store.active_from(root, "Ticket Master")` finds an `in_progress` or
-   `in_review` ticket with that provenance line (review fixes happen while the ticket is in review). The
+4. **Verdict.** `tied` if `ticket_store.active_from(root, "Ticket Master")` finds an `in_progress`,
+   `in_review` or `verified` ticket with that provenance line (review fixes happen while the ticket is in review,
+   and landing the work, the commit, while it is verified). A `user_review` ticket does not tie: the work is
+   paused, waiting on the user (1.4.0). The
    session name can be overridden in `config.json` `source_of_truth_session`. Otherwise the verdict is `fork`.
    A ticket file that does not parse (malformed, oversized, or nested deep enough to raise `RecursionError`) is
    skipped and the others still count. A ticket file's number has 4 to 9 digits (more only for a longer
    `first_ticket_number`), the same rule as the CLI's. Both verdicts are logged, with the targets, the verbs, the tied ticket
    ids, `partial`, `agent` when a sub-agent made the call, and the masked sample.
 5. **Enforced** (`"T2"` in `ENFORCE`, which it is not as shipped): a PreToolUse deny for a `fork` naming the
-   paths and the way out: send the change to Ticket Master as a request; or, if it is a Ticket Master update,
-   file it with the provenance line and set it `in_progress` first. A `tied` write is never denied.
+   paths and the way out: send the change to Ticket Master as a request (with no such session on this machine,
+   draft an issue for the GitHub repo's issues, `https://github.com/shadowevil/claude-ticket-system/issues`, and
+   post it only with the user's OK); or, if it is a Ticket Master update, file it with the provenance line and set
+   it `in_progress` first. A `tied` write is never denied.
 
 **Not seen** (a static parser's blind spot): writes made inside an interpreter (`python script.py --apply`,
 `python -c`), variables and substitutions as targets. `replay.py --show T2-miss` lists commands that mention
@@ -426,7 +430,7 @@ The hooks were first written and reviewed in one adopting project and moved here
   point printed one `self-test: refused:` line and exited 2, and the project was unchanged. A forced failing
   check and a forced raise each left no `tickets-selftest-*` folder behind in the temp folder.
 - **`--scratch` and the probe file** (B38, B39; 1.2.2, on Windows), an installed copy in a scratch project:
-  - With `--scratch <project>/working/x` (also relative, as `--scratch=<dir>`, as `working/.claude-working/<role>`,
+  - With `--scratch <project>/working/x` (also relative, as `--scratch=<dir>`, as a nested gitignored folder `working/<sub>/<role>`,
     as the project root, and through a junction to `working/x`), every entry point passed and left the folder
     empty and the project's listing and hashes identical. `TMPDIR` / `TEMP` / `TMP` pointed at an empty folder
     under a `ReadDirectoryChangesW` watcher, which saw no event; a run with `tempfile.gettempdir()` patched to
@@ -459,19 +463,19 @@ The hooks were first written and reviewed in one adopting project and moved here
 - **Parser cost** at 60,000 characters: many here-string openers 0.10 s (the first version took 8.5 s), many
   redirections 0.03 s, many `VAR=x` prefixes 0.04 s; a 2.4 MB command 0.08 s (parsed to 64 KiB, `partial`).
 
-## measured evidence (from the adopting project that first ran these hooks, hba-lib, 2026-09-30)
+## measured evidence (from the adopting project that first ran these hooks, 2026-09-30)
 
-Measured by hba-lib on its own and its peers' transcripts, before the move; kept as the calibration record.
-Project names below are the corpora measured, not configuration.
+Measured by that project (project A below) on its own and its peers' transcripts, before the move; kept as the
+calibration record. The projects are named neutrally: they are the corpora measured, not configuration.
 
 - **Threshold calibration.** Gap between conversation prompts:
 
   | Corpus | Conversation prompts | Gap median | Gap p90 | Quiet spells at 30 min |
   | --- | --- | --- | --- | --- |
-  | Helbreath-SDL | 274 | 0.9 min | 21.1 min | 23 (8.4%) |
-  | Helbreath (pre-move) | 888 | 2.8 min | 28.2 min | 78 (8.8%) |
-  | hba-workshop | 14 | 3.2 min | 19.0 min | 1 (7.1%) |
-  | hba-lib | 7 | 19.3 min | 32.2 min | 2 |
+  | project B | 274 | 0.9 min | 21.1 min | 23 (8.4%) |
+  | project C (before a move) | 888 | 2.8 min | 28.2 min | 78 (8.8%) |
+  | project D | 14 | 3.2 min | 19.0 min | 1 (7.1%) |
+  | project A | 7 | 19.3 min | 32.2 min | 2 |
 
   The sweep showed no knee to prefer instead; 20 minutes added about 30% more probes and very few extra
   reminders, because the viewer is normally up mid-session. The text classifier agreed with the transcript's
@@ -479,7 +483,7 @@ Project names below are the corpora measured, not configuration.
 - **Hand-checked sample** of 37 quiet-spell prompts: 29 were work starting or resuming, 8 were not (status
   pings, bare questions, a `/compact`, a "Disregard"). Such a prompt costs one probe, and a reminder only if
   the viewer is actually down.
-- **T2 replay:** 229 write/shell calls in hba-lib (2 hits) and 14,316 in the Helbreath-SDL corpus (26 hits),
+- **T2 replay:** 229 write/shell calls in project A (2 hits) and 14,316 in the project B corpus (26 hits),
   every hit a real write into the tool's source or the skill: 0 parser false positives in 28 hits. 52 board
   edits through the CLI or directly: 0 flagged. Check cost 0.17-0.18 ms median per call.
 - **Probe latency:** loopback stub up 1-23 ms; a live viewer up, median 14 ms; a closed port or a silent
