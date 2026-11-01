@@ -1,7 +1,7 @@
 {
   "id": "HBA-0068",
   "summary": "Upgrade the ticket system 1.4.0 -> 1.4.2 (done needs a commit link, merge-doc)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,11 +12,13 @@
   ],
   "author": "pm",
   "created": "2026-11-01T15:39:01Z",
-  "updated": "2026-11-01T15:39:01Z",
+  "updated": "2026-11-01T15:41:44Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "a8385fe"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "Requested by Ticket Master (local_d3af4ea8-20ec-4c0d-b275-3d2afa3f4150) on 2026-11-01 via cross-session message.\n\nTicket system 1.4.2 is released (tag tickets-v1.4.2), a patch with no schema or config change; skip 1.4.1. New: `done` needs a commit link (set/new/author.py refuse otherwise; validate warns on old tickets); `release.py merge-doc --base <old doc>` three-way merge for the rules doc; quieter `identify`. Upgrade by docs/UPGRADING.md sect. 9 (read 1.4.1 as 1.4.2); `--base` is the 1.4.0 rules doc from `release.py export 1.4.0`.\n\n**Done when:** release.py identify matches 1.4.2, validate passes, any skill/hook change passed a read-only review before install, the viewer runs on 18500, and Ticket Master is told the version.\n"
+  "body": "Requested by Ticket Master (local_d3af4ea8-20ec-4c0d-b275-3d2afa3f4150) on 2026-11-01 via cross-session message.\n\nTicket system 1.4.2 is released (tag tickets-v1.4.2), a patch with no schema or config change; skip 1.4.1. New: `done` needs a commit link (set/new/author.py refuse otherwise; validate warns on old tickets); `release.py merge-doc --base <old doc>` three-way merge for the rules doc; quieter `identify`. Upgrade by docs/UPGRADING.md sect. 9 (read 1.4.1 as 1.4.2); `--base` is the 1.4.0 rules doc from `release.py export 1.4.0`.\n\n**Done when:** release.py identify matches 1.4.2, validate passes, any skill/hook change passed a read-only review before install, the viewer runs on 18500, and Ticket Master is told the version.\n\n**Closed, 2026-11-01:** landed in a8385fe. Verified: release.py identify 15/15 product + 24/24 optional files match 1.4.2; validate 68 OK, no warnings; skill read-only review PASS; hooks unchanged by the release; viewer restarted, /api/health bind 127.0.0.1, /api/tickets 68 tickets, 0 problems. Ticket Master told the version.\n"
 }
