@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "ticket.schema.json",
   "title": "hba-lib ticket",
-  "description": "One ticket per file, .claude/tickets/HBA-NNNN.json. Edit with tools/tickets/tickets.py; rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags defined in tags.json, ticket links resolve).",
+  "description": "One ticket per file, .claude/tickets/<id>.json. Edit with tickets.py in the tool folder (src/tools/tickets or tools/tickets); rules in .claude/docs/tickets.md. tickets.py validate enforces this schema plus the cross-file checks a schema cannot express (file name = id, tags held by the tag store tags.json, the tag groups in config.json, ticket links resolve, no ticket links to itself, a block is listed on both tickets).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -58,6 +58,8 @@
         "open",
         "in_progress",
         "in_review",
+        "user_review",
+        "verified",
         "blocked",
         "done",
         "wont_do"
@@ -132,11 +134,45 @@
           }
         },
         "tickets": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {
+          "description": "Related tickets, untyped (before 1.4.0); read as relates-to.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "blocks": {
+          "description": "Tickets this one blocks; each lists this one in its blocked_by. Optional: writers add it as needed.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "blocked_by": {
+          "description": "Tickets that block this one; each lists this one in its blocks. Optional.",
+          "$ref": "#/$defs/ticket_ids"
+        },
+        "relates_to": {
+          "description": "Related tickets. Optional.",
+          "$ref": "#/$defs/ticket_ids"
+        }
+      }
+    },
+    "comments": {
+      "description": "Optional. Appended by tickets.py comment, oldest first; the viewer shows the newest first.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "author",
+          "at",
+          "body"
+        ],
+        "properties": {
+          "author": {
+            "$ref": "#/properties/author"
+          },
+          "at": {
+            "$ref": "#/$defs/utc_timestamp"
+          },
+          "body": {
+            "description": "GitHub-flavoured markdown.",
             "type": "string",
-            "pattern": "^HBA-[0-9]{4,}$"
+            "minLength": 1
           }
         }
       }
@@ -147,6 +183,14 @@
       "description": "ISO 8601 UTC to the second, e.g. 2026-09-29T21:40:00Z.",
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "ticket_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^HBA-[0-9]{4,}$"
+      }
     }
   }
 }
