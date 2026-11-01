@@ -1,7 +1,7 @@
 {
   "id": "HBA-0065",
   "summary": "extract-all writes outside its output folder (entry paths with .., backslash or absolute); paths not validated",
-  "status": "in_review",
+  "status": "done",
   "severity": "high",
   "owner_area": "project",
   "target_patch": "next",
@@ -13,11 +13,13 @@
   ],
   "author": "pm",
   "created": "2026-11-01T01:03:56Z",
-  "updated": "2026-11-01T03:47:10Z",
+  "updated": "2026-11-01T04:22:49Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "`hbacli extract-all` writes entries outside its output folder: it joins `out_dir / entry path` with no containment check (`projects/hba/cli/main.cpp:611` as of 2026-10-31), and the libraries accept any non-empty entry path on add. Pre-existing (the HEAD source has the same join). Found by the read-only reviewer of the hba-19-backlog native diff, 2026-10-31.\n\nVerified (Release hbacli, reviewer's scratch): an archive with entries `../esc_dotdot`, `..\\esc_backslash`, `a/../../esc_mid`, a non-ASCII `../..` variant and an absolute `C:/.../abs_escape`; `extract-all h.hba out` exit 0 and all five landed outside `out` (the absolute one at its exact path). Hba.Core/hbacs: unverified, probably the same.\n\nFix (spec sect. 6, written 2026-10-31): a valid path has non-empty '/' segments, none \".\" or \"..\", no '\\', ':' or control characters; writers refuse invalid paths on add/move; readers reject them at open (sect. 10 record validation); extract tools also check the joined, normalised output path stays inside the output folder.\n\n**Done when:** both libraries refuse invalid paths on add/move and at open, both CLIs' extract/extract-all refuse an escaping entry, selftest and xcheck cover the five cases above, and the shipping archives still open (checked on copies).\n\nSource: native-diff re-review, 2026-10-31.\n\n**Progress, 2026-10-31:** Spec sect. 6 valid paths (incl. device names with superscripts and trailing spaces); refused on add/move/save, rejected at open; extract-all stays inside the output folder and refuses links; both libraries, reviewed by Opus.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
+  "body": "`hbacli extract-all` writes entries outside its output folder: it joins `out_dir / entry path` with no containment check (`projects/hba/cli/main.cpp:611` as of 2026-10-31), and the libraries accept any non-empty entry path on add. Pre-existing (the HEAD source has the same join). Found by the read-only reviewer of the hba-19-backlog native diff, 2026-10-31.\n\nVerified (Release hbacli, reviewer's scratch): an archive with entries `../esc_dotdot`, `..\\esc_backslash`, `a/../../esc_mid`, a non-ASCII `../..` variant and an absolute `C:/.../abs_escape`; `extract-all h.hba out` exit 0 and all five landed outside `out` (the absolute one at its exact path). Hba.Core/hbacs: unverified, probably the same.\n\nFix (spec sect. 6, written 2026-10-31): a valid path has non-empty '/' segments, none \".\" or \"..\", no '\\', ':' or control characters; writers refuse invalid paths on add/move; readers reject them at open (sect. 10 record validation); extract tools also check the joined, normalised output path stays inside the output folder.\n\n**Done when:** both libraries refuse invalid paths on add/move and at open, both CLIs' extract/extract-all refuse an escaping entry, selftest and xcheck cover the five cases above, and the shipping archives still open (checked on copies).\n\nSource: native-diff re-review, 2026-10-31.\n\n**Progress, 2026-10-31:** Spec sect. 6 valid paths (incl. device names with superscripts and trailing spaces); refused on add/move/save, rejected at open; extract-all stays inside the output folder and refuses links; both libraries, reviewed by Opus.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }

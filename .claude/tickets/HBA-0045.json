@@ -1,7 +1,7 @@
 {
   "id": "HBA-0045",
   "summary": "hbacs lacks move and compact; neither CLI can ask for an explicit recompress",
-  "status": "in_review",
+  "status": "done",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "next",
@@ -13,13 +13,15 @@
   ],
   "author": "pm",
   "created": "2026-10-01T01:15:54Z",
-  "updated": "2026-11-01T03:47:08Z",
+  "updated": "2026-11-01T04:22:47Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "17cdaa1"
+    ],
     "files": [],
     "tickets": [
       "HBA-0036"
     ]
   },
-  "body": "`hbacs` has no `move`, `compact` or `extract-all` command, and neither CLI can ask for an explicit recompress (spec sect. 8, \"Unchanged entries\": the caller may ask; reachable only through the libraries, `archive::recompress_all()` and `Save(..., recompress: true)`, and implicitly through `train-dict`). So the harness exercises the path-changed re-encrypt rule and compaction only through `hbacli`, and a user cannot recompress an archive at another level from a CLI.\n\n**Done when:** hbacs has `move` and `compact` matching hbacli's, both CLIs take the same recompress option (for example `compact --recompress [--level N]`), toolkit.md documents them, and xcheck runs move, compact and recompress with both CLIs.\n\nSource: dotnet agent report on HBA-0036, 2026-09-30.\n\n**Progress, 2026-10-31:** hbacs gains move, compact, extract-all; both CLIs take `--recompress` and `--level N` on saving commands.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
+  "body": "`hbacs` has no `move`, `compact` or `extract-all` command, and neither CLI can ask for an explicit recompress (spec sect. 8, \"Unchanged entries\": the caller may ask; reachable only through the libraries, `archive::recompress_all()` and `Save(..., recompress: true)`, and implicitly through `train-dict`). So the harness exercises the path-changed re-encrypt rule and compaction only through `hbacli`, and a user cannot recompress an archive at another level from a CLI.\n\n**Done when:** hbacs has `move` and `compact` matching hbacli's, both CLIs take the same recompress option (for example `compact --recompress [--level N]`), toolkit.md documents them, and xcheck runs move, compact and recompress with both CLIs.\n\nSource: dotnet agent report on HBA-0036, 2026-09-30.\n\n**Progress, 2026-10-31:** hbacs gains move, compact, extract-all; both CLIs take `--recompress` and `--level N` on saving commands.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n\n**Closed, 2026-10-31:** landed in 17cdaa1 on hba-19-backlog. Verified: Opus read-only reviews PASS (native, C#, xcheck harness file safety); clean Rebuild Debug and Release 0 warnings / 0 errors; Hba.Core tests 137/137 both configs; hbacli selftest PASS (Debug); xcheck Debug 8391/8391, Release 8390/8390 (all measured).\n"
 }
