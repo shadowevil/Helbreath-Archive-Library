@@ -1,12 +1,10 @@
-## Ticket system 1.4.0
+## Ticket system 1.4.2
 
 ### Project
 
 **Changed**
-- Ticket system 1.3.0 -> 1.4.0 from Ticket Master (HBA-0067): new `tools/tickets/` `tickets.py`, `author.py`, `serve.py`, `app.js`, `index.html`, `style.css` (icons and `lib/` unchanged).
-- `ticket.schema.json`: status enum gains `user_review` and `verified` (our request, Ticket Master B59); typed links `links.blocks` / `blocked_by` / `relates_to`, `comments`, `$defs.ticket_ids` (kept to our `HBA-` id pattern); other enums unchanged. `validate`: 67 tickets OK, no warnings.
-- `.claude/docs/tickets.md` takes the 1.4.0 text for statuses, typed links, comments, mentions, validate checks and the localhost viewer; our project sections kept; sect. 6a item 6 notes T2 ties on `verified`.
-- The viewer binds 127.0.0.1 by default (health on 18500 answers `bind 127.0.0.1`); `--all-interfaces` opts in to the LAN.
-- `tickets` skill and the three changed hook files take the 1.4.0 text after a read-only review.
+- Ticket system 1.4.0 -> 1.4.2 from Ticket Master (HBA-0068): new `tools/tickets/tickets.py` and `author.py`; `done` now needs `--link-commit` (`set`, `new` and `author.py` refuse otherwise; `validate` warns on old tickets, none here). No schema or config change.
+- `.claude/docs/tickets.md` merged with `release.py merge-doc --base` (3 conflicts resolved keeping our project lines; takes the new "close with evidence" wording and the done-without-commit `validate` warning).
+- `tickets` skill takes the 1.4.2 text after a read-only review (PASS); hooks unchanged by the release. `release.py identify`: 15/15 product and 24/24 optional files match 1.4.2.
 
-Summary: The ticket board moves to 1.4.0 with a `verified` status, typed links and comments; nothing changes for the libraries. (2026-11-01)
+Summary: The ticket board moves to 1.4.2, which refuses `done` without a commit link; nothing changes for the libraries. (2026-11-01)

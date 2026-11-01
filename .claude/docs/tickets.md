@@ -147,7 +147,8 @@ python tools/tickets/tickets.py validate
   tickets (`links.blocks names X, but X's links.blocked_by lacks Y: run tickets.py set ...`), no ticket both
   blocking and blocked by the same one, a comment not dated before its ticket, `updated` not before `created`.
   It prints `WARNING <id>: mentions <ids> in its body or comments, which is not in the store` (a warning, not a
-  failure) for a mentioned id with no ticket. It exits 1 on any problem - run it
+  failure) for a mentioned id with no ticket, and `WARNING N done ticket(s) have no commit link (<ids>)` for done
+  tickets closed before the writers refused that. It exits 1 on any problem - run it
   after editing tickets, and before a commit that touches `.claude/tickets/`. A tag whose entry in `tags.json` is
   invalid (a bad colour, say) is reported first as the `tags.json` problem, then on each ticket carrying it as
   `<file>: tag id N: its entry in tags.json is invalid (the tags.json problem for tag N says why)` or
@@ -314,15 +315,20 @@ python tools/tickets/serve.py --foreground      run in this console, Ctrl+C to s
 - **`user_review` hands a ticket to the user** (1.4.0): set it, from any active status, when the ticket needs the
   user to look at something or decide, with a body line or a comment saying what. The viewer highlights it, so
   the user finds what waits on them. Once the user has answered, move it on (`in_progress`, `verified`, ...).
-- **Close with evidence**: `set <id> --status done --link-commit <hash>`, and add a line to the body saying
-  what verified it (the check and its result). Reviewed work is `done` only after the review passes, usually from
-  `verified`, and `done` always needs the commit link. `wont_do` needs a line saying why.
+- **Close with evidence**: `set <id> --status done --link-commit <hash>`, and add a line to the body saying what
+  verified it (the check and its result). Reviewed work is `done` only after the review passes, usually from
+  `verified`, and `done` always needs the commit link: `set`, `new` and `author.py new`/`draft` refuse status
+  `done` while `links.commits` is empty and the same command adds none (`--link-commit <hash>`, or `links.commits`
+  in `--from-json`). `import` still takes an old done ticket without one, and `validate` only warns about it.
+  `wont_do` needs a line saying why.
 - **Who writes.** The PM files and updates tickets and owns severity and `target_patch` calls on tickets the
   user filed, and anything the user must decide. A dispatched agent files and updates tickets in its own area,
   or for the work it was given, and names every id it touched in its report. `test` and any reviewer edit
   nothing: they report findings as ticket drafts and the PM files them.
 - A ticket that becomes a design question moves its reasoning to a plan or decision doc (the format question
   goes into `docs/hba/spec.md`) and links it; the ticket keeps the ask.
+<!-- project:begin rules -->
+<!-- project:end rules -->
 
 ## 5a. Exchanging issues with another project's board
 
