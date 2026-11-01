@@ -1,7 +1,7 @@
 {
   "id": "HBA-0041",
   "summary": "Hba.Core Archive.Open of a spanned set has no identity re-check or retry while a save swaps volumes",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "dotnet",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T23:34:38Z",
-  "updated": "2026-10-31T23:54:42Z",
+  "updated": "2026-11-01T03:47:07Z",
   "links": {
     "commits": [],
     "files": [],
@@ -20,5 +20,5 @@
       "HBA-0026"
     ]
   },
-  "body": "Spec sect. 8 \"Concurrency\" (since HBA-0026) says a reader opening a spanned set checks, once all volumes are open, that each name still holds the file it opened, and retries if not. `Hba.Core`'s `Archive.Open` (`OpenFrom`) does not, so a set opened while another process's spanned save swaps its volumes can fail spuriously (never misread: sect. 11 lengths and content hashes). The native `archive::open()` has the same gap (HBA-0034); `mount()` does the check.\n\n**Done when:** `Archive.Open` re-checks the volume identities after opening all of them and retries a few times before failing with a \"re-open\" message, with a test under concurrent spanned saves; Debug and Release build clean; the Workbench session is told.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid: `Archive.Open`/`OpenFrom` (`Archive.cs:975-1010`) have no identity re-check or retry. Native now does it (HBA-0034).\n"
+  "body": "Spec sect. 8 \"Concurrency\" (since HBA-0026) says a reader opening a spanned set checks, once all volumes are open, that each name still holds the file it opened, and retries if not. `Hba.Core`'s `Archive.Open` (`OpenFrom`) does not, so a set opened while another process's spanned save swaps its volumes can fail spuriously (never misread: sect. 11 lengths and content hashes). The native `archive::open()` has the same gap (HBA-0034); `mount()` does the check.\n\n**Done when:** `Archive.Open` re-checks the volume identities after opening all of them and retries a few times before failing with a \"re-open\" message, with a test under concurrent spanned saves; Debug and Release build clean; the Workbench session is told.\n\nSource: dotnet agent report on HBA-0027/0028, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid: `Archive.Open`/`OpenFrom` (`Archive.cs:975-1010`) have no identity re-check or retry. Native now does it (HBA-0034).\n\n**Progress, 2026-10-31:** Hba.Core spanned open re-checks parts and retries (5 x 50 ms): failed opens under concurrent re-save 147/10,035 -> 0/5,139 (measured).\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }

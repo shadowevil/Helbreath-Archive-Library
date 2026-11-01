@@ -1,7 +1,7 @@
 {
   "id": "HBA-0021",
   "summary": "Unknown encryption_algo/kdf_algo/flag bits accepted; hbacli and hbacs disagree on encryption_algo 0",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-10-31T23:54:41Z",
+  "updated": "2026-11-01T03:47:05Z",
   "links": {
     "commits": [],
     "files": [
@@ -22,5 +22,5 @@
       "HBA-0015"
     ]
   },
-  "body": "The header fields `encryption_algo`, `kdf_algo` and the undefined `header_flags` bits are not validated, and the two readers disagree on one case. Measured by the test agent, 2026-09-30, Release:\n- `encryption_algo` 7 on an encrypted archive: both CLIs accept it (`verify` OK).\n- `encryption_algo` 0 on an archive whose entries are encrypted: hbacli `verify` OK; hbacs `verify` fails all 30 entries with `decrypt failed ...: Value cannot be null`. The two CLIs disagree, and hbacs's message is poor.\n- `kdf_algo` 9, `header_flags` bit1 (any_entry_encrypted) toggled, other flag bits set, and a zeroed archive_uuid: accepted by both.\n\n**Done when:** the spec says which values a reader rejects (unknown algorithms, `encryption_algo` inconsistent with encrypted entries, reserved flag bits), both CLIs match it, and the xcheck harness has cases for them.\n\nSource: test agent report on the hba-09-open-tickets set, 2026-09-30.\n"
+  "body": "The header fields `encryption_algo`, `kdf_algo` and the undefined `header_flags` bits are not validated, and the two readers disagree on one case. Measured by the test agent, 2026-09-30, Release:\n- `encryption_algo` 7 on an encrypted archive: both CLIs accept it (`verify` OK).\n- `encryption_algo` 0 on an archive whose entries are encrypted: hbacli `verify` OK; hbacs `verify` fails all 30 entries with `decrypt failed ...: Value cannot be null`. The two CLIs disagree, and hbacs's message is poor.\n- `kdf_algo` 9, `header_flags` bit1 (any_entry_encrypted) toggled, other flag bits set, and a zeroed archive_uuid: accepted by both.\n\n**Done when:** the spec says which values a reader rejects (unknown algorithms, `encryption_algo` inconsistent with encrypted entries, reserved flag bits), both CLIs match it, and the xcheck harness has cases for them.\n\nSource: test agent report on the hba-09-open-tickets set, 2026-09-30.\n\n**Progress, 2026-10-31:** Spec sect. 10 header validation (encryption_algo 0/1, kdf_algo 0, header_flags bits 2-15 zero); both libraries refuse with `corrupt archive: unsupported ...`.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }

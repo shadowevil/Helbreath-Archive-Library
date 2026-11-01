@@ -1,0 +1,22 @@
+{
+  "id": "HBA-0062",
+  "summary": "Hba.Core SaveSplit: expose the minimum part size and throw a typed refusal for a too-small cap (WB-0050)",
+  "status": "in_review",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "backlog",
+  "tags": [
+    7,
+    6,
+    8
+  ],
+  "author": "pm",
+  "created": "2026-11-01T00:08:45Z",
+  "updated": "2026-11-01T03:47:10Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-10-31 via cross-session message.\n\nTheir ticket: WB-0050 (`C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\hba-workshop\\.claude\\tickets\\WB-0050.json`), low.\n\nSeen: Hba.Core `SaveSplit` refuses a too-small part cap with a plain `InvalidOperationException(\"part size N is too small to hold the archive directory\")`. The overhead (header + footer + 1 MiB parts-table reserve + trailer) is not exposed, so the Workbench can neither name the smallest workable part size nor catch the refusal except by its message text.\n\nAsked:\n1. A way to get the smallest workable part size, e.g. `long Archive.MinPartSizeBytes(ReadOnlySpan<byte> key = default)` (or the trailer length).\n2. A typed refusal, e.g. `PartSizeTooSmallException : InvalidOperationException` with `PartSizeBytes` and `MinimumBytes`.\n3. Optional: shrink the 1 MiB parts-table reserve for small archives so 1 MiB parts become savable.\n\nNot measured here yet: the actual minimum for a small archive, and whether native `split` has the same gap (parity question for the spec/toolkit doc).\n\n**Done when:** Hba.Core exposes the minimum and throws a typed refusal carrying both numbers; the reserve question is decided; hbacli/hb::hba match or the difference is recorded; hba-workbench is told the commit.\n\n**Progress, 2026-10-31:** `Archive.MinPartSizeBytes()` and `PartSizeTooSmallException`; minimum matches hbacli (901 for 7 entries, 283 for 1, measured).\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
+}

@@ -1,7 +1,7 @@
 {
   "id": "HBA-0052",
   "summary": "Shared (deduplicated) blobs: no fixture, no test, and the spec is silent on preserving them on re-save",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-10-01T02:02:49Z",
-  "updated": "2026-10-31T23:54:44Z",
+  "updated": "2026-11-01T03:47:09Z",
   "links": {
     "commits": [],
     "files": [],
@@ -19,5 +19,5 @@
       "HBA-0036"
     ]
   },
-  "body": "Spec sect. 4 lets entries share one blob. Neither writer produces a shared blob, and Hba.Core's save writes each entry's blob separately, so re-saving a deduplicated archive expands it (dotnet report; hb::hba unverified). Both savers have a \"check a shared blob once\" path in the HBA-0036 save-time check that no test reaches, because no fixture has two records sharing a blob. The spec does not say whether a writer must preserve sharing on a re-save.\n\n**Done when:** the spec states whether sharing is preserved on re-save; a hand-built fixture with two records on one blob is in `tools/xcheck/` and both CLIs read, verify and re-save it as the spec says.\n\nSource: native and dotnet agent reports, HBA-0036 follow-up, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid. `tools/xcheck/xcheck.py:131` has a duplicate-content file, but the comment at `xcheck.py:705` says a shared blob would fail two entries. No hand-built fixture with two records on one blob exists.\n"
+  "body": "Spec sect. 4 lets entries share one blob. Neither writer produces a shared blob, and Hba.Core's save writes each entry's blob separately, so re-saving a deduplicated archive expands it (dotnet report; hb::hba unverified). Both savers have a \"check a shared blob once\" path in the HBA-0036 save-time check that no test reaches, because no fixture has two records sharing a blob. The spec does not say whether a writer must preserve sharing on a re-save.\n\n**Done when:** the spec states whether sharing is preserved on re-save; a hand-built fixture with two records on one blob is in `tools/xcheck/` and both CLIs read, verify and re-save it as the spec says.\n\nSource: native and dotnet agent reports, HBA-0036 follow-up, 2026-09-30.\n\n**Audit, 2026-10-31:** still valid. `tools/xcheck/xcheck.py:131` has a duplicate-content file, but the comment at `xcheck.py:705` says a shared blob would fail two entries. No hand-built fixture with two records on one blob exists.\n\n**Progress, 2026-10-31:** Spec sect. 4: only unencrypted blobs shared; save/compact/move keep sharing and check each blob once; both libraries; xcheck `shared` section.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }

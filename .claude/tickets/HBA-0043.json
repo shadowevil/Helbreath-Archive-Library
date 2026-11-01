@@ -1,7 +1,7 @@
 {
   "id": "HBA-0043",
   "summary": "hbacli split --part-size: misleading errors for non-numeric and negative values; finish-save human output differs between CLIs",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-10-01T00:07:22Z",
-  "updated": "2026-10-31T23:54:43Z",
+  "updated": "2026-11-01T03:47:08Z",
   "links": {
     "commits": [],
     "files": [],
@@ -21,5 +21,5 @@
       "HBA-0028"
     ]
   },
-  "body": "`hbacli split --part-size` accepts bad values with misleading text: `abc` gives `error: invalid stoull argument`, and `-5` wraps and gives `--part-size 18446744073709551611 is larger than the most a set can record`. `hbacs` answers both with `split needs --part-size <bytes> (0 writes a single file)`. Both exit 1 and change nothing (test agent, f5e54d6, 2026-09-30). Related, same report: the human-readable `finish-save` output differs between the CLIs (hbacli prints `finished <path>: N file(s) swapped, M removed` then `swapped <file>` lines; hbacs prints `swapped X.tmp -> X` lines); the JSON is identical and the toolkit doc does not specify the human form.\n\n**Done when:** hbacli rejects non-numeric and negative `--part-size` values with a message like hbacs's, the human `finish-save` output is the same in both CLIs (or toolkit.md says they differ), and the harness asserts both.\n\nSource: test agent report on HBA-0027/0028, 2026-09-30.\n"
+  "body": "`hbacli split --part-size` accepts bad values with misleading text: `abc` gives `error: invalid stoull argument`, and `-5` wraps and gives `--part-size 18446744073709551611 is larger than the most a set can record`. `hbacs` answers both with `split needs --part-size <bytes> (0 writes a single file)`. Both exit 1 and change nothing (test agent, f5e54d6, 2026-09-30). Related, same report: the human-readable `finish-save` output differs between the CLIs (hbacli prints `finished <path>: N file(s) swapped, M removed` then `swapped <file>` lines; hbacs prints `swapped X.tmp -> X` lines); the JSON is identical and the toolkit doc does not specify the human form.\n\n**Done when:** hbacli rejects non-numeric and negative `--part-size` values with a message like hbacs's, the human `finish-save` output is the same in both CLIs (or toolkit.md says they differ), and the harness asserts both.\n\nSource: test agent report on HBA-0027/0028, 2026-09-30.\n\n**Progress, 2026-10-31:** `split --part-size` / `--capacity` reject bad values with `invalid --part-size '<value>': expected a number of bytes`.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }

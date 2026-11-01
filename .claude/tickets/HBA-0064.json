@@ -1,0 +1,22 @@
+{
+  "id": "HBA-0064",
+  "summary": "Hba.Core SaveSplit allocates ~1.2 KB transient garbage per copied entry (WB-0052)",
+  "status": "in_review",
+  "severity": "low",
+  "owner_area": "dotnet",
+  "target_patch": "backlog",
+  "tags": [
+    7,
+    6,
+    11
+  ],
+  "author": "pm",
+  "created": "2026-11-01T00:21:32Z",
+  "updated": "2026-11-01T03:47:10Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-10-31 via cross-session message.\n\nTheir ticket: WB-0052 (`C:\\Users\\ShadowEvil\\source\\Helbreath-SDL\\hba-workshop\\.claude\\tickets\\WB-0052.json`), low.\n\nSeen (their measurement, Release, window-free): `SaveSplit` of an archive with one edit allocates about 1.2 KB of transient garbage per entry, including the unchanged entries it only copies. Time is linear and nothing is retained.\n\n| entries | transient allocation (theirs, measured) |\n|---|---|\n| 25k | 32 MB |\n| 250k | 301 MB |\n| 500k | 606 MB (working set +369 MB) |\n\nAsked: where the per-entry transient allocations in the copy path come from, and whether unchanged blobs can stream through a fixed buffer. Their target is about 25k entries, so this is headroom, not a blocker.\n\nNot measured here yet: our own allocation profile of `Save`/`SaveSplit`; whether plain `Save` has the same cost; the native writer's equivalent.\n\n**Done when:** the per-entry allocation sources are named; the copy path streams unchanged blobs through a reused buffer (or the reason it cannot is recorded); before/after allocation per entry measured in Debug and Release on a large synthetic archive; hba-workbench told the commit.\n\n**Progress, 2026-10-31:** Save path ~1.1 KB -> 260 B per entry; save 1391 -> 998 ms at 250k entries, Release (measured).\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
+}

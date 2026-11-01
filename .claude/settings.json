@@ -31,6 +31,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -S \"$CLAUDE_PROJECT_DIR/.claude/hooks/project/shell_guard.py\" || exit 0",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

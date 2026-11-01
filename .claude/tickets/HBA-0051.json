@@ -1,7 +1,7 @@
 {
   "id": "HBA-0051",
   "summary": "A save overwrites and removes .tmp files left by an earlier interrupted save",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,7 +12,7 @@
   ],
   "author": "pm",
   "created": "2026-10-01T02:02:48Z",
-  "updated": "2026-10-31T23:54:44Z",
+  "updated": "2026-11-01T03:47:09Z",
   "links": {
     "commits": [],
     "files": [],
@@ -21,5 +21,5 @@
       "HBA-0036"
     ]
   },
-  "body": "A new save writes `<file>.tmp` over any `.tmp` already standing next to the archive, and a refused or failed save removes its `.tmp` files. If those `.tmp` files were the candidates of an earlier interrupted save (spec sect. 8, \"Finishing an interrupted save\"), the material `finish-save` needs is destroyed. Seen in Hba.Core (dotnet report, 2026-09-30: \"A new save overwrites and removes an earlier interrupted save's `<archive>.tmp`\"); hb::hba is unverified. In practice a mixed set refuses to open, so a save cannot start from it; the exposure is an interrupted save whose current set still opens (no file swapped yet, or all swapped), where the `.tmp` are stale anyway. Not known: whether any reachable case loses data.\n\n**Done when:** the spec says what a save does when `.tmp` candidates stand (refuse, or overwrite because they are provably stale), both writers do that, and the harness's finish section covers it.\n\nSource: dotnet agent report, HBA-0036 follow-up, 2026-09-30.\n"
+  "body": "A new save writes `<file>.tmp` over any `.tmp` already standing next to the archive, and a refused or failed save removes its `.tmp` files. If those `.tmp` files were the candidates of an earlier interrupted save (spec sect. 8, \"Finishing an interrupted save\"), the material `finish-save` needs is destroyed. Seen in Hba.Core (dotnet report, 2026-09-30: \"A new save overwrites and removes an earlier interrupted save's `<archive>.tmp`\"); hb::hba is unverified. In practice a mixed set refuses to open, so a save cannot start from it; the exposure is an interrupted save whose current set still opens (no file swapped yet, or all swapped), where the `.tmp` are stale anyway. Not known: whether any reachable case loses data.\n\n**Done when:** the spec says what a save does when `.tmp` candidates stand (refuse, or overwrite because they are provably stale), both writers do that, and the harness's finish section covers it.\n\nSource: dotnet agent report, HBA-0036 follow-up, 2026-09-30.\n\n**Progress, 2026-10-31:** Spec sect. 8 standing .tmp: folder scan (gaps covered), check before any copy/encode, verify-first on own set; message in sidecar-number order; both libraries. Follow-up for cleanup past a gap: HBA-0066.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }

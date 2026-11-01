@@ -24,14 +24,27 @@ fails on any disagreement between them, or between either one and the expected c
            still read back exactly (guards the readers against drift)
   selftest hbacli selftest (Debug builds only; Release has no selftest)
   real     optional (--real): real archives, copied to scratch first, read by both CLIs
+  rules    hand-built archives (tools/xcheck/forge.py, resealed with the pure-Python XXH3 in
+           xxh3.py): header and record validation, entry paths, add/move path refusals (spec
+           sect. 6, 10, HBA-0018/0021/0065)
+  zstdframe  a zstd frame with no declared content size: read when raw_size is exact, refused
+           with "zstd decode failed" when it is off by one (HBA-0031)
+  shared   two records sharing one blob: read, kept by compact and move (HBA-0052)
+  standing a standing ".tmp" beside a save (HBA-0051)
+  cap      a set that records part_size_bytes 0 (HBA-0042); the minimum part size both CLIs
+           report (HBA-0062); the largest volume in split and stats
+  wrongkey every command on both CLIs refuses a wrong key with "wrong key for <archive>"
+  cross    each CLI reads what the other wrote after compact --recompress --level 3 and split
+  late     a standing p4.tmp past a gap (no p3) refuses a save needing >= 4 sidecars; the device
+           names "CON .txt" and "nul .x" are invalid paths (spec sect. 6, 8)
 
-Not covered (HBA-0023): entry-level lies under a valid trailer hash (a forged stored_size
-or raw_size) need xxh3-128, which Python's standard library lacks; the C++ Debug selftest
-covers them for hbacli, and hbacs has no equivalent.
+Entry-level lies under a valid trailer hash (a forged stored_size or raw_size, paths, flags)
+are built by forge.py, which reseals the trailer with XXH3-128 (HBA-0023 gap closed).
 
 Usage:
   python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba> ...]
-                                [--only matrix,mutate,damage,keys,spanned,finish,golden,selftest,real]
+                                [--only matrix,mutate,damage,keys,spanned,finish,golden,selftest,real,
+                                        rules,zstdframe,shared,standing,cap,wrongkey,cross]
                                 [--hbacli <exe>] [--hbacs <exe>] [--keep]
                                 [--scratch <dir>] [--verbose]
   python tools/xcheck/xcheck.py --regen-golden [--regen-all] [--config Release]
@@ -47,11 +60,15 @@ import hashlib
 import json
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import forge  # noqa: E402  (hand-built archives, tools/xcheck/forge.py)
 
 REPO = Path(__file__).resolve().parents[2]
 GOLDEN = REPO / "tools" / "xcheck" / "golden"
@@ -71,17 +88,18 @@ VARIANTS = [
     ("enc-dict", True, True),
 ]
 GOLDEN_VARIANTS = ["clear", "dict", "enc", "spanned"]
-SECTIONS = ["matrix", "mutate", "damage", "keys", "spanned", "finish", "golden", "selftest", "real"]
+SECTIONS = ["matrix", "mutate", "damage", "keys", "spanned", "finish", "golden", "selftest", "real",
+            "rules", "zstdframe", "shared", "standing", "cap", "wrongkey", "cross", "late"]
 
-# Spanned sets. Both writers reserve 1 MiB of the primary for the parts table, so a cap must
-# exceed about 1 MiB plus the directory; the primary's data budget is what is left, and every
-# sidecar holds up to the cap. At SPAN_PART the budget is about 250 KB, room for a trained
-# dictionary (about 110 KB) in the directory: the spanned sections add three incompressible
-# 600 KB entries (make_span_extra) to get two sidecars, and at SPAN_PART_OTHER the same set
-# needs one. The golden spanned archives use the plain inputs (about 34 KB of data) at
-# GOLDEN_SPAN_PART, whose budget of about 10 KB leaves one small sidecar.
-SPAN_PART = 1310720
-SPAN_PART_OTHER = 2097152
+# Spanned sets. A save reserves exactly the room the directory needs in the primary (HBA-0062), so
+# a cap only has to hold the directory plus one blob. The spanned sections add three incompressible
+# 600 KB entries (make_span_extra) to about 250 KB of other data: at SPAN_PART (1.1 MB) each big
+# entry fills a volume of its own (primary plus 2-3 sidecars, room for a trained dictionary in the
+# directory); at SPAN_PART_OTHER two fit in a volume and the set needs one sidecar. The golden
+# spanned archives use the plain inputs (about 34 KB of data) at GOLDEN_SPAN_PART, which leaves
+# one small sidecar.
+SPAN_PART = 1100000
+SPAN_PART_OTHER = 1700000
 GOLDEN_SPAN_PART = 1064960
 
 # Words an error about a damaged file must contain one of (it names the damage, not a crash).
@@ -300,6 +318,12 @@ class Cli:
             return rc, None, (err or out)
 
 
+def extended(path):
+    """`path` in the Windows extended-length form (no MAX_PATH limit); unchanged elsewhere."""
+    text = os.path.abspath(str(path))
+    return "\\\\?\\" + text if os.name == "nt" and not text.startswith("\\\\?\\") else text
+
+
 class Scratch:
     """A folder this run creates under working/.claude-working/ and removes at the end."""
 
@@ -334,12 +358,14 @@ class Scratch:
         if not (self.root / SCRATCH_MARKER).is_file():
             print("xcheck: %s has no scratch marker; left in place" % self.root)
             return
-        for folder, dirs, files in os.walk(self.root, topdown=False):
+        # The extended-length form, so a deep entry path extracted below the scratch can be removed.
+        root = extended(self.root)
+        for folder, dirs, files in os.walk(root, topdown=False):
             for name in files:
                 os.remove(os.path.join(folder, name))
             for name in dirs:
                 os.rmdir(os.path.join(folder, name))
-        os.rmdir(self.root)
+        os.rmdir(root)
 
 
 def tool_paths(config):
@@ -1046,6 +1072,9 @@ def run_finish(report, clis, scratch, files, inputs):
             partial = make_mixed(scratch, old, new)
             tmp = Path(str(sidecar(partial, 1)) + ".tmp")
             os.replace(tmp, sidecar(partial, 1))
+            report.check("%s: the half-swapped fixture still has .tmp files waiting" % label,
+                         any(p.name.endswith(".tmp") for p in partial.parent.iterdir()),
+                         "sidecars in the new set: %d" % len(sidecars_of(new)))
             rc, doc, err = finish_json(report, label + " re-run", finisher, partial)
             report.check("%s: an interrupted finish-save completes on a re-run" % label,
                          rc == 0 and doc.get("finished") is True and file_hashes(partial.parent) == new_hashes,
@@ -1184,6 +1213,622 @@ def regen_golden(clis, scratch, regen_all):
     print("wrote %s" % manifest_path.relative_to(REPO))
 
 
+# --- backlog wave: hand-built archives and the new spec rules (HBA-0018 .. HBA-0065) ----------
+
+
+def refuse(report, name, tool, args, key=None, must=()):
+    """`tool` must exit 1 and print every string of `must` (case-sensitive) in its output."""
+    rc, out, err = tool.run(*args, key=key)
+    text = err + "\n" + out
+    report.check(name, rc == 1 and all(m in text for m in must),
+                 "exit %d, missing %s, got: %s" % (rc, [m for m in must if m not in text], err or out))
+    return rc, out, err
+
+
+def put_forged(scratch, section, data):
+    target = scratch.set_dir(section)
+    target.write_bytes(bytes(data))
+    return target
+
+
+def fresh_copy(scratch, section, source):
+    target = scratch.set_dir(section)
+    copy_set(source, target)
+    return target
+
+
+def make_archive(report, label, writer, scratch, files, section, encrypted=False, key=None, trained=False):
+    archive = scratch.set_dir(section)
+    if not build(report, label, writer, archive, write_inputs(scratch, files), encrypted, trained, key):
+        return None
+    return archive
+
+
+def largest_file(primary):
+    return max(p.stat().st_size for p in [primary] + sidecars_of(primary))
+
+
+def tree_hashes(root):
+    """{relative path: sha256} of every file below `root` (extended-length paths: deep trees)."""
+    base = extended(root)
+    found = {}
+    for folder, _, names in os.walk(base):
+        for name in names:
+            full = os.path.join(folder, name)
+            with open(full, "rb") as handle:
+                found[full[len(base) + 1:].replace("\\", "/")] = sha256(handle.read())
+    return found
+
+
+def rules_files():
+    """A small archive for hand-built cases: two compressible entries, two stored raw."""
+    rnd = random.Random(5150)
+    return {"a/one.txt": b"first compressible entry of the rules base\n" * 40,
+            "a/two.bin": rnd.randbytes(400),
+            "b/three.txt": b"third entry, also text, a little different\n" * 33,
+            "b/four.bin": rnd.randbytes(257)}
+
+
+def or_flags(f, i, bits):
+    f.set_rec(f.recs[i], "entry_flags", f.get_rec(f.recs[i], "entry_flags") | bits)
+
+
+BAD_PATHS = ["../x", "a/../../x", "C:/x", "a\\b", "a./x", "a/aux.txt", "COM\u00b9",
+             "/x", "a//b", "a/./b", "x ", "con", "a/LPT\u00b2.txt", "a/b\x01c"]
+DEEP_PATH = "/".join("seg%02d_%s" % (i, "x" * 18) for i in range(9)) + "/leaf.txt"
+UNICODE_PATH = "\u00fcn\u00ef/\u65e5\u672c\u8a9e/stra\u00dfe.txt"
+VALID_PATHS = [DEEP_PATH, UNICODE_PATH, "res/aux1.txt", "res/COM10", "res/a.b.c", "res/con_x.txt"]
+
+
+def run_rules(report, clis, scratch):
+    report.begin("rules")
+    key_dir = scratch.new_dir("keys")
+    files = rules_files()
+    later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    later.write_bytes(LATER_DATA)
+    for writer in clis:
+        label = "%s/rules" % writer.name
+        base = make_archive(report, label, writer, scratch, files, "rules-base")
+        if base is None:
+            continue
+        raw = base.read_bytes()
+        report.check("%s: forge rebuild is byte-identical to the archive" % label,
+                     forge.Forge(raw).to_bytes() == raw)
+
+        # 1. Header validation (spec sect. 10).
+        def set_flags(f, bits):
+            f.set_head("header_flags", f.get_head("header_flags") | bits)
+
+        header_cases = [
+            ("encryption_algo 2", lambda f: f.set_head("encryption_algo", 2), ["unsupported encryption_algo 2"]),
+            ("encryption_algo 7", lambda f: f.set_head("encryption_algo", 7), ["unsupported encryption_algo 7"]),
+            ("kdf_algo 1", lambda f: f.set_head("kdf_algo", 1), ["unsupported kdf_algo 1"]),
+            ("header_flags bit 5", lambda f: set_flags(f, 0x20), []),
+            ("header_flags bit 15", lambda f: set_flags(f, 0x8000), []),
+        ]
+        for what, change, extra in header_cases:
+            f = forge.Forge(raw)
+            change(f)
+            target = put_forged(scratch, "rules-header", f.to_bytes())
+            for reader in clis:
+                for command in ("verify", "list"):
+                    refuse(report, "%s: header %s: %s %s refuses" % (label, what, reader.name, command),
+                           reader, [command, target], must=["corrupt archive: "] + extra)
+
+        # 1b. An empty encrypted archive opens (header bit1 set, no entries).
+        key = scratch.unique(key_dir, ".key")
+        enc_ok = report.check("%s: genkey" % label, writer.run("genkey", key)[0] == 0)
+        empties = []
+        if enc_ok:
+            made = scratch.set_dir("rules-empty")
+            if report.check("%s: create --encrypt (empty)" % label,
+                            writer.run("create", made, "--encrypt", key=key)[0] == 0):
+                empties.append(("created empty encrypted", made))
+            plain = scratch.set_dir("rules-empty")
+            if writer.run("create", plain)[0] == 0:
+                f = forge.Forge(plain.read_bytes())
+                set_flags(f, 0x2)
+                f.set_head("encryption_algo", 1)
+                empties.append(("forged empty encrypted", put_forged(scratch, "rules-empty", f.to_bytes())))
+        for what, target in empties:
+            stats = {}
+            for reader in clis:
+                rc, rows, err = reader.json("list", target, key=key)
+                report.check("%s: %s: %s lists no entries" % (label, what, reader.name),
+                             rc == 0 and rows == [], "exit %d, %s, %s" % (rc, rows, err))
+                rc, doc, err = reader.json("verify", target, key=key)
+                report.check("%s: %s: %s verify" % (label, what, reader.name),
+                             rc == 0 and isinstance(doc, dict) and doc.get("ok") is True, "exit %d, %s, %s" % (rc, doc, err))
+                rc, doc, err = reader.json("stats", target, key=key)
+                stats[reader.name] = doc
+                report.check("%s: %s: %s stats" % (label, what, reader.name), rc == 0 and doc is not None, err)
+            report.check("%s: %s: stats agree" % (label, what), stats[clis[0].name] == stats[clis[1].name],
+                         "%s vs %s" % (stats[clis[0].name], stats[clis[1].name]))
+
+        # 2. Record validation (spec sect. 10).
+        f0 = forge.Forge(raw)
+        raw_i = f0.index_of("a/two.bin")
+        report.check("%s: a/two.bin is stored raw" % label, f0.get_rec(f0.recs[raw_i], "entry_flags") & 1 == 0)
+        record_cases = [
+            ("path slice outside the path blob",
+             lambda f: f.set_rec(f.recs[0], "path_offset", f.get_head("pathblob_size") + 4)),
+            ("path slice crosses the end of the path blob",
+             lambda f: f.set_rec(f.recs[-1], "path_offset", f.get_head("pathblob_size") - 1)),
+            ("meta_offset nonzero with meta_size 0", lambda f: f.set_rec(f.recs[0], "meta_offset", 16)),
+            ("meta slice outside the meta region", lambda f: f.set_rec(f.recs[0], "meta_size", 12)),
+            ("entry_flags bit 6", lambda f: or_flags(f, 0, 0x40)),
+            ("entry_flags bit 15", lambda f: or_flags(f, 0, 0x8000)),
+            ("reserved nonzero", lambda f: f.set_rec(f.recs[0], "reserved", 1)),
+            ("encrypted record on an unencrypted archive", lambda f: or_flags(f, 0, 0x2)),
+            ("raw blob stored_size = raw_size + 1",
+             lambda f: f.set_rec(f.recs[raw_i], "stored_size", f.get_rec(f.recs[raw_i], "stored_size") + 1)),
+            ("raw blob stored_size = raw_size - 1",
+             lambda f: f.set_rec(f.recs[raw_i], "stored_size", f.get_rec(f.recs[raw_i], "stored_size") - 1)),
+        ]
+        for what, change in record_cases:
+            f = forge.Forge(raw)
+            change(f)
+            target = put_forged(scratch, "rules-record", f.to_bytes())
+            for reader in clis:
+                for command in ("verify", "list"):
+                    refuse(report, "%s: record %s: %s %s refuses" % (label, what, reader.name, command),
+                           reader, [command, target], must=["corrupt archive: "])
+        if enc_ok:
+            enc_base = make_archive(report, label + " enc", writer, scratch, files, "rules-base", True, key)
+            if enc_base is not None:
+                enc_raw = enc_base.read_bytes()
+                report.check("%s: forge rebuild of an encrypted archive is byte-identical" % label,
+                             forge.Forge(enc_raw).to_bytes() == enc_raw)
+                enc_cases = [
+                    ("encrypted record, header_flags bit1 clear",
+                     lambda f: f.set_head("header_flags", f.get_head("header_flags") & ~0x2)),
+                    ("encrypted record, encryption_algo 0", lambda f: f.set_head("encryption_algo", 0)),
+                ]
+                for what, change in enc_cases:
+                    f = forge.Forge(enc_raw)
+                    change(f)
+                    target = put_forged(scratch, "rules-record", f.to_bytes())
+                    for reader in clis:
+                        for command in ("verify", "list"):
+                            refuse(report, "%s: record %s: %s %s refuses" % (label, what, reader.name, command),
+                                   reader, [command, target], key=key, must=["corrupt archive: "])
+
+        # 3. Entry paths (spec sect. 6): refused at open, refused by add and move, valid ones work.
+        for bad in BAD_PATHS:
+            f = forge.Forge(raw)
+            f.paths[0] = bad.encode("utf-8")
+            target = put_forged(scratch, "rules-path", f.to_bytes(relayout=True))
+            for reader in clis:
+                for command in ("verify", "list"):
+                    refuse(report, "%s: stored path %s: %s %s refuses" % (label, ascii(bad), reader.name, command),
+                           reader, [command, target], must=["corrupt archive: "])
+        for tool in clis:
+            work = fresh_copy(scratch, "rules-add", base)
+            before = file_hashes(work.parent)
+            for bad in BAD_PATHS:
+                refuse(report, "%s: %s add of %s is refused" % (label, tool.name, ascii(bad)),
+                       tool, ["add", work, bad, later, "--type", "data"], must=["invalid entry path"])
+            for target_prefix in ("../zz", "b\\c"):
+                refuse(report, "%s: %s move to %s is refused" % (label, tool.name, ascii(target_prefix)),
+                       tool, ["move", work, "a", target_prefix], must=["invalid entry path"])
+            report.check("%s: %s refused paths changed nothing" % (label, tool.name), file_hashes(work.parent) == before)
+
+        valid = {path: ("valid path entry %d\n" % i).encode("ascii") * 20 for i, path in enumerate(VALID_PATHS)}
+        valid["a/one.txt"] = files["a/one.txt"]
+        arch = make_archive(report, label + " valid paths", writer, scratch, valid, "rules-valid")
+        if arch is not None:
+            read_both(report, label + " valid paths", arch, valid, None, clis, scratch)
+            want = {p: sha256(d) for p, d in valid.items()}
+            trees = {}
+            for reader in clis:
+                out_dir = scratch.unique(scratch.new_dir("out"), "")
+                rc, out, err = reader.run("extract-all", arch, out_dir)
+                report.check("%s: %s extract-all of the valid-path archive" % (label, reader.name), rc == 0, err or out)
+                trees[reader.name] = tree_hashes(out_dir) if rc == 0 else None
+            report.check("%s: both CLIs extract-all the same tree" % label,
+                         trees[clis[0].name] == trees[clis[1].name],
+                         "only in one: %s" % sorted(set(trees[clis[0].name] or {}) ^ set(trees[clis[1].name] or {}))[:4])
+            report.check("%s: the extracted tree matches the entries" % label, trees[clis[0].name] == want,
+                         "missing %s" % sorted(set(want) - set(trees[clis[0].name] or {}))[:4])
+
+
+def raw_zstd_frame(payload):
+    """One zstd frame with no declared content size: magic, frame header descriptor 0 (no
+    content size, no checksum, not single-segment), window descriptor 0x38 (128 KiB), then one
+    last raw block (RFC 8878 sect. 3.1.1)."""
+    assert len(payload) < 1 << 17
+    return b"\x28\xb5\x2f\xfd" + b"\x00\x38" + (1 | (len(payload) << 3)).to_bytes(3, "little") + payload
+
+
+def run_zstdframe(report, clis, scratch):
+    report.begin("zstdframe")
+    payload = (b"zstd raw block frame without a declared content size. " * 8)[:300]
+    frame = raw_zstd_frame(payload)
+    rnd = random.Random(612)
+    files = {"z/a.bin": rnd.randbytes(600), "z/b.txt": b"neighbour entry\n" * 30}
+    for writer in clis:
+        label = "%s/zstdframe" % writer.name
+        base = make_archive(report, label, writer, scratch, files, "zstd-base")
+        if base is None:
+            continue
+        raw = base.read_bytes()
+        for what, raw_size in (("raw_size exact", len(payload)), ("raw_size + 1", len(payload) + 1),
+                               ("raw_size - 1", len(payload) - 1)):
+            f = forge.Forge(raw)
+            i = f.index_of("z/a.bin")
+            rec = f.recs[i]
+            if f.get_rec(rec, "stored_size") < len(frame) or f.get_rec(rec, "entry_flags") & 1:
+                report.check("%s: z/a.bin is a raw blob big enough for the frame" % label, False)
+                break
+            f.patch_data(f.get_rec(rec, "data_offset"), frame)
+            f.set_rec(rec, "stored_size", len(frame))
+            f.set_rec(rec, "raw_size", raw_size)
+            f.set_rec(rec, "entry_flags", 0x1)
+            f.set_rec(rec, "content_hash", forge.h128(payload))
+            target = put_forged(scratch, "zstd-frame", f.to_bytes())
+            for reader in clis:
+                name = "%s: %s with a frameless-size zstd blob, %s" % (label, reader.name, what)
+                out_file = scratch.unique(scratch.new_dir("out"), ".bin")
+                if raw_size == len(payload):
+                    rc, doc, err = reader.json("verify", target)
+                    report.check(name + ": verify", rc == 0 and isinstance(doc, dict) and doc.get("ok") is True,
+                                 "exit %d, %s, %s" % (rc, doc, err))
+                    rc, rows, err = reader.json("list", target)
+                    sizes = {r.get("path"): r.get("raw") for r in rows} if isinstance(rows, list) else {}
+                    report.check(name + ": list", rc == 0 and sizes.get("z/a.bin") == len(payload), "%s %s" % (rc, sizes))
+                    rc, out, err = reader.run("extract", target, "z/a.bin", out_file)
+                    report.check(name + ": extract", rc == 0 and out_file.is_file()
+                                 and out_file.read_bytes() == payload, err or out)
+                else:
+                    refuse(report, name + ": extract refuses", reader, ["extract", target, "z/a.bin", out_file],
+                           must=["zstd decode failed"])
+                    report.check(name + ": extract wrote nothing", not out_file.exists())
+                    rc, out, err = reader.run("verify", target)
+                    report.check(name + ": verify fails and names the entry", rc == 1 and "z/a.bin" in (err + out),
+                                 "exit %d, %s" % (rc, err or out))
+
+
+def run_shared(report, clis, scratch):
+    report.begin("shared")
+    rnd = random.Random(52)
+    words = ["alpha", "beta", "gamma", "delta", "sprite", "tile", "map", "npc"]
+    text_a = " ".join(rnd.choice(words) for _ in range(600)).encode("ascii")
+    text_b = " ".join(rnd.choice(words) for _ in range(600)).encode("ascii")
+    files = {"s/a.txt": text_a, "s/b.txt": text_b, "s/c.bin": rnd.randbytes(500)}
+    for writer in clis:
+        label = "%s/shared" % writer.name
+        base = make_archive(report, label, writer, scratch, files, "shared-base")
+        if base is None:
+            continue
+        f = forge.Forge(base.read_bytes())
+        ia, ib = f.index_of("s/a.txt"), f.index_of("s/b.txt")
+        for field in ("content_hash", "data_offset", "stored_size", "raw_size", "entry_flags", "nonce", "type"):
+            f.set_rec(f.recs[ib], field, f.get_rec(f.recs[ia], field))
+        shared = put_forged(scratch, "shared-set", f.to_bytes())
+        size0 = shared.stat().st_size
+        model = dict(files)
+        model["s/b.txt"] = text_a
+        rows = {p: o for p, o, _, _ in parse_index(shared.read_bytes())}
+        report.check("%s: the forged archive shares one blob" % label, rows["s/a.txt"] == rows["s/b.txt"])
+        read_both(report, label + " as forged", shared, model, None, clis, scratch)
+        for tool in clis:
+            for op in ("compact", "move"):
+                work = fresh_copy(scratch, "shared-work", shared)
+                rc, out, err = tool.run(*(["compact", work] if op == "compact" else ["move", work, "s", "t"]))
+                step = "%s %s" % (tool.name, op)
+                if not report.check("%s: %s succeeds" % (label, step), rc == 0, err or out):
+                    continue
+                after = model if op == "compact" else {("t" + p[1:]): d for p, d in model.items()}
+                read_both(report, "%s after %s" % (label, step), work, after, None, clis, scratch)
+                offsets = {p: o for p, o, _, _ in parse_index(work.read_bytes())}
+                pa, pb = ("s/a.txt", "s/b.txt") if op == "compact" else ("t/a.txt", "t/b.txt")
+                report.check("%s: after %s the two records still share one blob" % (label, step),
+                             offsets.get(pa) is not None and offsets.get(pa) == offsets.get(pb), str(offsets))
+                report.check("%s: after %s the file is not larger (%d -> %d)"
+                             % (label, step, size0, work.stat().st_size), work.stat().st_size <= size0)
+
+
+def run_standing(report, clis, scratch):
+    report.begin("standing")
+    files = rules_files()
+    base = make_archive(report, "standing", clis[0], scratch, files, "standing-base")
+    if base is None:
+        return
+    later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    later.write_bytes(LATER_DATA)
+    rows = {p: (o, s, fl) for p, o, s, fl in parse_index(base.read_bytes())}
+    victim = rows["a/one.txt"]
+    for tool in clis:
+        label = "standing/%s" % tool.name
+        # A ".tmp" beside a set that verifies is stale: the save succeeds and removes it.
+        for op, args in (("move", ["move", None, "a", "z"]), ("compact", ["compact", None]),
+                         ("add", ["add", None, LATER_PATH, later, "--type", "data"])):
+            work = fresh_copy(scratch, "standing-work", base)
+            tmp = Path(str(work) + ".tmp")
+            tmp.write_bytes(b"stale tmp of a killed save\n" * 5)
+            rc, out, err = tool.run(*[work if a is None else a for a in args])
+            report.check("%s: %s over a standing .tmp beside a verifying archive succeeds" % (label, op),
+                         rc == 0, err or out)
+            report.check("%s: %s removed the standing .tmp" % (label, op), not tmp.exists())
+            model = dict(files)
+            if op == "move":
+                model = {("z" + p[1:]) if p.startswith("a/") else p: d for p, d in model.items()}
+            elif op == "add":
+                model[LATER_PATH] = LATER_DATA
+            read_both(report, "%s after %s over .tmp" % (label, op), work, model, None, clis, scratch)
+        # Beside an archive with a corrupt blob the save is refused and nothing changes.
+        for op, args in (("move", ["move", None, "a", "z"]), ("compact", ["compact", None]),
+                         ("add", ["add", None, LATER_PATH, later, "--type", "data"])):
+            work = fresh_copy(scratch, "standing-work", base)
+            flip_in_file(work, victim[0] + victim[1] // 2)
+            tmp = Path(str(work) + ".tmp")
+            tmp.write_bytes(b"maybe the material of an interrupted save\n" * 5)
+            before = file_hashes(work.parent)
+            refuse(report, "%s: %s beside a corrupt archive and a .tmp is refused" % (label, op), tool,
+                   [work if a is None else a for a in args],
+                   must=["interrupted save files present", ".tmp", "finish-save"])
+            report.check("%s: that %s changed no file" % (label, op), file_hashes(work.parent) == before,
+                         str(sorted(file_hashes(work.parent))))
+
+
+def run_cap(report, clis, scratch):
+    report.begin("cap")
+    files = rules_files()
+    files.update(make_span_extra())
+    later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    later.write_bytes(LATER_DATA)
+    refusal = "the set records no cap (part_size_bytes 0); give an explicit cap or ask for a single file"
+    for writer in clis:
+        label = "%s/cap" % writer.name
+        base = make_archive(report, label, writer, scratch, files, "cap-base")
+        if base is None or not split(report, label, writer, base, SPAN_PART):
+            continue
+        check_spanned(report, label + " fixture", base, SPAN_PART)
+
+        # Cap 0 (HBA-0042): reads normally, a plain save refuses, an explicit cap or one file works.
+        zero = scratch.set_dir("cap-zero")
+        copy_set(base, zero)
+        zero.write_bytes(forge.set_part_size(base.read_bytes(), 0))
+        table = parts_table(zero.read_bytes())
+        report.check("%s: the patched parts table records part_size_bytes 0" % label,
+                     table is not None and table[0] == 0, str(table))
+        read_both(report, label + " cap 0", zero, files, None, clis, scratch, full=False)
+        for tool in clis:
+            work = fresh_copy(scratch, "cap-zero-work", zero)
+            before = file_hashes(work.parent)
+            for op, args in (("move", ["move", work, "a", "z"]), ("compact", ["compact", work]),
+                             ("add", ["add", work, LATER_PATH, later, "--type", "data"])):
+                refuse(report, "%s: %s %s of a cap-0 set is refused" % (label, tool.name, op), tool, args,
+                       must=[refusal])
+            report.check("%s: %s refused cap-0 saves changed nothing" % (label, tool.name),
+                         file_hashes(work.parent) == before)
+            work = fresh_copy(scratch, "cap-zero-work", zero)
+            if split(report, label + " cap 0", tool, work, SPAN_PART):
+                check_spanned(report, "%s %s split of a cap-0 set" % (label, tool.name), work, SPAN_PART)
+                read_both(report, "%s %s split of a cap-0 set" % (label, tool.name), work, files, None, clis,
+                          scratch, full=False)
+            work = fresh_copy(scratch, "cap-zero-work", zero)
+            if split(report, label + " cap 0", tool, work, 0):
+                report.check("%s: %s split --part-size 0 of a cap-0 set gives one file" % (label, tool.name),
+                             parts_table(work.read_bytes()) is None and not sidecars_of(work))
+                read_both(report, "%s %s single file from a cap-0 set" % (label, tool.name), work, files, None,
+                          clis, scratch, full=False)
+
+        # Largest volume (split and stats agree across the CLIs, and with the files on disk).
+        want = largest_file(base)
+        for reader in clis:
+            rc, doc, err = reader.json("stats", base)
+            report.check("%s: %s stats largest_volume_bytes is the largest file (%d)" % (label, reader.name, want),
+                         rc == 0 and isinstance(doc, dict) and doc.get("largest_volume_bytes") == want,
+                         "exit %d, %s, %s" % (rc, doc, err))
+            rc, out, err = reader.run("stats", base)
+            report.check("%s: %s stats prints 'largest volume: %d bytes'" % (label, reader.name, want),
+                         rc == 0 and ("largest volume: %d bytes" % want) in out, err or out)
+        results = {}
+        for tool in clis:
+            for cap in (SPAN_PART_OTHER, 0):
+                work = fresh_copy(scratch, "cap-largest", base)
+                rc, doc, err = tool.json("split", work, "--part-size", cap)
+                got = doc.get("largest_volume_bytes") if isinstance(doc, dict) else None
+                report.check("%s: %s split %d --json largest_volume_bytes is the largest file"
+                             % (label, tool.name, cap), rc == 0 and got == largest_file(work),
+                             "exit %d, %s vs %s, %s" % (rc, got, largest_file(work), err))
+                results[(tool.name, cap)] = got
+        for cap in (SPAN_PART_OTHER, 0):
+            report.check("%s: split %d --json: both CLIs give the same largest_volume_bytes" % (label, cap),
+                         results[(clis[0].name, cap)] == results[(clis[1].name, cap)],
+                         "%s vs %s" % (results[(clis[0].name, cap)], results[(clis[1].name, cap)]))
+
+    # Minimum part size (HBA-0062): the same number from both CLIs, and that cap works.
+    inputs_files = make_inputs()
+    fixtures = [("small", dict(list(rules_files().items())[:2]), False), ("medium", inputs_files, False),
+                ("dict", inputs_files, True)]
+    for name, fixture_files, trained in fixtures:
+        label = "minpart/%s" % name
+        base = make_archive(report, label, clis[0], scratch, fixture_files, "minpart-base", trained=trained)
+        if base is None:
+            continue
+        found = {}
+        for tool in clis:
+            work = fresh_copy(scratch, "minpart-work", base)
+            before = file_hashes(work.parent)
+            rc, out, err = tool.run("split", work, "--part-size", 16)
+            text = err + "\n" + out
+            match = re.search(r"too small; the smallest workable cap is (\d+) bytes", text)
+            report.check("%s: %s split --part-size 16 reports the smallest workable cap" % (label, tool.name),
+                         rc == 1 and match is not None, "exit %d, %s" % (rc, ascii_text(text)))
+            found[tool.name] = int(match.group(1)) if match else None
+            report.check("%s: %s refusal changed nothing" % (label, tool.name), file_hashes(work.parent) == before)
+        report.check("%s: both CLIs report the same minimum (%s)" % (label, found),
+                     found[clis[0].name] is not None and found[clis[0].name] == found[clis[1].name])
+        minimum = found[clis[0].name]
+        if minimum is not None and found[clis[1].name] == minimum:
+            for tool in clis:
+                work = fresh_copy(scratch, "minpart-work", base)
+                rc, out, err = tool.run("split", work, "--part-size", minimum)
+                report.check("%s: %s split --part-size %d (the minimum) works" % (label, tool.name, minimum),
+                             rc == 0, ascii_text(err or out))
+
+
+def run_wrongkey(report, clis, scratch, inputs):
+    report.begin("wrongkey")
+    key_dir = scratch.new_dir("keys")
+    later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    later.write_bytes(LATER_DATA)
+    for writer in clis:
+        for name, trained in (("enc", False), ("enc-dict", True)):
+            label = "%s/wrongkey-%s" % (writer.name, name)
+            key, wrong = scratch.unique(key_dir, ".key"), scratch.unique(key_dir, ".key")
+            if not (writer.run("genkey", key)[0] == 0 and writer.run("genkey", wrong)[0] == 0):
+                report.check("%s: genkey" % label, False)
+                continue
+            archive = scratch.unique(scratch.new_dir("archives"), ".hba")
+            if not build(report, label, writer, archive, inputs, True, trained, key):
+                continue
+            before = file_hashes(archive.parent)
+            out_file = scratch.unique(scratch.new_dir("out"), ".bin")
+            out_dir = scratch.unique(scratch.new_dir("out"), "")
+            commands = [
+                ("list", ["list", archive]), ("list --json", ["list", archive, "--json"]), ("tree", ["tree", archive]),
+                ("inspect", ["inspect", archive, GOOD_PATH]), ("stats", ["stats", archive]),
+                ("verify", ["verify", archive]), ("verify --json", ["verify", archive, "--json"]),
+                ("extract", ["extract", archive, GOOD_PATH, out_file]),
+                ("extract-all", ["extract-all", archive, out_dir]), ("train-dict", ["train-dict", archive]),
+                ("add", ["add", archive, LATER_PATH, later, "--type", "data"]),
+                ("remove", ["remove", archive, GOOD_PATH]), ("move", ["move", archive, MOVE_FROM, MOVE_TO]),
+                ("compact", ["compact", archive]), ("split", ["split", archive, "--part-size", SPAN_PART]),
+            ]
+            for reader in clis:
+                for what, args in commands:
+                    refuse(report, "%s: %s %s with a wrong key says 'wrong key for <archive>'" % (label, reader.name, what),
+                           reader, args, key=wrong, must=["wrong key for %s" % archive])
+            report.check("%s: no output file written" % label, not out_file.exists())
+            report.check("%s: wrong-key commands changed nothing" % label, file_hashes(archive.parent) == before)
+
+
+def run_cross(report, clis, scratch, span_files, span_inputs):
+    report.begin("cross")
+    key_dir = scratch.new_dir("keys")
+    for tool in clis:
+        writer = clis[1] if tool is clis[0] else clis[0]
+        for encrypted in (False, True):
+            label = "%s-wrote/%s%s" % (writer.name, tool.name, "-enc" if encrypted else "")
+            key = None
+            if encrypted:
+                key = scratch.unique(key_dir, ".key")
+                if not report.check("%s: genkey" % label, writer.run("genkey", key)[0] == 0):
+                    continue
+            archive = scratch.set_dir("cross")
+            if not build(report, label, writer, archive, span_inputs, encrypted, False, key):
+                continue
+            before = blob_map(archive)
+            rc, out, err = tool.run("compact", archive, "--recompress", "--level", 3, key=key)
+            if report.check("%s: %s compact --recompress --level 3" % (label, tool.name), rc == 0, err or out):
+                after = blob_map(archive)
+                report.check("%s: compact --recompress re-encoded entries" % label, before != after)
+                read_both(report, label + " after compact --recompress --level 3", archive, span_files, key,
+                          clis, scratch, full=False)
+            if split(report, label, tool, archive, SPAN_PART, key):
+                check_spanned(report, label + " after split", archive, SPAN_PART)
+                read_both(report, label + " after split", archive, span_files, key, clis, scratch, full=False)
+
+
+LATE_SMALL_CAP = 1100000  # five 600 KB blobs: one per volume, so primary + 4 sidecars
+
+
+def run_late(report, clis, scratch):
+    """Two cases added late (coordinator, 2026-10-31): a standing .tmp past a gap in the sidecar
+    numbering, and device names with spaces before the extension (spec sect. 6, 8)."""
+    report.begin("late")
+    rnd = random.Random(404)
+    files = {"big/raw_%d.bin" % i: rnd.randbytes(600000) for i in range(5)}
+    files["small/one.txt"] = b"small neighbour\n" * 20
+    later = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    later.write_bytes(LATER_DATA)
+
+    # (a) a standing p4.tmp past a gap (set x.hba, p1, p2; no p3), spec sect. 8.
+    base = make_archive(report, "late", clis[0], scratch, files, "late-base")
+    fixture = None
+    if base is not None:
+        for cap in (1310720, 1400000, 1250000, 1200000):
+            trial = fresh_copy(scratch, "late-trial", base)
+            rc, out, err = clis[0].run("split", trial, "--part-size", cap)
+            if rc == 0 and len(sidecars_of(trial)) == 2:
+                fixture = trial
+                break
+        if fixture is None:
+            report.check("late: found a cap that gives exactly 2 sidecars", False)
+    if fixture is not None:
+        clean = fresh_copy(scratch, "late-trial", base)
+        rc, out, err = clis[0].run("split", clean, "--part-size", LATE_SMALL_CAP)
+        report.check("late: the plain split to %d needs >= 4 sidecars (%d)" % (LATE_SMALL_CAP, len(sidecars_of(clean))),
+                     rc == 0 and len(sidecars_of(clean)) >= 4)
+        victim = None
+        for path, offset, stored, flags in parse_index(fixture.read_bytes()):
+            victim = (offset, stored)
+            if path == "big/raw_4.bin":
+                break
+        # (a1) On its own source set, a passing full verify makes the stray .tmp stale: the save
+        # succeeds, the .tmp is gone and the new set verifies.
+        for tool in clis:
+            work = fresh_copy(scratch, "late-gap", fixture)
+            stray = Path(str(sidecar(work, 4)) + ".tmp")
+            stray.write_bytes(b"stray tmp past a gap\n" * 5)
+            rc, out, err = tool.run("split", work, "--part-size", LATE_SMALL_CAP)
+            report.check("late: %s split over a stray p4.tmp on its own verifying set succeeds" % tool.name,
+                         rc == 0, ascii_text(err or out))
+            left = [p.name for p in work.parent.iterdir() if p.name.endswith(".tmp")]
+            report.check("late: %s left no .tmp after that split" % tool.name, not left, str(left))
+            check_spanned(report, "late: %s after that split" % tool.name, work, LATE_SMALL_CAP)
+            read_both(report, "late: %s after that split" % tool.name, work, files, None, clis, scratch, full=False)
+        # (a2) The current set fails its verify (one corrupt blob), so the stray .tmp may be
+        # material of an interrupted save: the save refuses and changes nothing. (The CLIs have no
+        # save-as, so a different source set is stood for by a set that does not verify.)
+        # (a3) With p2.tmp and p10.tmp: the full message text is compared between the CLIs.
+        for what, names in (("p4.tmp", [4]), ("p2.tmp and p10.tmp", [2, 10])):
+            texts = {}
+            for tool in clis:
+                work = fresh_copy(scratch, "late-gap", fixture)
+                target, physical = locate(work, victim[0] + victim[1] // 2)
+                flip_in_file(target, physical)
+                strays = [Path(str(sidecar(work, k)) + ".tmp") for k in names]
+                for stray in strays:
+                    stray.write_bytes(b"stray tmp\n" * 5)
+                before = file_hashes(work.parent)
+                rc, out, err = refuse(report, "late: %s split needing >= 4 sidecars over %s (corrupt set) is refused"
+                                      % (tool.name, what), tool, ["split", work, "--part-size", LATE_SMALL_CAP],
+                                      must=["interrupted save files present"] + [s.name for s in strays])
+                report.check("late: %s refusal over %s changed no file" % (tool.name, what),
+                             file_hashes(work.parent) == before)
+                line = next((ln for ln in (err + "\n" + out).splitlines() if "interrupted save files present" in ln), "")
+                line = line[line.index("interrupted save files present"):].replace(str(work.parent), "<dir>")
+                texts[tool.name] = line
+                if len(names) == 2:
+                    report.check("late: %s lists p2.tmp before p10.tmp" % tool.name,
+                                 0 <= line.find("hbap2.tmp") < line.find("hbap10.tmp"), line)
+            report.check("late: both CLIs print the same interrupted-save text over %s" % what,
+                         texts[clis[0].name] == texts[clis[1].name], "%s  VS  %s" % (texts[clis[0].name], texts[clis[1].name]))
+
+    # (b) "CON .txt" and "nul .x": a device name with spaces before the extension is invalid.
+    small = make_archive(report, "late", clis[0], scratch, rules_files(), "late-paths")
+    if small is not None:
+        raw = small.read_bytes()
+        for bad in ("CON .txt", "nul .x", "NUL.tar.gz", "a/aux.b.c"):
+            for tool in clis:
+                work = fresh_copy(scratch, "late-add", small)
+                before = file_hashes(work.parent)
+                refuse(report, "late: %s add of %s is refused" % (tool.name, ascii(bad)), tool,
+                       ["add", work, bad, later, "--type", "data"], must=["invalid entry path"])
+                report.check("late: %s refused add of %s changed nothing" % (tool.name, ascii(bad)),
+                             file_hashes(work.parent) == before)
+            f = forge.Forge(raw)
+            f.paths[0] = bad.encode("utf-8")
+            target = put_forged(scratch, "late-path", f.to_bytes(relayout=True))
+            for reader in clis:
+                refuse(report, "late: stored path %s: %s verify refuses" % (ascii(bad), reader.name), reader,
+                       ["verify", target], must=["corrupt archive: "])
+
+
 def main():
     parser = argparse.ArgumentParser(description="Cross-check hbacli (C++) against hbacs (C#).")
     parser.add_argument("--config", default="Release", choices=["Debug", "Release"])
@@ -1250,6 +1895,22 @@ def main():
             run_finish(report, clis, scratch, span_files, span_inputs)
         if "golden" in sections:
             run_golden(report, clis, scratch)
+        if "rules" in sections:
+            run_rules(report, clis, scratch)
+        if "zstdframe" in sections:
+            run_zstdframe(report, clis, scratch)
+        if "shared" in sections:
+            run_shared(report, clis, scratch)
+        if "standing" in sections:
+            run_standing(report, clis, scratch)
+        if "cap" in sections:
+            run_cap(report, clis, scratch)
+        if "wrongkey" in sections:
+            run_wrongkey(report, clis, scratch, inputs)
+        if "cross" in sections:
+            run_cross(report, clis, scratch, span_files, span_inputs)
+        if "late" in sections:
+            run_late(report, clis, scratch)
         if "selftest" in sections:
             run_selftest(report, clis, args.config)
         if "real" in sections:

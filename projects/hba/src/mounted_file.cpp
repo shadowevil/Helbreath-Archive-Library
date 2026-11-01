@@ -1,5 +1,6 @@
 #include "mounted_file.h"
 
+#include "durable_file.h" // detail::path_text: error text that never throws on a name
 #include "phase_timer.h"
 
 #include <algorithm>
@@ -73,7 +74,7 @@ private:
 
 [[noreturn]] void throw_read_failed(const std::filesystem::path& path, DWORD error)
 {
-	throw std::runtime_error(std::format("hba: read failed for {} (Win32 error {})", path.string(), error));
+	throw std::runtime_error(std::format("hba: read failed for {} (Win32 error {})", detail::path_text(path), error));
 }
 
 } // namespace
@@ -87,7 +88,7 @@ mounted_file::mounted_file(const std::filesystem::path& path) : m_path(path), m_
 	if (handle == INVALID_HANDLE_VALUE)
 	{
 		const DWORD error = GetLastError();
-		throw std::runtime_error(std::format("hba: cannot open {} (Win32 error {}{})", path.string(), error,
+		throw std::runtime_error(std::format("hba: cannot open {} (Win32 error {}{})", detail::path_text(path), error,
 		                                     error == ERROR_SHARING_VIOLATION
 		                                         ? ", another process has it open for writing"
 		                                         : ""));
@@ -98,7 +99,7 @@ mounted_file::mounted_file(const std::filesystem::path& path) : m_path(path), m_
 	{
 		const DWORD error = GetLastError();
 		CloseHandle(handle);
-		throw std::runtime_error(std::format("hba: cannot size {} (Win32 error {})", path.string(), error));
+		throw std::runtime_error(std::format("hba: cannot size {} (Win32 error {})", detail::path_text(path), error));
 	}
 	m_size = static_cast<std::uint64_t>(size.QuadPart);
 	file_identity identity;
@@ -138,7 +139,7 @@ void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) co
 		throw std::runtime_error(std::format(
 			"hba: {} is no longer held open: a save replaced it on a file system that cannot replace an open "
 			"file; open the archive again",
-			m_path.string()));
+			detail::path_text(m_path)));
 	}
 	const phase_timer timer(phase::read, out.size());
 	// Each call waits on its own event: calls on other threads may be in flight on the same handle.
@@ -168,7 +169,7 @@ void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) co
 		if (got != want)
 		{
 			throw std::runtime_error(std::format("hba: short read from {} ({} of {} bytes at offset {})",
-			                                     m_path.string(), got, want, at));
+			                                     detail::path_text(m_path), got, want, at));
 		}
 		total += got;
 	}

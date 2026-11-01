@@ -19,11 +19,14 @@ Usage:
   hbacs tree     <archive.hba> [--keyfile <k>]
   hbacs inspect  <archive.hba> <path> [--json] [--keyfile <k>]
   hbacs extract  <archive.hba> <path> <outfile> [--keyfile <k>]
+  hbacs extract-all <archive.hba> <outdir> [--keyfile <k>]
   hbacs remove   <archive.hba> <path> [<path> ...] [--keyfile <k>]
+  hbacs move     <archive.hba> <old-prefix> <new-prefix> [--keyfile <k>]
   hbacs train-dict <archive.hba> [--capacity <bytes>] [--keyfile <k>]
+  hbacs compact  <archive.hba> [--keyfile <k>]
   hbacs stats    <archive.hba> [--json] [--keyfile <k>]
   hbacs verify   <archive.hba> [--json] [--keyfile <k>]
-  hbacs split    <archive.hba> --part-size <bytes> [--keyfile <k>]
+  hbacs split    <archive.hba> --part-size <bytes> [--json] [--keyfile <k>]
   hbacs finish-save <archive.hba> [--json] [--keyfile <k>]
   hbacs convert-client <client-root> <out-root> [--level N] [--part-mb N] [--no-split]
 
@@ -34,8 +37,11 @@ interrupted between its file swaps, from the '.tmp' files it kept, once they ver
 
 A command that saves checks every entry it carries over and refuses, changing nothing, if any is
 corrupt; it names each one. 'remove' takes several paths, so all of them can be removed in one save.
-On an encrypted archive, list, tree, inspect, stats and verify check the key first and refuse a
-wrong one ('error: wrong key for <archive>', exit 1).
+The commands that save (add, remove, move, compact, split, train-dict) take --level N (in zstd's
+range, default 9) for the entries they encode, and --recompress to encode every entry again at that
+level instead of copying the unchanged ones; train-dict always recompresses.
+On an encrypted archive every command that opens one checks the key first and refuses a wrong one
+('error: wrong key for <archive>', exit 1) before reading, extracting or saving anything.
 Any command takes --profile: it prints where a save's time went (to stderr).
 """;
 
@@ -44,7 +50,8 @@ const int DefaultDictionaryCapacity = 112640;
 var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
 
 // Commands whose failure on an archive gets the finish-save hint when '.tmp' files stand next to it.
-string[] archiveCommands = { "add", "list", "tree", "inspect", "extract", "remove", "train-dict", "stats", "verify", "split" };
+string[] archiveCommands = { "add", "list", "tree", "inspect", "extract", "extract-all", "remove", "move", "train-dict", "compact",
+    "stats", "verify", "split" };
 
 if (args.Length == 0)
 {
@@ -96,7 +103,7 @@ try
 
         case "create" when args.Length >= 2:
         {
-            var arc = new Archive();
+            using var arc = new Archive();
             bool encrypt = HasFlag(args, "--encrypt");
             if (encrypt)
             {
@@ -110,7 +117,8 @@ try
 
         case "add" when args.Length >= 4:
         {
-            using var arc = Archive.Open(args[1], key);
+            int level = ParseLevel(args); // a bad --level fails before anything is opened
+            using var arc = OpenKeyChecked(args[1], key);
             var type = ParseType(OptionValue(args, "--type") ?? "data");
             var e = new Entry { Path = args[2], Raw = File.ReadAllBytes(args[3]), Type = type };
             switch (type)
@@ -122,8 +130,7 @@ try
             long size = e.Raw.Length;
             if (arc.Contains(e.Path)) arc.Remove(e.Path);
             arc.Add(e);
-            int level = int.TryParse(OptionValue(args, "--level"), out int lv) ? lv : Format.ZstdLevel;
-            arc.Save(args[1], key, level);
+            arc.Save(args[1], key, level, recompress: HasFlag(args, "--recompress"));
             Console.WriteLine($"added {args[2]} ({type.ToString().ToLowerInvariant()}, {size} bytes)");
             return 0;
         }
@@ -194,13 +201,85 @@ try
 
         case "extract" when args.Length >= 4:
         {
-            using var arc = Archive.Open(args[1], key);
+            using var arc = OpenKeyChecked(args[1], key);
             var e = arc.Find(args[2]);
             if (e == null) { Console.Error.WriteLine($"not found: {args[2]}"); return 1; }
+            byte[] raw = e.Raw; // decoded and hash-checked before the output file is created
+            if (IsLink(Path.GetFullPath(args[3])))
+            {
+                throw new InvalidOperationException($"extract refused: '{args[3]}' is a link; it would be written through");
+            }
             var dir = Path.GetDirectoryName(Path.GetFullPath(args[3]));
             if (dir != null) Directory.CreateDirectory(dir);
-            File.WriteAllBytes(args[3], e.Raw);
-            Console.WriteLine($"extracted {args[2]} -> {args[3]} ({e.Raw.Length} bytes)");
+            File.WriteAllBytes(args[3], raw);
+            Console.WriteLine($"extracted {args[2]} -> {args[3]} ({raw.Length} bytes)");
+            return 0;
+        }
+
+        case "extract-all" when args.Length >= 3:
+        {
+            // Nothing is written unless every entry verifies: Verify streams the whole archive first
+            // (one entry in memory at a time), then each entry is decoded again and written. Every
+            // output path must stay inside outdir; an entry path that would leave it fails the
+            // command before anything is written.
+            using var arc = OpenKeyChecked(args[1], key);
+            string outDir = Path.GetFullPath(args[2]);
+            string root = Path.EndsInDirectorySeparator(outDir) ? outDir : outDir + Path.DirectorySeparatorChar;
+            var targets = new List<(Entry Entry, string File)>();
+            foreach (var e in arc.Entries())
+            {
+                string target = Path.GetFullPath(Path.Combine(outDir, e.Path));
+                if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"extract-all of {args[1]} refused: entry '{e.Path}' would be written outside {outDir}");
+                }
+                targets.Add((e, target));
+            }
+            var failures = arc.Verify();
+            if (failures.Count > 0) throw new CorruptEntriesException($"extract-all of {args[1]} refused", failures);
+            // Nothing below outdir that already exists may be a link (symlink, junction or other
+            // reparse point): writing through one would land outside it. Checked for every entry
+            // after the verify and before the first write, then again for each entry just before
+            // its file is written, so a link made meanwhile is caught too.
+            string? LinkOnTheWay(string target, HashSet<string>? seen)
+            {
+                for (string? at = target; at != null && at.Length > root.Length; at = Path.GetDirectoryName(at))
+                {
+                    if (seen != null && !seen.Add(at)) break; // this folder and those above it were checked
+                    if (IsLink(at)) return at;
+                }
+                return null;
+            }
+            var checkedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (e, target) in targets)
+            {
+                if (LinkOnTheWay(target, checkedDirs) is { } link)
+                {
+                    throw new InvalidOperationException($"extract-all of {args[1]} refused: '{link}' (on the way to entry '{e.Path}') is a link");
+                }
+            }
+            int writtenCount = 0;
+            foreach (var (e, target) in targets)
+            {
+                byte[] raw = e.Raw;
+                // Checked before the folders are made (a link swapped in must not get folders made
+                // through it) and again just before the write.
+                if (LinkOnTheWay(target, null) is { } before)
+                {
+                    throw new InvalidOperationException(
+                        $"extract-all of {args[1]} stopped: '{before}' (on the way to entry '{e.Path}') became a link; {writtenCount} file(s) were written before it");
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                if (LinkOnTheWay(target, null) is { } link)
+                {
+                    throw new InvalidOperationException(
+                        $"extract-all of {args[1]} stopped: '{link}' (on the way to entry '{e.Path}') became a link; {writtenCount} file(s) were written before it");
+                }
+                File.WriteAllBytes(target, raw);
+                e.Unload();
+                writtenCount++;
+            }
+            Console.WriteLine($"extracted {arc.Count} entries -> {args[2]}");
             return 0;
         }
 
@@ -211,12 +290,13 @@ try
             var paths = new List<string>();
             for (int i = 2; i < args.Length; i++)
             {
-                if (args[i] == "--keyfile") { i++; continue; }
-                if (args[i] == "--profile") continue;
+                if (args[i] == "--keyfile" || args[i] == "--level") { i++; continue; }
+                if (args[i].StartsWith("--", StringComparison.Ordinal)) continue;
                 if (!paths.Contains(args[i])) paths.Add(args[i]);
             }
             if (paths.Count == 0) { Console.WriteLine(usage); return 1; }
-            using var arc = Archive.Open(args[1], key);
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
             var missing = paths.Where(p => !arc.Contains(p)).ToList();
             if (missing.Count > 0)
             {
@@ -224,19 +304,43 @@ try
                 return 1;
             }
             foreach (string p in paths) arc.Remove(p);
-            arc.Save(args[1], key);
+            arc.Save(args[1], key, level, recompress: HasFlag(args, "--recompress"));
             foreach (string p in paths) Console.WriteLine($"removed {p}");
+            return 0;
+        }
+
+        case "move" when args.Length >= 4:
+        {
+            // An encrypted entry is bound to its path (spec sect. 9), so the save seals each moved one
+            // again under a fresh nonce; nothing is decompressed. The wording is hbacli's.
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
+            int moved = arc.Move(args[2], args[3]);
+            arc.Save(args[1], key, level, recompress: HasFlag(args, "--recompress"));
+            Console.WriteLine($"moved {moved} entr{(moved == 1 ? "y" : "ies")} : {args[2]} -> {args[3]}");
+            return 0;
+        }
+
+        case "compact" when args.Length >= 2:
+        {
+            // A save always writes a clean file with no dead space, so compact is open + save: every
+            // blob is copied as stored (a shared blob stays one copy), unless --recompress.
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
+            arc.Save(args[1], key, level, recompress: HasFlag(args, "--recompress"));
+            Console.WriteLine($"compacted {args[1]} ({arc.Count} entries)");
             return 0;
         }
 
         case "train-dict" when args.Length >= 2:
         {
-            using var arc = Archive.Open(args[1], key);
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
             int capacity = int.TryParse(OptionValue(args, "--capacity"), out int c) ? c : DefaultDictionaryCapacity;
             int size = arc.TrainDictionary(capacity);
             // A save alone would encode again only the entries compressed with the dictionary this
             // replaces (spec sect. 8) and copy the rest; recompress puts every entry through the new one.
-            arc.Save(args[1], key, recompress: true);
+            arc.Save(args[1], key, level, recompress: true);
             Console.WriteLine(size == 0
                 ? "no dictionary trained (corpus too small); archive left without one"
                 : $"trained a {size}-byte dictionary and recompressed the archive");
@@ -255,13 +359,14 @@ try
             }
             double ratio = raw > 0 ? (double)stored / raw : 1.0;
             bool isEnc = arc.Encryption != EncryptionAlgo.None;
+            long largest = arc.VolumeFileLengths.Max();
             if (json)
             {
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     entries = arc.Count, raw_bytes = raw, stored_bytes = stored, ratio,
                     compressed_entries = compressed, encrypted = isEnc, encrypted_entries = encrypted,
-                    dictionary_bytes = arc.Dictionary.Count
+                    dictionary_bytes = arc.Dictionary.Count, largest_volume_bytes = largest
                 }, jsonOpts));
                 return 0;
             }
@@ -271,6 +376,7 @@ try
             Console.WriteLine($"ratio:        {ratio:0.000} ({compressed} compressed)");
             Console.WriteLine($"dictionary:   {arc.Dictionary.Count} bytes");
             Console.WriteLine($"encryption:   {(isEnc ? "aes-256-gcm" : "none")}");
+            Console.WriteLine($"largest volume: {largest} bytes");
             return 0;
         }
 
@@ -306,9 +412,14 @@ try
             // Re-saves the archive at a new part size: a spanned set at that cap, or one file for 0
             // (sidecars removed). The only command that changes a set's shape (spec sect. 8).
             string? sizeText = OptionValue(args, "--part-size");
-            if (sizeText == null || !long.TryParse(sizeText, out long partSize) || partSize < 0)
+            if (sizeText == null)
             {
                 Console.Error.WriteLine("error: split needs --part-size <bytes> (0 writes a single file)");
+                return 1;
+            }
+            if (!long.TryParse(sizeText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long partSize))
+            {
+                Console.Error.WriteLine($"error: invalid --part-size '{sizeText}': expected a number of bytes");
                 return 1;
             }
             if (partSize > uint.MaxValue)
@@ -316,12 +427,30 @@ try
                 Console.Error.WriteLine($"error: --part-size {partSize} is above {uint.MaxValue}, the largest part_size_bytes the parts table records (a u32)");
                 return 1;
             }
-            using var arc = Archive.Open(args[1], key);
-            var files = arc.SaveSplit(args[1], partSize == 0 ? long.MaxValue : partSize, key);
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
+            var files = arc.SaveSplit(args[1], partSize == 0 ? long.MaxValue : partSize, key, level,
+                recompress: HasFlag(args, "--recompress"));
+            // The cap is a target, not a bound (spec sect. 11): a blob larger than it gets a volume of its
+            // own. The warning, the line and the JSON keys are hbacli's (HBA-0044).
+            long largest = arc.VolumeFileLengths.Max();
+            if (partSize > 0 && largest > partSize)
+            {
+                Console.Error.WriteLine($"warning: the largest volume ({largest} bytes) exceeds the part size {partSize}: a blob larger than the part size gets a volume of its own");
+            }
+            if (json)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    part_size = partSize, files = files.Select(Path.GetFileName), largest_volume_bytes = largest
+                }, jsonOpts));
+                return 0;
+            }
             Console.WriteLine(files.Count == 1
                 ? $"saved {args[1]} as one file ({new FileInfo(files[0]).Length} bytes)"
                 : $"saved {args[1]} as {files.Count} files at a {partSize}-byte cap: " +
                   string.Join(", ", files.Select(f => $"{Path.GetFileName(f)} ({new FileInfo(f).Length})")));
+            Console.WriteLine($"largest volume: {largest} bytes");
             return 0;
         }
 
@@ -363,7 +492,7 @@ try
 #if DEBUG
         case "demo" when args.Length >= 2:
         {
-            var arc = new Archive();
+            using var arc = new Archive();
             string demoJson = "{\n  \"title\": \"HBA demo archive\",\n  \"frames\": 4,\n  \"tip\": \"select the spritesheet to see the frame + pivot overlay; scroll to zoom, drag to pan\"\n}";
             arc.Add(new Entry { Path = "data/config.json", Type = EntryType.Data, Raw = Encoding.UTF8.GetBytes(demoJson) });
             arc.Add(new Entry { Path = "data/notes.txt", Type = EntryType.Data, Raw = Encoding.UTF8.GetBytes("Plain text entries highlight too.\nThis archive was generated by 'hbacs demo'.") });
@@ -400,7 +529,7 @@ try
         {
             string clientRoot = args[1]; // e.g. assets/client
             string outPath = args[2];
-            var arc = new Archive();
+            using var arc = new Archive();
 
             string itemsJson = Path.Combine(clientRoot, "data", "items.json");
             if (File.Exists(itemsJson))
@@ -429,7 +558,7 @@ try
         {
             string client = args[1];
             string outRoot = args[2];
-            int level = int.TryParse(OptionValue(args, "--level"), out int lv) ? lv : Format.ZstdLevel;
+            int level = ParseLevel(args);
             int partMb = int.TryParse(OptionValue(args, "--part-mb"), out int pm) ? pm : 99;
             bool noSplit = args.Contains("--no-split");
             long partMax = noSplit ? long.MaxValue : (long)partMb * 1024 * 1024;
@@ -440,7 +569,7 @@ try
             string Dp(string p) => Path.Combine(client, "data", p);
             void Build(string name, Action<Archive> fill)
             {
-                var a = new Archive();
+                using var a = new Archive(); // holds the files it wrote once saved (Hba.Core, HBA-0046)
                 fill(a);
                 string outPath = Path.Combine(dataOut, name);
                 var files = a.SaveSplit(outPath, partMax, default, level); // no encryption
@@ -605,8 +734,15 @@ catch (Exception ex)
     // A save refused for corrupt entries (CorruptEntriesException) lands here too: its message names
     // each entry on a line of its own, and it removed its '.tmp' files, so the hint below is printed
     // only if '.tmp' files of some earlier save really stand next to the archive.
-    Console.Error.WriteLine($"error: {ex.Message}");
-    if (args.Length >= 2 && archiveCommands.Contains(args[0])) PrintFinishSaveHint(Console.Error, args[1]);
+    // A save that keeps the set's recorded cap, refused because the archive grew past what that cap
+    // can hold: the way out is split with a larger cap (the wording is hbacli's).
+    string grewHint = ex is PartSizeTooSmallException && args[0] != "split" ? "; run split with a larger --part-size" : "";
+    Console.Error.WriteLine($"error: {ex.Message}{grewHint}");
+    // A save refused for standing '.tmp' files already points at finish-save; not twice.
+    if (args.Length >= 2 && archiveCommands.Contains(args[0]) && !ex.Message.Contains("; run finish-save", StringComparison.Ordinal))
+    {
+        PrintFinishSaveHint(Console.Error, args[1]);
+    }
     return 1;
 }
 finally
@@ -760,6 +896,24 @@ static (byte[] rgba, int width, int height) DecodeRgba(byte[] imageBytes)
     return (rgba, w, h);
 }
 
+// True when path exists and is a symlink, junction or other reparse point (not followed: the
+// attributes are the link's own).
+static bool IsLink(string path)
+{
+    try
+    {
+        return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+    }
+    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+    {
+        return false; // nothing there yet: it will be created as a plain file or folder
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        return true; // cannot tell: treat as unsafe
+    }
+}
+
 static bool HasFlag(string[] args, string flag) => Array.IndexOf(args, flag) >= 0;
 
 static string? OptionValue(string[] args, string name)
@@ -767,6 +921,22 @@ static string? OptionValue(string[] args, string name)
     for (int i = 0; i + 1 < args.Length; i++)
         if (args[i] == name) return args[i + 1];
     return null;
+}
+
+// --level N for the entries a save encodes: zstd's whole level range (ZSTD_minCLevel..ZSTD_maxCLevel,
+// as hbacli; HBA-0024); absent, the writer default. Anything else is refused before the archive is
+// opened, never passed on to zstd. The wording is hbacli's.
+static int ParseLevel(string[] args)
+{
+    int minLevel = ZstdSharp.Compressor.MinCompressionLevel, maxLevel = ZstdSharp.Compressor.MaxCompressionLevel;
+    if (!HasFlag(args, "--level")) return Format.ZstdLevel;
+    string text = OptionValue(args, "--level") ?? "";
+    if (!int.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int level) ||
+        level < minLevel || level > maxLevel)
+    {
+        throw new InvalidOperationException($"invalid --level '{text}': expected a whole number from {minLevel} to {maxLevel}");
+    }
+    return level;
 }
 
 static byte[] LoadKey(string[] args)

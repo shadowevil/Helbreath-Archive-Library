@@ -1,7 +1,7 @@
 {
   "id": "HBA-0024",
   "summary": "Per-entry error wording differs between CLIs; hbacli extract wrong-key error omits the path; --level unchecked",
-  "status": "in_progress",
+  "status": "in_review",
   "severity": "low",
   "owner_area": "native",
   "target_patch": "next",
@@ -11,7 +11,7 @@
   ],
   "author": "pm",
   "created": "2026-09-30T19:15:37Z",
-  "updated": "2026-10-31T23:54:41Z",
+  "updated": "2026-11-01T03:47:05Z",
   "links": {
     "commits": [],
     "files": [],
@@ -19,5 +19,5 @@
       "HBA-0016"
     ]
   },
-  "body": "Inconsistent error wording between the CLIs (test agent, 2026-09-30): hbacli's zstd error says \"zstd decompress\" while hbacs says \"zstd decode failed for '<path>'\", and hbacli `extract` with a wrong key does not name the entry, although its `verify` does. hbacs `add` accepts `--level 0` and `--level 99` without error; the level goes to zstd unchecked. toolkit.md now says so.\n\n**Done when:** both CLIs name the entry in every per-entry error with matching wording, and `--level` is range-checked or documented as passed through.\n\nSource: test agent report, 2026-09-30.\n\n**Audit, 2026-10-31:** partly fixed. `--level` is documented as unchecked pass-through (`toolkit.md:200`) but still unchecked (`Program.cs:125,432`). zstd wording still differs (`codec.cpp:184` vs `Payload.cs:320`). The `extract` wrong-key point is overtaken by HBA-0054. Remaining scope: zstd wording, the entry name in errors, and `--level`.\n"
+  "body": "Inconsistent error wording between the CLIs (test agent, 2026-09-30): hbacli's zstd error says \"zstd decompress\" while hbacs says \"zstd decode failed for '<path>'\", and hbacli `extract` with a wrong key does not name the entry, although its `verify` does. hbacs `add` accepts `--level 0` and `--level 99` without error; the level goes to zstd unchecked. toolkit.md now says so.\n\n**Done when:** both CLIs name the entry in every per-entry error with matching wording, and `--level` is range-checked or documented as passed through.\n\nSource: test agent report, 2026-09-30.\n\n**Audit, 2026-10-31:** partly fixed. `--level` is documented as unchecked pass-through (`toolkit.md:200`) but still unchecked (`Program.cs:125,432`). zstd wording still differs (`codec.cpp:184` vs `Payload.cs:320`). The `extract` wrong-key point is overtaken by HBA-0054. Remaining scope: zstd wording, the entry name in errors, and `--level`.\n\n**Progress, 2026-10-31:** zstd/per-entry error wording unified: `entry '<path>': zstd decode failed: <detail>`; `--level` range-checked in both CLIs and in Hba.Core.\n\nImplemented on branch hba-19-backlog (uncommitted). Read-only Opus reviews: native PASS (4th re-check); C# FAIL on one item (standing .tmp past a sidecar gap), fixed, re-check PASS with notes, notes fixed. Clean Rebuild of hba_full.slnx: Debug and Release 0 warnings, 0 errors (measured). Hba.Core tests 137/137 Debug and Release; hbacli selftest PASS (Debug). Waiting on: xcheck rerun in Debug and Release on the fresh build, then commit and close.\n"
 }
