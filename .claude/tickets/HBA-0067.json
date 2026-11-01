@@ -1,7 +1,7 @@
 {
   "id": "HBA-0067",
   "summary": "Upgrade the ticket system 1.3.0 -> 1.4.0 (verified status, typed links, comments)",
-  "status": "in_progress",
+  "status": "done",
   "severity": "low",
   "owner_area": "project",
   "target_patch": "next",
@@ -12,11 +12,13 @@
   ],
   "author": "pm",
   "created": "2026-11-01T14:34:53Z",
-  "updated": "2026-11-01T14:34:53Z",
+  "updated": "2026-11-01T14:39:48Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "f0857b1"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "Requested by Ticket Master (local_d3af4ea8-20ec-4c0d-b275-3d2afa3f4150) on 2026-11-01 via cross-session message.\n\nTicket system 1.4.0 is released (tag tickets-v1.4.0). It adds typed links (set --block / --blocked-by / --relates), CLI comments, mentions, the statuses `verified` (our request, their B59) and `user_review`, optional `page_title`, and the viewer binding 127.0.0.1 by default. Upgrade from 1.3.0 by docs/UPGRADING.md sect. 8: merge the schema before using new fields or statuses; copy the three changed hook files and run the hook self-test.\n\n**Done when:** the store runs 1.4.0 (release.py identify matches), validate passes, the skill and hook changes passed a read-only review before install, the viewer runs on 18500, and Ticket Master is told the version.\n"
+  "body": "Requested by Ticket Master (local_d3af4ea8-20ec-4c0d-b275-3d2afa3f4150) on 2026-11-01 via cross-session message.\n\nTicket system 1.4.0 is released (tag tickets-v1.4.0). It adds typed links (set --block / --blocked-by / --relates), CLI comments, mentions, the statuses `verified` (our request, their B59) and `user_review`, optional `page_title`, and the viewer binding 127.0.0.1 by default. Upgrade from 1.3.0 by docs/UPGRADING.md sect. 8: merge the schema before using new fields or statuses; copy the three changed hook files and run the hook self-test.\n\n**Done when:** the store runs 1.4.0 (release.py identify matches), validate passes, the skill and hook changes passed a read-only review before install, the viewer runs on 18500, and Ticket Master is told the version.\n\n**Closed, 2026-11-01:** landed in f0857b1. Verified: release.py identify 15/15 product + 24/24 optional files match 1.4.0 (skill settings-only); validate 67 OK, no warnings; skill and hooks read-only review PASS; installed hook self-test 384 assertions, 0 failures; viewer /api/health bind 127.0.0.1, /api/tickets 67 tickets, 0 problems. Ticket Master told the version.\n"
 }
