@@ -40,6 +40,7 @@
     <ClCompile Include="src\codec.cpp" />
     <ClCompile Include="src\durable_file.cpp" />
     <ClCompile Include="src\mounted_file.cpp" />
+    <ClCompile Include="src\mount_stack.cpp" />
     <ClCompile Include="src\profile.cpp" />
     <ClCompile Include="src\hash.cpp">
       <!-- pulls in the vendored xxHash single-header (XXH_INLINE_ALL); third-party code
@@ -68,6 +69,7 @@
     <ClInclude Include="include\hba\codec.h" />
     <ClInclude Include="include\hba\format.h" />
     <ClInclude Include="include\hba\hash.h" />
+    <ClInclude Include="include\hba\mount_stack.h" />
     <ClInclude Include="include\hba\profile.h" />
     <ClInclude Include="src\aead_error.h" />
     <ClInclude Include="src\durable_file.h" />

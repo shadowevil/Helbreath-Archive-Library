@@ -30,6 +30,9 @@ message `main` before writing anything that depends on it.
 - New package dependencies need the PM (and a licence note). Performance claims are measured, in Debug
   and Release, median of repeated runs.
 - Build clean: `hba_full.slnx`, Debug and Release, 0 errors and no new warnings.
+- Tests live in `projects/hbatool/Hba.Tests` (a console runner, no test framework), never only in scratch:
+  `dotnet run --project projects/hbatool/Hba.Tests -c <cfg> -- <scratch dir>`. A new rule gets its test there
+  (HBA-0074).
 
 # Never
 

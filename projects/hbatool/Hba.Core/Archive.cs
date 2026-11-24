@@ -60,6 +60,7 @@ public sealed class Entry
     {
         get
         {
+            if (Type == EntryType.Whiteout) throw new InvalidDataException($"'{Path}' is a whiteout");
             var cached = _raw;
             if (cached != null) return cached;
             var blob = _blob;
@@ -288,10 +289,31 @@ public sealed partial class Archive : IDisposable
     {
         if (string.IsNullOrEmpty(item.Path)) throw new ArgumentException("entry path is empty");
         EntryPath.Require(item.Path); // spec sect. 6 (HBA-0065)
+        if (item.Type == EntryType.Whiteout) throw new ArgumentException("a whiteout has no content; use AddWhiteout");
         if (Contains(item.Path)) throw new InvalidOperationException($"entry already exists: {item.Path}");
         item.ContentHash = Hashing.HashContent(item.Raw);
         _index[item.Path] = _entries.Count;
         _entries.Add(item);
+    }
+
+    // Adds a whiteout for path (spec sect. 5): a marker with no content that a MountStack reads as "this
+    // path is deleted here". One path has one entry, so an entry already at path (a whiteout or not) is
+    // replaced. Add, by contrast, still refuses a path that exists. Saving it sets version_minor 1.
+    public void AddWhiteout(string path)
+    {
+        if (string.IsNullOrEmpty(path)) throw new ArgumentException("entry path is empty");
+        EntryPath.Require(path); // spec sect. 6
+        var whiteout = new Entry
+        {
+            Path = path, Type = EntryType.Whiteout, Compress = false, ContentHash = Hashing.HashContent(ReadOnlySpan<byte>.Empty),
+        };
+        if (_index.TryGetValue(path, out int i))
+        {
+            _entries[i] = whiteout;
+            return;
+        }
+        _index[path] = _entries.Count;
+        _entries.Add(whiteout);
     }
 
     public bool Remove(string path)
@@ -370,6 +392,7 @@ public sealed partial class Archive : IDisposable
         switch (e.Type)
         {
             case EntryType.Data:
+            case EntryType.Whiteout:
                 break;
             case EntryType.Image:
             {
@@ -405,6 +428,7 @@ public sealed partial class Archive : IDisposable
         switch (e.Type)
         {
             case EntryType.Data:
+            case EntryType.Whiteout:
                 break;
             case EntryType.Image:
                 e.Image = new ImageMeta { Width = r.U16(), Height = r.U16(), LogicalW = r.U16(), LogicalH = r.U16() };
@@ -451,6 +475,7 @@ public sealed partial class Archive : IDisposable
 
     private SaveKind PlanEntry(Entry e, bool encrypting, byte[]? keyArr, bool recompress)
     {
+        if (e.Type == EntryType.Whiteout) return SaveKind.Encode; // no blob: the record alone is written
         var blob = e.Blob;
         // No blob: added or edited in memory. A blob whose files were closed (Dispose) cannot be
         // copied; a resident payload is then encoded as before, and one that is not fails on its read.
@@ -611,10 +636,13 @@ public sealed partial class Archive : IDisposable
     // if they all pass, roll-forward would refuse those ".tmp" files (the current set verifies), so
     // they are stale and the save goes on and replaces or removes them as usual. Otherwise (a failure,
     // or a save to any other set) it refuses before writing anything.
-    private void CheckStandingTempFiles(string basePath)
+    //
+    // Returns the stale ".tmp" files that stand (empty when none): the save removes them before it creates
+    // its own ".tmp" files exclusively (spec sect. 8, HBA-0071). A refusal touches nothing.
+    private IReadOnlyList<string> CheckStandingTempFiles(string basePath)
     {
         var standing = FindSaveTempFiles(basePath);
-        if (standing.Count == 0) return;
+        if (standing.Count == 0) return standing;
         string refusal = $"interrupted save files present: {string.Join(", ", standing)}; run finish-save";
 
         var source = _source;
@@ -638,7 +666,7 @@ public sealed partial class Archive : IDisposable
         {
             failures = new[] { (source.PrimaryPath, ex.Message) };
         }
-        if (failures.Count == 0) return;
+        if (failures.Count == 0) return standing;
         var text = new StringBuilder($"save of {basePath} refused: the current set does not verify " +
             $"({failures.Count} {(failures.Count == 1 ? "entry fails" : "entries fail")})");
         foreach (var (path, error) in failures) text.Append($"\n  {path}: {error}");
@@ -689,6 +717,7 @@ public sealed partial class Archive : IDisposable
         for (int i = 0; i < count; i++)
         {
             var e = _entries[i];
+            if (e.Type == EntryType.Whiteout) continue; // takes no data space
             var blob = e.Blob;
             ulong size;
             if (kinds[i] == SaveKind.Encode)
@@ -747,7 +776,9 @@ public sealed partial class Archive : IDisposable
             throw new InvalidOperationException("a 32-byte key is required to save an encrypted archive");
         }
         byte[]? keyArr = encrypting ? key.ToArray() : null;
-        CheckStandingTempFiles(basePath);
+        // Stale ".tmp" files of an interrupted save of this set (verified stale above) go before the
+        // exclusive creates below; each is removed by name, and only after the check passed.
+        foreach (string stale in CheckStandingTempFiles(basePath)) File.Delete(stale);
 
         // What each entry needs, and the progress weight of it: a copied or re-encrypted byte counts
         // once or twice, plus once for each byte its check decodes, and a byte to compress EncodeWeight
@@ -782,7 +813,7 @@ public sealed partial class Archive : IDisposable
         var metaSz = new uint[count];
         for (int i = 0; i < count; i++)
         {
-            if (_entries[i].Type == EntryType.Data) continue;
+            if (_entries[i].Type is EntryType.Data or EntryType.Whiteout) continue; // no meta: meta_offset stays 0
             metaOff[i] = (uint)metaW.Length;
             SerializeMeta(metaW, _entries[i]);
             metaSz[i] = (uint)metaW.Length - metaOff[i];
@@ -869,6 +900,7 @@ public sealed partial class Archive : IDisposable
         var written = new List<string> { basePath };
         var swaps = new List<(string Final, string Tmp)> { (basePath, basePath + ".tmp") };
         int swapped = 0;
+        var created = new List<string>(); // the ".tmp" files this save created: the only ones its cleanup may delete
         var ends = new List<ulong>(); // ends[v] = logical end of volume v
         ulong footerAbs = 0;
         DurableFile.Writer? primary = null, sidecar = null;
@@ -885,7 +917,8 @@ public sealed partial class Archive : IDisposable
             // second time. Memory stays at the largest entry. A corrupt entry is recorded and
             // nothing more is written: the rest of the pass only checks, so that the refusal names
             // every corrupt entry, not just the first.
-            primary = new DurableFile.Writer(basePath + ".tmp", Format.HeaderSize);
+            primary = new DurableFile.Writer(basePath + ".tmp", Format.HeaderSize); // exclusive: throws if it exists
+            created.Add(basePath + ".tmp");
             using var scratch = new DecodeScratch();
             var failures = new List<(string Path, string Error)>();
             // Shared (deduplicated) blobs, spec sect. 4 (HBA-0052): an unencrypted blob copied unchanged
@@ -900,6 +933,15 @@ public sealed partial class Archive : IDisposable
             for (int i = 0; i < count; i++)
             {
                 var e = _entries[i];
+                if (e.Type == EntryType.Whiteout)
+                {
+                    // Spec sect. 5: no blob, so nothing is read, encrypted or placed; the record's content
+                    // fields are all zero (the nonce too) and its hash is that of empty input.
+                    nonces[i] = new byte[Format.AeadNonceSize];
+                    hashes[i] = e.ContentHash;
+                    doneWeight += weights[i];
+                    continue;
+                }
                 var blob = e.Blob;
                 ArraySegment<byte> stored = default;
                 bool shareable = kinds[i] == SaveKind.Copy && (blob!.Flags & Format.EntryFlagEncrypted) == 0;
@@ -1005,6 +1047,7 @@ public sealed partial class Archive : IDisposable
                     // does not leave its ".tmp" behind.
                     swaps.Add((name, name + ".tmp"));
                     sidecar = new DurableFile.Writer(name + ".tmp", 0);
+                    created.Add(name + ".tmp");
                     written.Add(name);
                 }
                 var volume = sidecar ?? primary;
@@ -1131,7 +1174,8 @@ public sealed partial class Archive : IDisposable
 
             var header = new ByteWriter();
             header.PutBytes(Format.Magic);
-            header.PutU16(Format.VersionMinor);
+            // Spec sect. 5: 1 when a whiteout is held, else 0, so archives without one stay readable by older readers.
+            header.PutU16(_entries.Any(e => e.Type == EntryType.Whiteout) ? Format.VersionMinorWhiteout : Format.VersionMinor);
             ushort headerFlags = 0;
             if (dictStored != 0) headerFlags |= Format.HeaderFlagHasDictionary;
             if (encrypting) headerFlags |= Format.HeaderFlagAnyEncrypted;
@@ -1183,7 +1227,7 @@ public sealed partial class Archive : IDisposable
             sidecar?.Dispose();
             if (swapped == 0)
             {
-                foreach (var (_, tmp) in swaps)
+                foreach (string tmp in created) // never a ".tmp" this save did not create (spec sect. 8)
                 {
                     try { File.Delete(tmp); } catch { /* best effort; a leftover .tmp is inert */ }
                 }
@@ -1231,6 +1275,7 @@ public sealed partial class Archive : IDisposable
             for (int i = 0; i < count; i++)
             {
                 var e = _entries[i];
+                if (e.Type == EntryType.Whiteout) continue; // no blob to point at
                 var rebound = new Blob
                 {
                     Volumes = saved, Offset = dataOffsets[i], Stored = storedSizes[i], Raw = rawSizes[i],
@@ -1350,9 +1395,9 @@ public sealed partial class Archive : IDisposable
             if (r.U8() != expected) throw new InvalidDataException("bad magic (not an HBA1 archive)");
         }
         ushort version = r.U16();
-        if (version > Format.VersionMinor)
+        if (version > Format.MaxVersionMinor)
         {
-            throw new InvalidDataException($"archive minor version {version} is newer than supported {Format.VersionMinor}");
+            throw new InvalidDataException($"archive minor version {version} is newer than supported {Format.MaxVersionMinor}");
         }
         ushort headerFlags = r.U16();
 
@@ -1614,7 +1659,7 @@ public sealed partial class Archive : IDisposable
         // The sections were checked above to lie inside the trailer, the index at entry_count * 80 bytes.
         ReadRecords(arc, trailer.AsSpan(Rel(indexAbs), checked((int)indexSize)),
             trailer.AsSpan(Rel(pathAbs), checked((int)pathSize)), trailer.AsSpan(Rel(metaAbs), checked((int)metaSize)),
-            entryCount, volumes, keyArr, encrypted, (headerFlags & Format.HeaderFlagAnyEncrypted) != 0, spannedLen != 0);
+            entryCount, volumes, keyArr, encrypted, (headerFlags & Format.HeaderFlagAnyEncrypted) != 0, spannedLen != 0, version);
         arc._source = volumes;
         arc.RebuildIndex();
         return arc;
@@ -1626,8 +1671,9 @@ public sealed partial class Archive : IDisposable
     // where its payload lives.
     private static void ReadRecords(Archive arc, ReadOnlySpan<byte> index, ReadOnlySpan<byte> pathBlob,
         ReadOnlySpan<byte> meta, uint entryCount, VolumeSet volumes, byte[]? keyArr, bool encrypted,
-        bool headerAnyEncrypted, bool spanned)
+        bool headerAnyEncrypted, bool spanned, ushort versionMinor)
     {
+        byte[] emptyHash = Hashing.HashContent(ReadOnlySpan<byte>.Empty);
         const ushort knownEntryFlags = Format.EntryFlagZstd | Format.EntryFlagEncrypted | Format.EntryFlagDict | Format.EntryFlagDead;
         ulong pathSize = (ulong)pathBlob.Length, metaSize = (ulong)meta.Length;
         for (uint i = 0; i < entryCount; i++)
@@ -1644,6 +1690,24 @@ public sealed partial class Archive : IDisposable
             uint metaOff = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(58));
             uint metaSz = BinaryPrimitives.ReadUInt32LittleEndian(rec.Slice(62));
 
+            if (type > (ushort)EntryType.Whiteout)
+            {
+                throw new InvalidDataException($"corrupt archive: unsupported entry type {type}");
+            }
+            if (type == (ushort)EntryType.Whiteout)
+            {
+                // Spec sect. 5 and 10: every content field of a whiteout is zero, its hash is that of empty input.
+                string? bad =
+                    versionMinor < Format.VersionMinorWhiteout ? "needs version_minor 1 or higher" :
+                    entryOffset != 0 ? "data_offset is not 0" :
+                    stored != 0 ? "stored_size is not 0" :
+                    raw != 0 ? "raw_size is not 0" :
+                    flags != 0 ? "entry_flags is not 0" :
+                    metaOff != 0 || metaSz != 0 ? "meta_offset and meta_size are not 0" :
+                    rec.Slice(66, Format.AeadNonceSize).IndexOfAnyExcept((byte)0) >= 0 ? "nonce is not all zero" :
+                    !rec.Slice(0, 16).SequenceEqual(emptyHash) ? "content_hash is not the hash of empty input" : null;
+                if (bad != null) throw new InvalidDataException($"corrupt archive: entry {i}: whiteout record {bad}");
+            }
             if ((flags & ~knownEntryFlags) != 0 || reserved != 0)
             {
                 throw new InvalidDataException(
@@ -1690,6 +1754,13 @@ public sealed partial class Archive : IDisposable
                 // as stored, compressed or not (spec sect. 8).
                 Compress = (EntryType)type != EntryType.Audio,
             };
+
+            if (e.Type == EntryType.Whiteout)
+            {
+                e.Compress = false;
+                arc._entries.Add(e); // no blob: there is nothing on disk to read or verify
+                continue;
+            }
 
             if (metaSz > 0 && e.Type != EntryType.Data)
             {

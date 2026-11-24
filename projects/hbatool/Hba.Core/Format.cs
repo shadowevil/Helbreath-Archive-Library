@@ -11,6 +11,7 @@ public enum EntryType : ushort
     Image = 1,
     Spritesheet = 2,
     Audio = 3,
+    Whiteout = 4, // spec sect. 5 (HBA-0072): a deletion marker with no content, for a MountStack
 }
 
 public enum EncryptionAlgo : uint
@@ -62,7 +63,11 @@ public static class Format
 {
     public static readonly byte[] Magic = { (byte)'H', (byte)'B', (byte)'A', (byte)'1' };
 
+    // version_minor a writer records for an archive without whiteouts; one with a whiteout records
+    // VersionMinorWhiteout (spec sect. 5). A reader accepts both, and refuses anything above MaxVersionMinor.
     public const ushort VersionMinor = 0;
+    public const ushort VersionMinorWhiteout = 1;
+    public const ushort MaxVersionMinor = 1;
 
     public const int HeaderSize = 128;
     public const int EntryRecordSize = 80;

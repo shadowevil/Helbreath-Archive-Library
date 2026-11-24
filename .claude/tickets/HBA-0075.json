@@ -1,0 +1,23 @@
+{
+  "id": "HBA-0075",
+  "summary": "Linux: mount during concurrent re-save failed once with ENODATA on the WSL Windows-drive mount",
+  "status": "blocked",
+  "severity": "low",
+  "owner_area": "native",
+  "target_patch": "next",
+  "tags": [
+    10,
+    1
+  ],
+  "author": "pm",
+  "created": "2026-11-24T22:30:34Z",
+  "updated": "2026-11-24T22:30:34Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": [
+      "HBA-0071"
+    ]
+  },
+  "body": "Rank: 5/10 - a mount failing during concurrent re-saves on Linux could be a real reader bug; it failed closed (no wrong bytes) and is unexplained.\n\nOn 2026-11-24 the native agent saw hbacli selftest test 24 (open() of a spanned set during concurrent re-saves) fail once on Linux (WSL, GCC, Debug) with ENODATA (errno 61), on the WSL mount of the Windows drive (DrvFs, /mnt/c). The failure was an error, never wrong bytes. Its probes were clean and the next 11 runs passed (measured: 1 of 12). It cannot tell a DrvFs quirk from a code bug without a scratch folder on a native Linux file system (ext4), which is outside this repo and needs the user's permission.\n\n**Done when:** test 24 runs 20+ times on ext4 with no failure, or the ENODATA source is found and fixed.\n\nSource: native agent report, HBA-0071/0072 work, 2026-11-24.\n"
+}

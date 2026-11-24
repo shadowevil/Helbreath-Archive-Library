@@ -4,14 +4,25 @@
 #include "phase_timer.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <format>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 
-// Win32 file IO for mounts: an overlapped read handle and positional reads. With codec.cpp and
-// durable_file.cpp, one of the Windows-only translation units in the library.
+// File IO for mounts, one backend per platform in this file: on Windows an overlapped read handle
+// and positional reads; elsewhere a POSIX descriptor and pread(2). codec.cpp (AES-GCM) and
+// durable_file.cpp (the atomic save) are split the same way.
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#ifdef _WIN32
 
 namespace hb::hba::detail
 {
@@ -194,3 +205,139 @@ bool mounted_file::still_at_path() const
 }
 
 } // namespace hb::hba::detail
+
+#else // POSIX
+
+namespace hb::hba::detail
+{
+
+namespace
+{
+
+constexpr std::size_t read_chunk = 1u << 30; // pread moves at most about 2 GiB per call on Linux
+
+[[nodiscard]] std::string errno_text(int error)
+{
+	return std::format("errno {}: {}", error, std::generic_category().message(error));
+}
+
+[[noreturn]] void throw_read_failed(const std::filesystem::path& path, int error)
+{
+	throw std::runtime_error(std::format("hba: read failed for {} ({})", detail::path_text(path), errno_text(error)));
+}
+
+// Which file a name or descriptor refers to: the device and the inode number.
+void identify(const struct stat& info, std::uint64_t& volume, std::array<std::uint8_t, 16>& id)
+{
+	volume = static_cast<std::uint64_t>(info.st_dev);
+	const std::uint64_t inode = static_cast<std::uint64_t>(info.st_ino);
+	id.fill(0);
+	std::memcpy(id.data(), &inode, sizeof(inode));
+}
+
+} // namespace
+
+mounted_file::mounted_file(const std::filesystem::path& path) : m_path(path), m_handle(-1)
+{
+	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+	{
+		const int error = errno;
+		throw std::runtime_error(std::format("hba: cannot open {} ({})", detail::path_text(path), errno_text(error)));
+	}
+	struct stat info{};
+	if (::fstat(fd, &info) != 0)
+	{
+		const int error = errno;
+		::close(fd);
+		throw std::runtime_error(std::format("hba: cannot size {} ({})", detail::path_text(path), errno_text(error)));
+	}
+	// open(2) also opens a directory for reading, which CreateFileW refuses: only a regular file is
+	// an archive volume.
+	if (!S_ISREG(info.st_mode))
+	{
+		::close(fd);
+		throw std::runtime_error(std::format("hba: cannot open {} (not a regular file)", detail::path_text(path)));
+	}
+	m_handle = fd;
+	m_size = static_cast<std::uint64_t>(info.st_size);
+	m_identified = true;
+	identify(info, m_volume_serial, m_file_id);
+}
+
+mounted_file::~mounted_file()
+{
+	release();
+}
+
+void mounted_file::release()
+{
+	const int fd = m_handle.exchange(-1);
+	if (fd >= 0)
+	{
+		::close(fd);
+	}
+}
+
+bool mounted_file::released() const
+{
+	return m_handle.load() < 0;
+}
+
+void mounted_file::read_at(std::uint64_t offset, std::span<std::uint8_t> out) const
+{
+	if (out.empty())
+	{
+		return;
+	}
+	const int fd = m_handle.load();
+	if (fd < 0)
+	{
+		throw std::runtime_error(std::format(
+			"hba: {} is no longer held open: a save replaced it on a file system that cannot replace an open "
+			"file; open the archive again",
+			detail::path_text(m_path)));
+	}
+	const phase_timer timer(phase::read, out.size());
+	// pread(2) takes its own offset and leaves the descriptor's alone, so reads on several threads
+	// run in parallel. A short count is not an error (a regular file seldom gives one); only end of
+	// file, a count of 0, is.
+	std::size_t total = 0;
+	while (total < out.size())
+	{
+		const std::size_t want = std::min(out.size() - total, read_chunk);
+		const std::uint64_t at = offset + total;
+		const ssize_t got = ::pread(fd, out.data() + total, want, static_cast<off_t>(at));
+		if (got < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			throw_read_failed(m_path, errno);
+		}
+		if (got == 0)
+		{
+			throw std::runtime_error(std::format("hba: short read from {} ({} of {} bytes at offset {})",
+			                                     detail::path_text(m_path), total, out.size(), offset));
+		}
+		total += static_cast<std::size_t>(got);
+	}
+}
+
+bool mounted_file::still_at_path() const
+{
+	struct stat info{};
+	if (::stat(m_path.c_str(), &info) != 0)
+	{
+		return false; // deleted, or replaced and not there yet
+	}
+	std::uint64_t volume = 0;
+	std::array<std::uint8_t, 16> id{};
+	identify(info, volume, id);
+	return volume == m_volume_serial && id == m_file_id;
+}
+
+} // namespace hb::hba::detail
+
+#endif

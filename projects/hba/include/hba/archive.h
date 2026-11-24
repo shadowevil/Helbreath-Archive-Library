@@ -41,8 +41,9 @@ class mounted_file; // a volume held open by a mount (src/mounted_file.h)
 }
 
 // Exactly one alternative is populated; its index maps 1:1 onto entry_type
-// (monostate = data, image_meta = image, spritesheet_meta = spritesheet, audio_meta = audio).
-using entry_meta = std::variant<std::monostate, image_meta, spritesheet_meta, audio_meta>;
+// (monostate = data, image_meta = image, spritesheet_meta = spritesheet, audio_meta = audio,
+// whiteout_meta = whiteout; HBA-0072).
+using entry_meta = std::variant<std::monostate, image_meta, spritesheet_meta, audio_meta, whiteout_meta>;
 
 struct entry
 {
@@ -315,7 +316,8 @@ public:
 	                                   std::span<const std::uint8_t> key = {});
 
 	// Reads and decodes a single entry's payload on demand, from the files a mount() or edit()
-	// holds. Returns empty if the path is absent. Throws std::runtime_error if the decoded bytes
+	// holds. Returns empty if the path is absent. Throws std::runtime_error ("'<path>' is a whiteout")
+	// when the entry is a whiteout, which has no content (HBA-0072). Throws std::runtime_error if the decoded bytes
 	// do not match the entry's content_hash (spec sect. 4 read-side check); unverified bytes are
 	// never returned. Safe to call from several threads at once on one archive; their reads run in
 	// parallel. For an entry whose payload is in memory (every entry of an open()ed archive, which
@@ -362,11 +364,20 @@ public:
 
 	[[nodiscard]] const std::vector<std::uint8_t>& dictionary() const { return m_dictionary; }
 
-	// Adds a new entry; throws if the path already exists. content_hash is computed here.
+	// Adds a new entry; throws if the path already exists. content_hash is computed here. An entry
+	// of type whiteout is refused: add_whiteout makes one.
 	void add(entry item);
 
-	// Adds or replaces the entry at item.path.
+	// Adds or replaces the entry at item.path. An entry of type whiteout is refused, as by add.
 	void put(entry item);
+
+	// Adds a whiteout for path (spec sect. 5, HBA-0072): a deletion marker with no content that a
+	// mount_stack (hba/mount_stack.h) reads as "this path is deleted here", hiding the path in every
+	// lower layer. One path has one entry, so any entry already at path (a whiteout or not) is
+	// replaced. The path must be valid (invalid_path_reason). A save of an archive holding a whiteout
+	// records version_minor 1. Reading a whiteout's content (materialize) throws "'<path>' is a
+	// whiteout"; open() and verify skip it (there is no blob). Throws on a mounted() archive.
+	void add_whiteout(std::string_view path);
 
 	// Removes the entry at exactly path. Returns false if it was not present.
 	bool remove(std::string_view path);
@@ -479,8 +490,10 @@ private:
 	[[nodiscard]] static std::vector<std::filesystem::path> standing_temp_targets(const std::filesystem::path& path);
 
 	// Spec sect. 8, standing ".tmp" files (HBA-0051): throws, before a save writes anything, when a
-	// ".tmp" sibling of one of `targets` exists and the save may not overwrite it.
-	void check_standing_temps(const std::filesystem::path& path, std::span<const std::filesystem::path> targets) const;
+	// ".tmp" sibling of one of `targets` exists and the save may not overwrite it. Else returns the
+	// standing ".tmp" files, all proven stale, that the save may remove (empty when none stand).
+	[[nodiscard]] std::vector<std::filesystem::path> check_standing_temps(
+		const std::filesystem::path& path, std::span<const std::filesystem::path> targets) const;
 
 	// After a successful save (HBA-0046): re-reads the directory of the files just written at path
 	// and makes this archive read from them, keeping the payloads it holds in memory.

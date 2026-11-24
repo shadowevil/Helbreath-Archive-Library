@@ -33,8 +33,21 @@ internal static class DurableFile
             _path = path;
             _headLength = headLength;
             // No sharing while it is written: nothing else may read a half-written temp.
-            _fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, bufferSize: 1 << 16);
-            _fs.Write(new byte[headLength]);
+            // CreateNew: exclusive (spec sect. 8, HBA-0071). A name that already exists makes this throw
+            // IOException and is neither truncated nor deleted: it was not created by this writer.
+            _fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 1 << 16);
+            try
+            {
+                _fs.Write(new byte[headLength]);
+            }
+            catch
+            {
+                // The file exists now and is this writer's: no caller holds the writer, so remove it here.
+                _fs.Dispose();
+                _fs = null;
+                try { File.Delete(path); } catch { /* best effort; a leftover .tmp is inert */ }
+                throw;
+            }
             _length = headLength;
         }
 

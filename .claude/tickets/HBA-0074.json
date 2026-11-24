@@ -1,0 +1,22 @@
+{
+  "id": "HBA-0074",
+  "summary": "Hba.Core regression tests from hba-19 were never committed (lived in scratch)",
+  "status": "verified",
+  "severity": "medium",
+  "owner_area": "dotnet",
+  "target_patch": "next",
+  "tags": [
+    6,
+    14,
+    13
+  ],
+  "author": "pm",
+  "created": "2026-11-24T21:17:05Z",
+  "updated": "2026-11-24T21:28:59Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Rank: 6/10 - the C# side's regression tests were never kept, so a later change can break a fixed rule unseen; xcheck covers CLI behaviour only.\n\nThe hba-19 wave reported an Hba.Core suite of 105 -> 137 tests passing in Debug and Release (dev-changelog of 17cdaa1, tickets closed on it). No test project was ever committed: `git log --all -- '*Test*'` is empty, and on 2026-11-24 the dotnet agent found no test project and created `projects/hbatool/Hba.Tests` (a console runner, 17 whiteout/mount-stack tests). The 137 tests lived in the agent's gitignored scratch folder, which is deleted before each report (measured: git history; agent report 2026-11-24).\n\n**Done when:** the hba-19 regression cases with the highest value (open-time validation, path rules incl. device names, standing .tmp incl. gaps, cap 0, shared blobs, wrong key, min part size, level range, surrogate refusal) are in `Hba.Tests`, run in Debug and Release, and the dotnet brief says tests live in `Hba.Tests`, not scratch.\n\nSource: PM check, 2026-11-24.\n\n**Progress, 2026-11-24:** Hba.Tests grows 17 -> 59 tests (open rules 10, path rules 10, save rules 16, hbacs process 6); 59/59 Debug and Release, builds 0/0 (agent-measured). dotnet brief now says tests live in Hba.Tests. Waiting on: commit with the hba-23 set.\n"
+}

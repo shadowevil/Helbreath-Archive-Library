@@ -15,7 +15,12 @@ namespace hb::hba
 
 inline constexpr std::array<std::uint8_t, 4> magic = {'H', 'B', 'A', '1'};
 
+// header.version_minor (spec sect. 2 and 5): a writer records format_version_minor for an archive
+// without whiteouts, so it stays readable by version 0 readers, and format_version_minor_whiteout
+// for one that holds a whiteout. A reader accepts every version up to format_version_minor_max.
 inline constexpr std::uint16_t format_version_minor = 0;
+inline constexpr std::uint16_t format_version_minor_whiteout = 1;
+inline constexpr std::uint16_t format_version_minor_max = 1;
 
 // Fixed-size regions (bytes). Frozen: growing a record means a version bump (spec sec 11).
 inline constexpr std::size_t header_size = 128;
@@ -43,6 +48,7 @@ enum class entry_type : std::uint16_t
 	image = 1,
 	spritesheet = 2,
 	audio = 3,
+	whiteout = 4, // spec sect. 5 (HBA-0072): a deletion marker with no content, for a mount_stack
 };
 
 enum class encryption_algo : std::uint32_t
@@ -101,6 +107,11 @@ struct audio_meta
 	std::uint16_t channels = 0;
 	audio_codec codec = audio_codec::wav_pcm;
 	std::uint32_t frame_count = 0; // sample frames; 0 if unknown without decode
+};
+
+// type = 4 (whiteout, spec sect. 5): no meta record and no content. archive::add_whiteout makes one.
+struct whiteout_meta
+{
 };
 
 } // namespace hb::hba

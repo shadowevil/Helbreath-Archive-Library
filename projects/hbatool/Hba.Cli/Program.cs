@@ -15,6 +15,9 @@ Usage:
   hbacs genkey   <keyfile>
   hbacs peek     <archive.hba> [--json]
   hbacs add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [--keyfile <k>]
+  hbacs whiteout <archive.hba> <path> [--keyfile <k>]
+  hbacs stack list <layer0.hba> <layer1.hba> ... [--json] [--keyfile <k>]
+  hbacs stack find <path> <layer0.hba> <layer1.hba> ... [--keyfile <k>]
   hbacs list     <archive.hba> [--json] [--keyfile <k>]
   hbacs tree     <archive.hba> [--keyfile <k>]
   hbacs inspect  <archive.hba> <path> [--json] [--keyfile <k>]
@@ -30,6 +33,9 @@ Usage:
   hbacs finish-save <archive.hba> [--json] [--keyfile <k>]
   hbacs convert-client <client-root> <out-root> [--level N] [--part-mb N] [--no-split]
 
+'whiteout' adds a deletion marker for <path> (replacing any entry there); 'stack' resolves paths over layers
+given base first, top last: the top-most layer with the path serves it, a whiteout hides it ('stack find'
+exits 1 when hidden or not found). 'extract' of a whiteout fails; 'extract-all' skips them.
 'peek' reads only the header (no key needed): a hint of what the file is, not a check; open is authoritative.
 Every command that saves keeps a spanned set spanned at its recorded part size; 'split' changes
 the part size ('--part-size 0' writes one file). 'finish-save' completes a save that was
@@ -50,7 +56,7 @@ const int DefaultDictionaryCapacity = 112640;
 var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
 
 // Commands whose failure on an archive gets the finish-save hint when '.tmp' files stand next to it.
-string[] archiveCommands = { "add", "list", "tree", "inspect", "extract", "extract-all", "remove", "move", "train-dict", "compact",
+string[] archiveCommands = { "add", "whiteout", "list", "tree", "inspect", "extract", "extract-all", "remove", "move", "train-dict", "compact",
     "stats", "verify", "split" };
 
 if (args.Length == 0)
@@ -140,6 +146,51 @@ try
         // no payload is read or decoded and one corrupt entry cannot abort them. verify and extract
         // are the commands that read payloads. On an encrypted archive, list, tree, inspect, stats and
         // verify first check the key (OpenKeyChecked: a few small blobs' AEAD tags) and refuse a wrong one.
+        // A whiteout (spec sect. 5) replaces whatever the archive holds at the path and hides it in any lower
+        // layer of a mount stack; the archive is saved in place, version_minor 1.
+        case "whiteout" when args.Length >= 3:
+        {
+            int level = ParseLevel(args);
+            using var arc = OpenKeyChecked(args[1], key);
+            arc.AddWhiteout(args[2]);
+            arc.Save(args[1], key, level, recompress: HasFlag(args, "--recompress"));
+            Console.WriteLine($"added whiteout {args[2]}");
+            return 0;
+        }
+
+        // The layers are given bottom (base) first, top last (spec sect. 13). Every encrypted layer is
+        // opened with the one --keyfile.
+        case "stack" when args.Length >= 2 && args[1] == "list":
+        {
+            using var stack = OpenStack(args, 2, key);
+            var rows = stack.List();
+            if (json)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { paths = rows.Select(r => new { path = r.Path, layer = r.Layer.Name }) }, jsonOpts));
+                return 0;
+            }
+            foreach (var r in rows) Console.WriteLine($"{r.Path}\t{r.Layer.Name}");
+            return 0;
+        }
+
+        case "stack" when args.Length >= 4 && args[1] == "find":
+        {
+            using var stack = OpenStack(args, 3, key);
+            var found = stack.Find(args[2]);
+            switch (found.Kind)
+            {
+                case MountFindKind.Served:
+                    Console.WriteLine($"served by {found.Layer!.Name}");
+                    return 0;
+                case MountFindKind.HiddenByWhiteout:
+                    Console.WriteLine($"hidden by whiteout in {found.Layer!.Name}");
+                    return 1;
+                default:
+                    Console.WriteLine("not found");
+                    return 1;
+            }
+        }
+
         case "list" when args.Length >= 2:
         {
             using var arc = OpenKeyChecked(args[1], key);
@@ -228,6 +279,7 @@ try
             var targets = new List<(Entry Entry, string File)>();
             foreach (var e in arc.Entries())
             {
+                if (e.Type == EntryType.Whiteout) continue; // a deletion marker has no content to write
                 string target = Path.GetFullPath(Path.Combine(outDir, e.Path));
                 if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
                 {
@@ -279,7 +331,7 @@ try
                 e.Unload();
                 writtenCount++;
             }
-            Console.WriteLine($"extracted {arc.Count} entries -> {args[2]}");
+            Console.WriteLine($"extracted {writtenCount} entries -> {args[2]}");
             return 0;
         }
 
@@ -768,6 +820,27 @@ static void PrintProfile(double wallMs)
 // Opens an archive and, when it is encrypted, checks the key against a few of its entries
 // (Archive.VerifyKey): a wrong key throws WrongKeyException instead of reading as an archive whose
 // metadata lists fine and whose every entry fails. A missing key is refused by Open, as before.
+static MountStack OpenStack(string[] args, int first, byte[] key)
+{
+    var stack = new MountStack();
+    try
+    {
+        for (int i = first; i < args.Length; i++)
+        {
+            if (args[i] == "--keyfile") { i++; continue; }
+            if (args[i].StartsWith("--", StringComparison.Ordinal)) continue;
+            stack.Push(args[i], key); // bottom first: each layer goes on top of the last
+        }
+        if (stack.Count == 0) throw new InvalidOperationException("a stack needs at least one layer");
+        return stack;
+    }
+    catch
+    {
+        stack.Dispose();
+        throw;
+    }
+}
+
 static Archive OpenKeyChecked(string path, byte[] key)
 {
     var arc = Archive.Open(path, key);

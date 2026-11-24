@@ -37,6 +37,9 @@ fails on any disagreement between them, or between either one and the expected c
   cross    each CLI reads what the other wrote after compact --recompress --level 3 and split
   late     a standing p4.tmp past a gap (no p3) refuses a save needing >= 4 sidecars; the device
            names "CON .txt" and "nul .x" are invalid paths (spec sect. 6, 8)
+  whiteout whiteout records (spec sect. 5, 10): both CLIs write and read them, version_minor 1/0,
+           forged type 5 and malformed records refused; the mount stack (sect. 13): stack list /
+           stack find over a spanned base, a patch and an encrypted mod (HBA-0072)
 
 Entry-level lies under a valid trailer hash (a forged stored_size or raw_size, paths, flags)
 are built by forge.py, which reseals the trailer with XXH3-128 (HBA-0023 gap closed).
@@ -44,7 +47,7 @@ are built by forge.py, which reseals the trailer with XXH3-128 (HBA-0023 gap clo
 Usage:
   python tools/xcheck/xcheck.py [--config Debug|Release] [--real <a.hba> ...]
                                 [--only matrix,mutate,damage,keys,spanned,finish,golden,selftest,real,
-                                        rules,zstdframe,shared,standing,cap,wrongkey,cross]
+                                        rules,zstdframe,shared,standing,cap,wrongkey,cross,late,whiteout]
                                 [--hbacli <exe>] [--hbacs <exe>] [--keep]
                                 [--scratch <dir>] [--verbose]
   python tools/xcheck/xcheck.py --regen-golden [--regen-all] [--config Release]
@@ -89,7 +92,7 @@ VARIANTS = [
 ]
 GOLDEN_VARIANTS = ["clear", "dict", "enc", "spanned"]
 SECTIONS = ["matrix", "mutate", "damage", "keys", "spanned", "finish", "golden", "selftest", "real",
-            "rules", "zstdframe", "shared", "standing", "cap", "wrongkey", "cross", "late"]
+            "rules", "zstdframe", "shared", "standing", "cap", "wrongkey", "cross", "late", "whiteout"]
 
 # Spanned sets. A save reserves exactly the room the directory needs in the primary (HBA-0062), so
 # a cap only has to hold the directory plus one blob. The spanned sections add three incompressible
@@ -1829,6 +1832,143 @@ def run_late(report, clis, scratch):
                        ["verify", target], must=["corrupt archive: "])
 
 
+def whiteout_archive(report, label, writer, scratch, section):
+    """a/x.txt and b/y.txt added, then b/y.txt replaced by a whiteout and c/none.txt whited out."""
+    archive = scratch.set_dir(section)
+    source = scratch.unique(scratch.new_dir("inputs"), ".bin")
+    source.write_bytes(b"whiteout section payload\n" * 20)
+    steps = [["create", archive], ["add", archive, "a/x.txt", source, "--type", "data"],
+             ["add", archive, "b/y.txt", source, "--type", "data"], ["whiteout", archive, "b/y.txt"],
+             ["whiteout", archive, "c/none.txt"]]
+    for step in steps:
+        rc, out, err = writer.run(*step)
+        if not report.check("%s: %s %s" % (label, writer.name, step[0]), rc == 0, err or out):
+            return None
+    return archive
+
+
+def version_minor(archive):
+    return struct.unpack_from("<H", archive.read_bytes()[:8], 4)[0]
+
+
+def run_whiteout(report, clis, scratch):
+    """Whiteouts and the mount stack (spec sect. 5, 10, 13; HBA-0072; contract.md)."""
+    report.begin("whiteout")
+    made = {}
+    for writer in clis:
+        label = "whiteout/%s" % writer.name
+        archive = whiteout_archive(report, label, writer, scratch, "whiteout-single")
+        if archive is None:
+            continue
+        made[writer.name] = archive
+        report.check("%s: version_minor is 1 with a whiteout" % label, version_minor(archive) == 1,
+                     "version_minor %d" % version_minor(archive))
+        seen = {}
+        for reader in clis:
+            who = "%s: %s" % (label, reader.name)
+            rc, doc, err = reader.json("verify", archive)
+            report.check("%s verify" % who, rc == 0 and isinstance(doc, dict) and doc.get("ok") is True, err or doc)
+            rc, rows, err = reader.json("list", archive)
+            by_path = rows_by_path(rows)
+            report.check("%s list shows 3 entries, whiteouts typed whiteout" % who,
+                         rc == 0 and by_path is not None and set(by_path) == {"a/x.txt", "b/y.txt", "c/none.txt"}
+                         and by_path["b/y.txt"].get("type") == "whiteout" and by_path["c/none.txt"].get("type") == "whiteout"
+                         and by_path["a/x.txt"].get("type") == "data", "%s %s" % (err, rows))
+            rc, text, err = reader.run("list", archive)
+            seen[reader.name] = (rows, text.replace(str(archive), "<a>"))
+            target = scratch.unique(scratch.new_dir("out"), ".bin")
+            refuse(report, "%s extract of a whiteout fails" % who, reader, ["extract", archive, "b/y.txt", target],
+                   must=["'b/y.txt' is a whiteout"])
+            out_dir = scratch.unique(scratch.new_dir("out"), "")
+            rc, out, err = reader.run("extract-all", archive, out_dir)
+            written = sorted(tree_hashes(out_dir)) if out_dir.exists() else None
+            report.check("%s extract-all skips whiteouts" % who, rc == 0 and written == ["a/x.txt"],
+                         "exit %d, wrote %s, %s" % (rc, written, err or out))
+            report.check("%s extract-all counts files written (1)" % who, "extracted 1 entries" in out, out)
+        report.check("%s: both CLIs print the same list (json and text)" % label, seen[clis[0].name] == seen[clis[1].name],
+                     "%s VS %s" % (seen[clis[0].name], seen[clis[1].name]))
+        # Removing every whiteout (with the other CLI) returns the archive to version_minor 0.
+        other = clis[1] if writer is clis[0] else clis[0]
+        for path in ("b/y.txt", "c/none.txt"):
+            rc, out, err = other.run("remove", archive, path)
+            report.check("%s: %s remove whiteout %s" % (label, other.name, path), rc == 0, err or out)
+        report.check("%s: version_minor is 0 after the whiteouts are removed" % label, version_minor(archive) == 0,
+                     "version_minor %d" % version_minor(archive))
+    if len(made) == 2:
+        rows = [rows_by_path(c.json("list", made[c.name])[1]) for c in clis]
+        report.check("whiteout: both writers' archives are removed back to the same list", rows[0] == rows[1])
+
+    # Forged records: type 5, and a whiteout with stored_size set; both refused at open (list and verify).
+    for writer in clis:
+        label = "whiteout/%s" % writer.name
+        archive = whiteout_archive(report, label, writer, scratch, "whiteout-forge")
+        if archive is None:
+            continue
+        raw = archive.read_bytes()
+        report.check("%s: forge rebuild is byte-identical" % label, forge.Forge(raw).to_bytes() == raw)
+        for what, path, field, value in (("type 5", "a/x.txt", "type", 5), ("stored_size 1", "b/y.txt", "stored_size", 1)):
+            f = forge.Forge(raw)
+            f.set_rec(f.recs[f.index_of(path)], field, value)
+            target = put_forged(scratch, "whiteout-forged", f.to_bytes())
+            for reader in clis:
+                for command in ("list", "verify"):
+                    refuse(report, "%s: forged %s: %s %s refuses" % (label, what, reader.name, command), reader,
+                           [command, target], must=["corrupt archive: "])
+
+    # Stack: base (spanned) <- patch (replaced entry, whiteout) <- mod (encrypted).
+    rnd = random.Random(77)
+    base_files = {"keep/one.txt": b"base one\n" * 30, "shadow/two.txt": b"base two\n" * 30,
+                  "gone/three.txt": b"base three\n" * 30, "big/raw_a.bin": rnd.randbytes(600000),
+                  "big/raw_b.bin": rnd.randbytes(600000)}
+    patch_files = {"shadow/two.txt": b"patch two, replaced\n" * 30, "patch/four.txt": b"patch four\n" * 30}
+    mod_files = {"mod/five.txt": b"mod five\n" * 30}
+    key = scratch.unique(scratch.new_dir("keys"), ".key")
+    if not report.check("whiteout: genkey", clis[0].run("genkey", key)[0] == 0):
+        return
+    base = make_archive(report, "whiteout/base", clis[0], scratch, base_files, "whiteout-stack")
+    patch = make_archive(report, "whiteout/patch", clis[1], scratch, patch_files, "whiteout-stack")
+    mod = make_archive(report, "whiteout/mod", clis[1], scratch, mod_files, "whiteout-stack", encrypted=True, key=key)
+    if base is None or patch is None or mod is None:
+        return
+    rc, out, err = clis[0].run("split", base, "--part-size", SPAN_PART)
+    report.check("whiteout: base split", rc == 0 and len(sidecars_of(base)) >= 1, err or out)
+    rc, out, err = clis[1].run("whiteout", patch, "gone/three.txt")
+    report.check("whiteout: patch whiteout", rc == 0, err or out)
+    layers = [str(base), str(patch), str(mod)]
+    outs = {}
+    for reader in clis:
+        rc, out, err = reader.run("stack", "list", *layers, key=key)
+        rc2, doc, err2 = reader.json("stack", "list", *layers, key=key)
+        outs[reader.name] = (rc, out, rc2, doc)
+        report.check("whiteout: %s stack list ran" % reader.name, rc == 0 and rc2 == 0 and doc is not None,
+                     "%s %s" % (err, err2))
+    report.check("whiteout: stack list (text and json) identical", outs[clis[0].name] == outs[clis[1].name],
+                 "%s VS %s" % (outs[clis[0].name], outs[clis[1].name]))
+    expected = {"big/raw_a.bin": layers[0], "big/raw_b.bin": layers[0], "keep/one.txt": layers[0],
+                "mod/five.txt": layers[2], "patch/four.txt": layers[1], "shadow/two.txt": layers[1]}
+    doc = outs[clis[0].name][3]
+    got = {r.get("path"): r.get("layer") for r in doc.get("paths", [])} if isinstance(doc, dict) else None
+    report.check("whiteout: stack list serves the expected paths (gone/three.txt hidden, replaced entry from patch)",
+                 got == expected, "got %s" % got)
+    text_lines = outs[clis[0].name][1].splitlines()
+    report.check("whiteout: stack list text is path<TAB>layer, sorted by path",
+                 text_lines == ["%s\t%s" % (p, expected[p]) for p in sorted(expected)], str(text_lines))
+    for what, path, want_rc, want_text in (
+            ("served", "shadow/two.txt", 0, "served by %s" % layers[1]),
+            ("served from the base", "keep/one.txt", 0, "served by %s" % layers[0]),
+            ("served from the encrypted top", "mod/five.txt", 0, "served by %s" % layers[2]),
+            ("hidden by whiteout", "gone/three.txt", 1, "hidden by whiteout in %s" % layers[1]),
+            ("not found", "nope/none.txt", 1, "not found")):
+        for reader in clis:
+            rc, out, err = reader.run("stack", "find", path, *layers, key=key)
+            report.check("whiteout: %s stack find %s" % (reader.name, what),
+                         rc == want_rc and out.strip() == want_text, "exit %d, %s, %s" % (rc, out, err))
+    refuse(report, "whiteout: stack of an encrypted layer without a key is refused",
+           clis[0], ["stack", "list", *layers], must=["key"])
+    refuse(report, "whiteout: stack of an encrypted layer without a key is refused (hbacs)",
+           clis[1], ["stack", "list", *layers], must=["key"])
+
+
 def main():
     parser = argparse.ArgumentParser(description="Cross-check hbacli (C++) against hbacs (C#).")
     parser.add_argument("--config", default="Release", choices=["Debug", "Release"])
@@ -1911,6 +2051,8 @@ def main():
             run_cross(report, clis, scratch, span_files, span_inputs)
         if "late" in sections:
             run_late(report, clis, scratch)
+        if "whiteout" in sections:
+            run_whiteout(report, clis, scratch)
         if "selftest" in sections:
             run_selftest(report, clis, args.config)
         if "real" in sections:

@@ -10,5 +10,6 @@
   <Folder Name="/csharp/">
     <Project Path="projects/hbatool/Hba.Core/Hba.Core.csproj" Id="a1b2c3d4-0003-4a5b-8c7d-300000000001" />
     <Project Path="projects/hbatool/Hba.Cli/Hba.Cli.csproj" Id="a1b2c3d4-0003-4a5b-8c7d-300000000002" />
+    <Project Path="projects/hbatool/Hba.Tests/Hba.Tests.csproj" Id="a1b2c3d4-0003-4a5b-8c7d-300000000003" />
   </Folder>
 </Solution>
