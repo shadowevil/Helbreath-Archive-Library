@@ -1,7 +1,7 @@
 {
   "id": "HBA-0072",
   "summary": "Mount stack with override order (patch/mod layers) and whiteout entries, both libraries",
-  "status": "in_review",
+  "status": "done",
   "severity": "medium",
   "owner_area": "project",
   "target_patch": "next",
@@ -14,11 +14,13 @@
   ],
   "author": "user",
   "created": "2026-11-24T21:09:45Z",
-  "updated": "2026-11-24T22:40:04Z",
+  "updated": "2026-11-24T22:56:20Z",
   "links": {
-    "commits": [],
+    "commits": [
+      "1886e84"
+    ],
     "files": [],
     "tickets": []
   },
-  "body": "Requested by the user on 2026-11-24 in chat, on behalf of Helbreath-Heldenian-Project (C:\\Users\\ShadowEvil\\source\\Helbreath-Heldenian-Project), which is adopting HBA1 as its shipping format, links hb::hba, writes its own packer, and builds its client on Windows and Linux.\n\nWanted: mount several archives in priority order, a path in a higher layer shadowing the same path in lower ones (base set, patches, mod). API: mount/unmount in a given order; look up a path across the stack; report which layer served a path; list the stack's paths with shadowing resolved; optionally hide a lower entry (tombstone), with a spec change if needed. Spanned sets stay one layer.\n\nPM decision: a new entry type 4 `whiteout` (spec sect. 4/5) plus a normative mount-stack section; spec first, then native and dotnet in one change set.\n\n**Done when:** tests cover shadowing, unmount order, whiteouts and spanned layers in both libraries; xcheck covers whiteout archives written by each CLI.\n\n**Progress, 2026-11-24:** spec written (uncommitted): sect. 4 type 4, sect. 5 whiteout record rules and version_minor 1, sect. 10 type 0-4 validation, new sect. 13 Mount stack. CLI/API contract: working/.claude-working/pm/heldenian/contract.md. C# side dispatched; native follows the Linux port (same files).\n\n**Progress, 2026-11-24:** C# side done (Hba.Core whiteout + MountStack, hbacs whiteout / stack list / stack find, Hba.Tests 17 tests pass Debug and Release); read-only review PASS (no finding at 5+). Native side follows the Linux port.\n\n**Progress, 2026-11-24:** native side done: whiteout + mount_stack (include/hba/mount_stack.h), hbacli whiteout/stack; selftest case 33; 36 hbacli-vs-hbacs comparisons identical (agent-measured). Opus review and xcheck whiteout section running.\n\n**Progress, 2026-11-24:** finish-save whiteout fault (rank 8) fixed in native (first_entry_failure skips whiteouts; selftest case 33 checks added); C# already correct, 2 tests added (Hba.Tests 64/64). Opus re-review PASS. Final full xcheck running.\n"
+  "body": "Requested by the user on 2026-11-24 in chat, on behalf of Helbreath-Heldenian-Project (C:\\Users\\ShadowEvil\\source\\Helbreath-Heldenian-Project), which is adopting HBA1 as its shipping format, links hb::hba, writes its own packer, and builds its client on Windows and Linux.\n\nWanted: mount several archives in priority order, a path in a higher layer shadowing the same path in lower ones (base set, patches, mod). API: mount/unmount in a given order; look up a path across the stack; report which layer served a path; list the stack's paths with shadowing resolved; optionally hide a lower entry (tombstone), with a spec change if needed. Spanned sets stay one layer.\n\nPM decision: a new entry type 4 `whiteout` (spec sect. 4/5) plus a normative mount-stack section; spec first, then native and dotnet in one change set.\n\n**Done when:** tests cover shadowing, unmount order, whiteouts and spanned layers in both libraries; xcheck covers whiteout archives written by each CLI.\n\n**Progress, 2026-11-24:** spec written (uncommitted): sect. 4 type 4, sect. 5 whiteout record rules and version_minor 1, sect. 10 type 0-4 validation, new sect. 13 Mount stack. CLI/API contract: working/.claude-working/pm/heldenian/contract.md. C# side dispatched; native follows the Linux port (same files).\n\n**Progress, 2026-11-24:** C# side done (Hba.Core whiteout + MountStack, hbacs whiteout / stack list / stack find, Hba.Tests 17 tests pass Debug and Release); read-only review PASS (no finding at 5+). Native side follows the Linux port.\n\n**Progress, 2026-11-24:** native side done: whiteout + mount_stack (include/hba/mount_stack.h), hbacli whiteout/stack; selftest case 33; 36 hbacli-vs-hbacs comparisons identical (agent-measured). Opus review and xcheck whiteout section running.\n\n**Progress, 2026-11-24:** finish-save whiteout fault (rank 8) fixed in native (first_entry_failure skips whiteouts; selftest case 33 checks added); C# already correct, 2 tests added (Hba.Tests 64/64). Opus re-review PASS. Final full xcheck running.\n\n**Closed, 2026-11-24:** landed in 1886e84 on hba-23-heldenian. Verified: Spec sect. 4/5/10/13; both libraries and CLIs; C# review PASS, native review FAIL (finish-save with whiteouts, rank 8) -> fixed -> re-review PASS; Hba.Tests 64/64 both configs; native selftest case 33 PASS on both OSes; xcheck whiteout section (100 checks) inside the full runs Debug 8491/8491, Release 8490/8490.\n"
 }
