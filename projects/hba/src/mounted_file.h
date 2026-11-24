@@ -17,6 +17,11 @@
 // Nothing can write into the file in place while it is held; such an open fails with a sharing
 // violation. The one save it blocks is the MoveFileExW fallback, used on file systems without
 // POSIX rename: that save fails cleanly, and the file is unchanged.
+//
+// On POSIX the handle is a plain O_RDONLY descriptor. rename(2) replaces a file whatever holds it
+// open and this descriptor keeps reading the old file, as on Windows; but POSIX has no sharing
+// modes, so nothing stops another program writing into the file in place while it is held. Such a
+// write is caught by the size and content-hash checks every read makes, never misread.
 
 namespace hb::hba::detail
 {
@@ -53,11 +58,15 @@ public:
 
 private:
 	std::filesystem::path m_path;
+#ifdef _WIN32
 	std::atomic<void*> m_handle;            // Win32 HANDLE, opened overlapped; invalid once released
+#else
+	std::atomic<int> m_handle;              // POSIX file descriptor; -1 once released
+#endif
 	std::uint64_t m_size = 0;
 	bool m_identified = false;              // false when the file system gave no file id
-	std::uint64_t m_volume_serial = 0;      // with m_file_id: which file the handle holds
-	std::array<std::uint8_t, 16> m_file_id{};
+	std::uint64_t m_volume_serial = 0;      // with m_file_id: which file the handle holds (POSIX: st_dev)
+	std::array<std::uint8_t, 16> m_file_id{}; // POSIX: st_ino in the first 8 bytes
 };
 
 } // namespace hb::hba::detail

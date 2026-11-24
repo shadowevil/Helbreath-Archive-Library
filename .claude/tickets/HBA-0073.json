@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0073",
+  "summary": "Document the stable C++ write API for external packers in docs/hba/toolkit.md",
+  "status": "done",
+  "severity": "low",
+  "owner_area": "project",
+  "target_patch": "next",
+  "tags": [
+    5,
+    10,
+    7
+  ],
+  "author": "user",
+  "created": "2026-11-24T21:09:45Z",
+  "updated": "2026-11-24T22:56:20Z",
+  "links": {
+    "commits": [
+      "1886e84"
+    ],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by the user on 2026-11-24 in chat, on behalf of Helbreath-Heldenian-Project (C:\\Users\\ShadowEvil\\source\\Helbreath-Heldenian-Project), which is adopting HBA1 as its shipping format, links hb::hba, writes its own packer, and builds its client on Windows and Linux.\n\nThe Heldenian packer calls the C++ write API directly: one spritesheet entry per sprite (raw RGBA + frame table with pivots) and data entries for json and fonts. Confirm or document the calls for creating an archive, adding image/spritesheet/data/audio entries, spanning and saving, and note what is likely to change.\n\n**Done when:** `docs/hba/toolkit.md` has the write-API section, checked against `include/hba/archive.h` and a compiled example.\n\n**Progress, 2026-11-24:** docs/hba/toolkit.md sect. 8 (write API table, likely changes) and docs/hba/examples/pack_example.cpp written. Waiting on: a compile of the example on Windows and Linux after the Linux port lands.\n\n**Progress, 2026-11-24:** pack_example.cpp compiles with GCC 13.3 -std=c++20 -Wall -Wextra (0 warnings) against the Linux CMake build and with MSVC /W4 against the MSBuild Release libs (0 warnings); both binaries run and write an archive that hbacli verify passes on Linux and Windows (measured).\n\n**Closed, 2026-11-24:** landed in 1886e84 on hba-23-heldenian. Verified: docs/hba/toolkit.md sect. 8 and docs/hba/examples/pack_example.cpp; example compiles with GCC -Wall -Wextra and MSVC /W4 with 0 warnings and its output verifies on Linux and Windows.\n"
+}

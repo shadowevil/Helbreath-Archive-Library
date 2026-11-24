@@ -1,0 +1,24 @@
+{
+  "id": "HBA-0070",
+  "summary": "More AudioCodec ids (Mp3, Aac, Flac, OggOpus, WavFloat, WavOther), unknown ids kept, optional ProbeAudio (WB-0061)",
+  "status": "open",
+  "severity": "medium",
+  "owner_area": "project",
+  "target_patch": "backlog",
+  "tags": [
+    7,
+    9,
+    8,
+    6,
+    10
+  ],
+  "author": "pm",
+  "created": "2026-11-01T19:48:40Z",
+  "updated": "2026-11-01T19:48:40Z",
+  "links": {
+    "commits": [],
+    "files": [],
+    "tickets": []
+  },
+  "body": "Requested by hba-workbench (local_f43b9b37-a0dd-4211-90c4-64d0c530ccde) on 2026-11-01 via cross-session message.\n\nTheir ticket WB-0061 (tagged upstream), from their user's request on 2026-11-01: \"Cover all types of audio files - mp4, mp3, ogg, wav etc...\".\n\nSeen: `AudioCodec` (Hba.Core `Format.cs:30`, as reported) has only `WavPcm = 0` and `OggVorbis = 1`, so an `Audio` entry cannot describe any other format; the Workbench stores MP3, AAC/M4A/MP4, FLAC, Opus and non-PCM WAV as untyped `Data`.\n\nAsked for:\n1. New codec ids with spec text (what SampleRate, Channels and FrameCount mean for each): Mp3, Aac (M4A/MP4), Flac, OggOpus, WavFloat, WavAdpcm or a general WavOther, optionally Wma.\n2. Readers that meet an unknown codec id still open the archive, keep the entry and expose the raw id.\n3. Optional: an `AudioMeta? ProbeAudio(ReadOnlySpan<byte>)` header probe so packers and the Workbench fill AudioMeta the same way.\n\nNot asked: decoding (playback stays in the Workbench, their WB-0060). Until this lands they play these formats from Data entries.\n\nThis is a format change: spec (`docs/hba/spec.md`, audio meta / codec ids) first, then native and dotnet in the same change set.\n"
+}

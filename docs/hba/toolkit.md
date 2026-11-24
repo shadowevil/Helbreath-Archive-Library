@@ -230,3 +230,42 @@ the goldens) before the next begins.
 - .NET target for the C# side: net8.0; Avalonia 11.2.x.
 - Audio codecs at launch: wav + ogg.
 - Golden .hba fixtures live with the cross-validation harness, in `tools/xcheck/golden/`.
+
+
+## 8. C++ write API for packers (HBA-0073)
+
+For a program that builds `.hba` files itself (the Helbreath-Heldenian packer, any asset
+pipeline) through `hb::hba` in `projects/hba/include/hba/archive.h`. A complete, compiled
+example is `docs/hba/examples/pack_example.cpp`. The calls below are the stable surface; the
+header comments are the full contract.
+
+| Step | Call | Notes |
+| --- | --- | --- |
+| Create | `hb::hba::archive pack;` | New, empty, random uuid. To change an existing file use `archive::edit(path, key)`; it reads only the directory. |
+| Spritesheet | `pack.add(entry)` with `entry.meta = spritesheet_meta{sheet_w, sheet_h, logical_w, logical_h, frames}` and `entry.raw` = `sheet_w * sheet_h * 4` RGBA8 bytes | One entry per sprite; each `frame` is `{x, y, w, h, pivot_x, pivot_y}` (spec sect. 5), draw dest = anchor + pivot. |
+| Image | `entry.meta = image_meta{width, height, logical_w, logical_h}`, `raw` = `width * height * 4` RGBA8 | |
+| Data | `entry.meta` left as `std::monostate` (the default) | json, fonts, registries, any bytes. |
+| Audio | `entry.meta = audio_meta{sample_rate, channels, codec, frame_count}`, `raw` = the original file, `entry.compress = false` | Codecs today: `wav_pcm`, `ogg_vorbis` (more proposed, HBA-0070). `frame_count` 0 when unknown. |
+| Replace / remove / move | `put(entry)`, `remove(path)`, `move(old_prefix, new_prefix)` | `add` throws when the path exists; `put` adds or replaces. |
+| Paths | `invalid_path_reason(path)` | Returns why a path is refused (spec sect. 6); `add`/`put`/`move` throw `invalid entry path '<p>': <reason>`. Use '/' separators, no leading slash. |
+| Compression | `set_compression_level(level)` (default `default_zstd_level` = 9), per entry `entry.compress`; optional `train_dictionary(capacity)` | Range `zstd_min_level()`..`zstd_max_level()`, else `std::invalid_argument`. |
+| Encryption | `set_encryption(encryption_algo::aes_256_gcm)`, then `save(path, key)` with a 32-byte key | The key is never stored in the archive. |
+| Save, one file | `pack.save(path[, key])` | Atomic per file (temp, flush, re-read, rename). Throws on failure and leaves the old file as it was. |
+| Save, spanned | `pack.save_split(path, cap_bytes[, key])` | Primary `name.hba` + `name.hbapN` sidecars; returns the files written. `min_part_size_bytes()` is the smallest cap it accepts (`part size <N> is too small; ...`). |
+| Check | `archive::open(path[, key])` | Decodes and checks every entry; `mount()` is the game's lazy read path. |
+
+`add`/`put` compute `content_hash` and `raw_size`; the caller fills only `path`, `raw`, `meta`
+and (optionally) `compress`. One `archive` object is not thread-safe for writes; build it on
+one thread.
+
+Likely to change (plan for these):
+- **Entry types** (HBA-0072): entry type 4 `whiteout` joins `entry_type`, and `entry_meta`
+  gains an alternative for it. Code that switches on `entry::type()` or visits `entry_meta`
+  exhaustively needs a case for it; a packer that never writes whiteouts is otherwise
+  unaffected. Patch archives that hold whiteouts record `version_minor` 1.
+- **Audio codec ids** (HBA-0070, proposed): `audio_codec` may gain values (mp3, aac, flac,
+  opus, wav variants). Treat unknown values as opaque.
+- **Build** (HBA-0071): a CMake build (GCC on Linux, MSVC on Windows) arrives next to the
+  MSBuild projects; the API is the same on both.
+- `save()`/`save_split()` are non-const since hba-19 (they rebind the archive to the files
+  written). No other signature change is planned.

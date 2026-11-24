@@ -1,5 +1,6 @@
 #include "hba/archive.h"
 #include "hba/codec.h"
+#include "hba/mount_stack.h"
 #include "hba/profile.h"
 
 #include "shared/util/claude_testing.h"
@@ -25,6 +26,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -32,7 +34,9 @@
 #include <vector>
 
 // extract-all checks the output folder for links (reparse points) and writes through extended-
-// length paths: Win32 only, like the library's file IO.
+// length paths: Win32 calls on Windows; on POSIX a link is a symbolic link and paths need no
+// extended form.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN // common.props defines both; kept for a build without it
 #endif
@@ -40,6 +44,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 // hbacli - headless authoring / inspection tool for .hba archives. This is the terminal
 // front-end to the hb::hba library: create archives, add/extract/move/remove entries, train
@@ -64,6 +69,9 @@ Usage:
   hbacli create   <archive.hba> [--encrypt] [--keyfile <k>]
   hbacli genkey   <keyfile>                       Write a random 32-byte key
   hbacli add      <archive.hba> <path> <file> [--type data|image|spritesheet|audio] [save options]
+  hbacli whiteout <archive.hba> <path> [save options]
+  hbacli stack list <layer0.hba> <layer1.hba> ... [--json] [--keyfile <k>]
+  hbacli stack find <path> <layer0.hba> <layer1.hba> ... [--keyfile <k>]
   hbacli list     <archive.hba> [--json] [--keyfile <k>]
   hbacli tree     <archive.hba> [--keyfile <k>]
   hbacli inspect  <archive.hba> <path> [--json] [--keyfile <k>]
@@ -78,7 +86,11 @@ Usage:
   hbacli split    <archive.hba> --part-size <bytes> [--json] [save options]   Re-save as a spanned set (0 = one file)
   hbacli finish-save <archive.hba> [--json] [--keyfile <k>]           Finish an interrupted save from its .tmp files
 
-Save options (add, remove, move, compact, split): [--keyfile <k>] [--recompress] [--level N].
+'whiteout' adds a deletion marker for <path> (replacing any entry there); 'stack' resolves paths over layers
+given base first, top last: the top-most layer with the path serves it, a whiteout hides it ('stack find'
+exits 1 when hidden or not found). 'extract' of a whiteout fails; 'extract-all' skips them.
+
+Save options (add, whiteout, remove, move, compact, split): [--keyfile <k>] [--recompress] [--level N].
 --recompress decodes and encodes every entry again instead of copying it as stored; --level N (in
 zstd's range) is the zstd level of every entry the save encodes (default 9).
 
@@ -134,6 +146,7 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 	case entry_type::image: return "image";
 	case entry_type::spritesheet: return "spritesheet";
 	case entry_type::audio: return "audio";
+	case entry_type::whiteout: return "whiteout";
 	default: return "unknown";
 	}
 }
@@ -177,8 +190,8 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 	return std::string(utf8.begin(), utf8.end());
 }
 
-// A command-line argument (UTF-8, from wmain) as a path. fs::path(std::string) would read the bytes
-// in the console code page instead.
+// A command-line argument (UTF-8, from wmain; on POSIX the argv bytes, UTF-8 by convention) as a
+// path. fs::path(std::string) would read the bytes in the console code page instead on Windows.
 [[nodiscard]] fs::path utf8_path(std::string_view utf8)
 {
 	return fs::path(std::u8string(utf8.begin(), utf8.end()));
@@ -186,8 +199,12 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 
 // The extended-length ("\\?\") form of an absolute path, so a file deep below the output folder is
 // not cut off at MAX_PATH (260 characters). The path is normalised first: that form takes it as is.
+// POSIX has no such limit or form: the normalised path itself.
 [[nodiscard]] fs::path extended_path(const fs::path& absolute)
 {
+#ifndef _WIN32
+	return absolute.lexically_normal();
+#else
 	fs::path normal = absolute.lexically_normal();
 	normal.make_preferred();
 	const std::wstring& text = normal.native();
@@ -200,6 +217,20 @@ constexpr std::string_view pending_save_hint_marker = "hint: '.tmp' files next t
 		return fs::path(LR"(\\?\UNC\)" + text.substr(2)); // \\server\share\... -> \\?\UNC\server\share\...
 	}
 	return fs::path(LR"(\\?\)" + text);
+#endif
+}
+
+// True when path exists and is a link: any reparse point on Windows (junction, symbolic link), a
+// symbolic link on POSIX. Not followed either way.
+[[nodiscard]] bool is_link(const fs::path& path)
+{
+#ifdef _WIN32
+	const DWORD attributes = GetFileAttributesW(extended_path(path).c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+	std::error_code ec;
+	return fs::symlink_status(path, ec).type() == fs::file_type::symlink;
+#endif
 }
 
 [[nodiscard]] std::vector<std::uint8_t> read_file(const fs::path& path)
@@ -491,6 +522,85 @@ int cmd_add(const fs::path& archive_path, const std::string& entry_path, const f
 	return 0;
 }
 
+// A whiteout (spec sect. 5, HBA-0072) replaces whatever the archive holds at the path and hides it in
+// any lower layer of a mount stack; the archive is saved in place, version_minor 1.
+int cmd_whiteout(const fs::path& archive_path, std::string_view entry_path, const save_options& options, key_span key)
+{
+	archive arc = edit_checked(archive_path, key);
+	apply_save_options(arc, options);
+	arc.add_whiteout(entry_path);
+	arc.save(archive_path, key);
+	std::cout << std::format("added whiteout {}\n", entry_path);
+	return 0;
+}
+
+// The layers of 'stack list' / 'stack find': every argument from first on that is not an option (or
+// --keyfile's value), given bottom (base) first, top last (spec sect. 13). Each layer is named by its
+// argument as given; every encrypted layer is opened with the one --keyfile.
+[[nodiscard]] hb::hba::mount_stack open_stack(std::span<const std::string_view> args, std::size_t first, key_span key)
+{
+	hb::hba::mount_stack stack;
+	for (std::size_t i = first; i < args.size(); ++i)
+	{
+		if (args[i] == "--keyfile")
+		{
+			++i;
+			continue;
+		}
+		if (args[i].starts_with("--"))
+		{
+			continue;
+		}
+		(void)stack.push(utf8_path(args[i]), key, std::string(args[i])); // each goes on top of the last
+	}
+	if (stack.empty())
+	{
+		throw std::runtime_error("a stack needs at least one layer");
+	}
+	return stack;
+}
+
+int cmd_stack_list(std::span<const std::string_view> args, bool as_json, key_span key)
+{
+	const hb::hba::mount_stack stack = open_stack(args, 2, key);
+	const std::vector<hb::hba::mount_stack::listing> rows = stack.list();
+	if (as_json)
+	{
+		nlohmann::ordered_json paths = nlohmann::ordered_json::array();
+		for (const auto& row : rows)
+		{
+			paths.push_back({{"path", row.path}, {"layer", row.layer->name}});
+		}
+		const nlohmann::ordered_json out = {{"paths", paths}};
+		std::cout << out.dump(2) << '\n';
+		return 0;
+	}
+	for (const auto& row : rows)
+	{
+		std::cout << std::format("{}\t{}\n", row.path, row.layer->name);
+	}
+	return 0;
+}
+
+int cmd_stack_find(std::span<const std::string_view> args, key_span key)
+{
+	const hb::hba::mount_stack stack = open_stack(args, 3, key);
+	const hb::hba::mount_stack::find_result found = stack.find(args[2]);
+	switch (found.kind)
+	{
+	case hb::hba::mount_stack::find_kind::served:
+		std::cout << std::format("served by {}\n", found.layer->name);
+		return 0;
+	case hb::hba::mount_stack::find_kind::hidden_by_whiteout:
+		std::cout << std::format("hidden by whiteout in {}\n", found.layer->name);
+		return 1;
+	case hb::hba::mount_stack::find_kind::not_found:
+	default:
+		std::cout << "not found\n";
+		return 1;
+	}
+}
+
 // list, tree, inspect and stats only report directory metadata, so they mount() the archive and
 // never decode a payload: they are fast, and one corrupt entry does not stop them (verify and
 // extract are the commands that check content). On an encrypted archive each first checks the key
@@ -650,9 +760,13 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 	const archive arc = open_checked(archive_path, key);
 	const fs::path root = fs::weakly_canonical(fs::absolute(out_dir)); // absolute: a relative folder that does not exist yet stays relative otherwise
 	std::vector<std::pair<fs::path, const entry*>> outputs;
-	std::unordered_set<std::wstring> checked; // components already known not to be links
+	std::unordered_set<fs::path::string_type> checked; // components already known not to be links
 	for (const entry* item : arc.entries())
 	{
+		if (item->type() == entry_type::whiteout)
+		{
+			continue; // a deletion marker has no content to write (spec sect. 5)
+		}
 		const std::string reason = hb::hba::invalid_path_reason(item->path);
 		const fs::path target = (root / utf8_path(item->path)).lexically_normal(); // entry paths are UTF-8
 		const fs::path inside = target.lexically_relative(root);
@@ -670,8 +784,7 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 			{
 				continue;
 			}
-			const DWORD attributes = GetFileAttributesW(extended_path(walked).c_str());
-			if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+			if (is_link(walked))
 			{
 				throw std::runtime_error(std::format(
 					"refused: entry '{}' would be written through a link below the output folder ({}); nothing was "
@@ -685,7 +798,7 @@ int cmd_extract_all(const fs::path& archive_path, const fs::path& out_dir, key_s
 	{
 		write_file(extended_path(target), item->raw);
 	}
-	std::cout << std::format("extracted {} entries -> {}\n", arc.size(), path_text(out_dir));
+	std::cout << std::format("extracted {} entries -> {}\n", outputs.size(), path_text(out_dir)); // files written
 	return 0;
 }
 
@@ -827,6 +940,10 @@ int cmd_verify(const fs::path& archive_path, std::string_view archive_arg, bool 
 	std::vector<std::string> reasons;
 	for (const entry* item : arc.entries())
 	{
+		if (item->type() == entry_type::whiteout)
+		{
+			continue; // accepted: no blob to check (spec sect. 5)
+		}
 		try
 		{
 			(void)arc.materialize(item->path);
@@ -1335,6 +1452,50 @@ int cmd_splitread(const fs::path& path)
 	return root;
 }
 
+// Sets (or, given "", clears) an environment variable the library's Debug test hooks read.
+void set_test_env(const char* name, const char* value)
+{
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	if (*value == '\0')
+	{
+		unsetenv(name);
+	}
+	else
+	{
+		setenv(name, value, 1);
+	}
+#endif
+}
+
+// While one lives, a save's swap over path fails as when another process holds the file. On
+// Windows it is that: a reader without FILE_SHARE_DELETE (std::ifstream), which blocks the
+// replacing rename. rename(2) on POSIX replaces a file whatever holds it, so there the library's
+// Debug hook HBA_TEST_REFUSE_SWAP (durable_file.cpp) refuses the swap instead.
+class swap_blocker
+{
+public:
+	explicit swap_blocker(const fs::path& path)
+#ifdef _WIN32
+		: m_reader(path, std::ios::binary)
+	{
+	}
+#else
+	{
+		set_test_env("HBA_TEST_REFUSE_SWAP", path_text(fs::absolute(path).lexically_normal()).c_str());
+	}
+	~swap_blocker() { set_test_env("HBA_TEST_REFUSE_SWAP", ""); }
+#endif
+	swap_blocker(const swap_blocker&) = delete;
+	swap_blocker& operator=(const swap_blocker&) = delete;
+
+#ifdef _WIN32
+private:
+	std::ifstream m_reader;
+#endif
+};
+
 int run_selftest(const fs::path& scratch);
 
 int cmd_selftest(std::optional<std::string_view> scratch_parent)
@@ -1805,7 +1966,7 @@ int run_selftest(const fs::path& scratch)
 		const std::vector<std::uint8_t> primary_before = read_file(base);
 		bool held_ok = false;
 		{
-			std::ifstream reader(base, std::ios::binary);
+			const swap_blocker reader(base);
 			try
 			{
 				(void)changed.save_split(base, 4ull * 1024 * 1024, {});
@@ -1844,7 +2005,7 @@ int run_selftest(const fs::path& scratch)
 			std::string message;
 			bool threw = false;
 			{
-				std::ifstream held_sidecar(part_of(1), std::ios::binary);
+				const swap_blocker held_sidecar(part_of(1));
 				try
 				{
 					(void)intended.save_split(base, 4ull * 1024 * 1024, {});
@@ -1955,7 +2116,13 @@ int run_selftest(const fs::path& scratch)
 			in_place.close();
 			const archive held = archive::mount(base, {});
 			std::ofstream held_in_place(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
+#ifdef _WIN32
 			snapshot_ok = snapshot_ok && !fresh_refused && !held_in_place.is_open();
+#else
+			// POSIX has no sharing modes: an in-place write into a held file cannot be refused (the
+			// reads' size and content-hash checks catch it instead; see mounted_file.h).
+			snapshot_ok = snapshot_ok && !fresh_refused;
+#endif
 		}
 		std::ofstream released(first_files.front(), std::ios::binary | std::ios::in | std::ios::out);
 		snapshot_ok = snapshot_ok && released.is_open(); // the last mount is gone: its handles closed
@@ -1969,8 +2136,13 @@ int run_selftest(const fs::path& scratch)
 			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
 		}
 		ok = ok && snapshot_ok;
+#ifdef _WIN32
 		std::cout << std::format("  mount is a snapshot across replacing saves, in-place writes refused: {}\n",
 		                         snapshot_ok ? "ok" : "FAIL");
+#else
+		std::cout << std::format("  mount is a snapshot across replacing saves (in-place writes: no sharing modes on POSIX): {}\n",
+		                         snapshot_ok ? "ok" : "FAIL");
+#endif
 	}
 
 	// 12) a spanned set stays spanned through a re-save (spec sect. 8, "Re-saving a spanned set";
@@ -2097,7 +2269,7 @@ int run_selftest(const fs::path& scratch)
 		const auto make_mixed = [&](archive from, archive to, key_span k) // copies: a saver holds what it wrote
 		{
 			(void)from.save_split(base, cap, k);
-			std::ifstream held(part_of(base, 1), std::ios::binary);
+			const swap_blocker held(part_of(base, 1));
 			try
 			{
 				(void)to.save_split(base, cap, k);
@@ -2438,7 +2610,7 @@ int run_selftest(const fs::path& scratch)
 				spanned_source.add(noise_blob(i));
 			}
 			const auto files = save_split_copy(spanned_source, base, 4ull * 1024 * 1024, {});
-			_putenv_s("HBA_TEST_NO_POSIX_RENAME", "1");
+			set_test_env("HBA_TEST_NO_POSIX_RENAME", "1");
 			try
 			{
 				archive lazy = archive::edit(base, {});
@@ -2480,7 +2652,7 @@ int run_selftest(const fs::path& scratch)
 				std::cout << std::format("  fallback save failed: {}\n", error.what());
 				fallback_ok = false;
 			}
-			_putenv_s("HBA_TEST_NO_POSIX_RENAME", "");
+			set_test_env("HBA_TEST_NO_POSIX_RENAME", "");
 			for (int v = 0; v < 16; ++v)
 			{
 				fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
@@ -4051,8 +4223,13 @@ int run_selftest(const fs::path& scratch)
 		const fs::path elsewhere = folder / "elsewhere";
 		fs::create_directories(elsewhere);
 		const fs::path link = out / "link";
+#ifdef _WIN32
 		const std::wstring mklink = std::format(LR"(mklink /J "{}" "{}" >nul)", link.native(), elsewhere.native());
 		bool junction_ok = _wsystem(mklink.c_str()) == 0 && fs::exists(link, ec);
+#else
+		fs::create_directory_symlink(elsewhere, link, ec); // POSIX has no junction: a symbolic link
+		bool junction_ok = !ec && fs::exists(link, ec);
+#endif
 		if (junction_ok)
 		{
 			archive through;
@@ -4113,6 +4290,534 @@ int run_selftest(const fs::path& scratch)
 		                         paths_ok ? "ok" : "FAIL");
 	}
 
+	// 32) a save's temp is always a file it created (spec sect. 8; review of HBA-0071): a file
+	// already standing at a temp name (another writer's temp) is neither written into, truncated nor
+	// deleted by write_durable. Two writers saving the same path at once (unsupported: spec sect. 8,
+	// "One writer at a time") may leave the set unreadable, but a set that opens is one of theirs.
+	{
+		const fs::path base = scratch / "hba_selftest_excl.hba";
+		std::error_code ec;
+		bool excl_ok = true;
+		const fs::path taken = hb::hba::detail::temp_path_for(base);
+		const std::vector<std::uint8_t> theirs{'o', 't', 'h', 'e', 'r', ' ', 'w', 'r', 'i', 't', 'e', 'r'};
+		write_file(taken, theirs);
+		const std::vector<std::uint8_t> mine(4096, 0x5A);
+		const hb::hba::detail::file_segment segment{0, mine.size(), mine};
+		try
+		{
+			hb::hba::detail::write_durable(taken, std::span(&segment, 1), mine.size());
+			excl_ok = false;
+		}
+		catch (const std::exception&)
+		{
+		}
+		excl_ok = excl_ok && fs::exists(taken, ec) && read_file(taken) == theirs;
+		fs::remove(taken, ec);
+
+		archive first;
+		archive second;
+		for (int i = 0; i < 6; ++i)
+		{
+			first.add(split_blob(i));
+			entry changed = split_blob(i);
+			changed.raw.front() ^= 0xFF;
+			second.add(std::move(changed));
+		}
+		std::atomic<int> saved{0};
+		const auto writer = [&](const archive& source)
+		{
+			for (int round = 0; round < 12; ++round)
+			{
+				try
+				{
+					save_copy(source, base, {});
+					++saved;
+				}
+				catch (const std::exception&)
+				{
+					// refused (the other's temp stands) or lost a race: the final file is still whole
+				}
+			}
+		};
+		{
+			std::thread a(writer, std::cref(first));
+			std::thread b(writer, std::cref(second));
+			a.join();
+			b.join();
+		}
+		const auto same = [](const archive& got, const archive& expected)
+		{
+			bool equal = got.size() == expected.size();
+			for (const entry* item : expected.entries())
+			{
+				equal = equal && got.find(item->path) != nullptr && got.find(item->path)->raw == item->raw;
+			}
+			return equal;
+		};
+		try
+		{
+			const archive final_set = archive::open(base, {});
+			excl_ok = excl_ok && saved.load() > 0 && (same(final_set, first) || same(final_set, second));
+		}
+		catch (const std::exception&)
+		{
+			// Concurrent saves of one set are unsupported (spec sect. 8, "One writer at a time"): the
+			// set may be left unreadable. A read error is allowed; wrong bytes are not.
+			excl_ok = excl_ok && saved.load() > 0;
+		}
+		fs::remove(base, ec);
+		fs::remove(taken, ec);
+		ok = ok && excl_ok;
+		std::cout << std::format("  a standing temp is never written or removed; concurrent saves leave one whole set: {}\n",
+		                         excl_ok ? "ok" : "FAIL");
+	}
+
+	// 33) whiteouts and the mount stack (spec sect. 5, 10 and 13; HBA-0072). A whiteout is listed but
+	// has no content, open() and verify accept it, extract-all skips it; version_minor is 1 exactly
+	// while a whiteout is held. In a stack the top-most layer with a path decides: an entry serves
+	// it, a whiteout hides it (over nothing, in the bottom layer, under a real entry above it), and
+	// removing or inserting a layer keeps the order. A spanned layer reads like any other. open()
+	// rejects type 5 and every malformed whiteout record. The CLI's whiteout and stack output.
+	{
+		const fs::path base = scratch / "hba_selftest_stack_base.hba";
+		const fs::path patch = scratch / "hba_selftest_stack_patch.hba";
+		const fs::path mod = scratch / "hba_selftest_stack_mod.hba";
+		std::error_code ec;
+		bool stack_ok = true;
+		const auto fail = [&](std::string_view what)
+		{
+			std::cout << std::format("  stack: {}\n", what);
+			stack_ok = false;
+		};
+		const auto bytes_of = [](std::string_view text) { return std::vector<std::uint8_t>(text.begin(), text.end()); };
+		const auto data_entry = [&](std::string path, std::string_view text)
+		{
+			entry item;
+			item.path = std::move(path);
+			item.raw = bytes_of(text);
+			return item;
+		};
+		const auto refused_with = [](const std::function<void()>& action, std::string_view text)
+		{
+			try
+			{
+				action();
+			}
+			catch (const std::exception& error)
+			{
+				return std::string_view(error.what()).find(text) != std::string_view::npos;
+			}
+			return false;
+		};
+		const auto version_of = [&](const fs::path& file) { return get_le(read_file(file), 4, 2); };
+
+		// The base is spanned: a layer is one archive whatever its shape.
+		archive base_set;
+		for (int i = 0; i < 40; ++i)
+		{
+			base_set.add(split_blob(i));
+		}
+		base_set.add(data_entry("a/shadowed.txt", "base a"));
+		base_set.add(data_entry("b/kept.txt", "base b"));
+		base_set.add(data_entry("c/deleted.txt", "base c"));
+		base_set.add_whiteout("d/bottom_whiteout.txt");
+		const auto base_files = save_split_copy(base_set, base, 1ull << 20, {});
+		if (base_files.size() < 2 || version_of(base) != 1)
+		{
+			fail("spanned base with a whiteout not written as expected");
+		}
+
+		archive patch_set;
+		patch_set.add(data_entry("a/shadowed.txt", "patch a"));
+		patch_set.add_whiteout("c/deleted.txt");
+		patch_set.add_whiteout("e/over_nothing.txt");
+		patch_set.add_whiteout("f/readded.txt");
+		save_copy(patch_set, patch, {});
+
+		archive mod_set;
+		mod_set.add(data_entry("f/readded.txt", "mod f"));
+		save_copy(mod_set, mod, {});
+		archive no_whiteout;
+		no_whiteout.add(data_entry("z.txt", "z"));
+		save_copy(no_whiteout, mod, {});
+		if (version_of(mod) != 0)
+		{
+			fail("an archive without a whiteout does not record version_minor 0");
+		}
+		save_copy(mod_set, mod, {});
+
+		// A single archive: listed with its type, no content, open and verify accept it.
+		try
+		{
+			const archive opened = archive::open(patch, {});
+			const entry* marker = opened.find("c/deleted.txt");
+			if (marker == nullptr || marker->type() != entry_type::whiteout || marker->raw_size != 0 ||
+			    marker->stored_size != 0 || marker->on_disk_flags != 0 || marker->content_hash != hb::hba::hash_content({}))
+			{
+				fail("a whiteout does not read back as one");
+			}
+			if (!refused_with([&] { (void)opened.materialize("c/deleted.txt"); }, "'c/deleted.txt' is a whiteout") ||
+			    !refused_with([&] { (void)archive::mount(patch, {}).materialize("c/deleted.txt"); },
+			                  "'c/deleted.txt' is a whiteout"))
+			{
+				fail("reading a whiteout does not fail with its wording");
+			}
+			entry fake;
+			fake.path = "x.txt";
+			fake.meta = hb::hba::whiteout_meta{};
+			archive scratch_set;
+			if (!refused_with([&] { scratch_set.add(fake); }, "use add_whiteout") ||
+			    !refused_with([&] { scratch_set.put(fake); }, "use add_whiteout") ||
+			    !refused_with([&] { scratch_set.add_whiteout("../x"); }, "invalid entry path"))
+			{
+				fail("add/put of a whiteout-typed entry or an invalid whiteout path was not refused");
+			}
+		}
+		catch (const std::exception& error)
+		{
+			fail(std::format("open of an archive with whiteouts failed: {}", error.what()));
+		}
+
+		// Re-add a real entry over a whiteout in one archive (and back): one path, one entry.
+		{
+			archive edited = archive::edit(patch, {});
+			edited.put(data_entry("e/over_nothing.txt", "real now"));
+			edited.add_whiteout("a/shadowed.txt");
+			edited.add_whiteout("a/shadowed.txt");
+			const fs::path copy = scratch / "hba_selftest_stack_edit.hba";
+			edited.save(copy, {});
+			const archive back = archive::open(copy, {});
+			if (back.size() != patch_set.size() || back.find("e/over_nothing.txt")->type() != entry_type::data ||
+			    back.materialize("e/over_nothing.txt") != bytes_of("real now") ||
+			    back.find("a/shadowed.txt")->type() != entry_type::whiteout)
+			{
+				fail("a real entry over a whiteout (or a whiteout over an entry) did not replace it");
+			}
+			archive cleared = archive::edit(copy, {});
+			for (const std::string path : {"a/shadowed.txt", "c/deleted.txt", "f/readded.txt"})
+			{
+				(void)cleared.remove(path);
+			}
+			cleared.save(copy, {});
+			if (version_of(copy) != 0)
+			{
+				fail("removing every whiteout does not return the archive to version_minor 0");
+			}
+			fs::remove(copy, ec);
+		}
+
+		// The stack: base (spanned), patch, mod.
+		try
+		{
+			hb::hba::mount_stack stack;
+			const auto base_id = stack.push(base);
+			const auto patch_id = stack.push(patch);
+			const auto mod_id = stack.push(mod);
+			using kind = hb::hba::mount_stack::find_kind;
+			const auto served_by = [&](std::string_view path, hb::hba::mount_stack::layer_id id)
+			{
+				const auto found = stack.find(path);
+				return found.kind == kind::served && found.layer->id == id;
+			};
+			const auto hidden_by = [&](std::string_view path, hb::hba::mount_stack::layer_id id)
+			{
+				const auto found = stack.find(path);
+				return found.kind == kind::hidden_by_whiteout && found.layer->id == id;
+			};
+			if (!served_by("a/shadowed.txt", patch_id) || stack.read("a/shadowed.txt") != bytes_of("patch a") ||
+			    !served_by("b/kept.txt", base_id) || stack.read("b/kept.txt") != bytes_of("base b") ||
+			    stack.read("data/blob/039") != split_blob(39).raw)
+			{
+				fail("shadowing: the top-most layer with the path does not serve it");
+			}
+			if (!hidden_by("c/deleted.txt", patch_id) || !hidden_by("e/over_nothing.txt", patch_id) ||
+			    !hidden_by("d/bottom_whiteout.txt", base_id) || stack.which_layer("c/deleted.txt") != nullptr ||
+			    !refused_with([&] { (void)stack.read("c/deleted.txt"); }, "is hidden by a whiteout in") ||
+			    !refused_with([&] { (void)stack.read("nope.txt"); }, "'nope.txt' not found") ||
+			    stack.find("nope.txt").kind != kind::not_found)
+			{
+				fail("whiteouts: a hidden path is not reported hidden by its layer");
+			}
+			if (!served_by("f/readded.txt", mod_id) || stack.read("f/readded.txt") != bytes_of("mod f") ||
+			    stack.find("c").kind != kind::not_found)
+			{
+				fail("a real entry above a whiteout does not serve the path (or a prefix matched)");
+			}
+			const auto rows = stack.list();
+			std::vector<std::string> listed;
+			for (const auto& row : rows)
+			{
+				listed.push_back(row.path);
+			}
+			const bool sorted = std::ranges::is_sorted(listed);
+			const auto has = [&](std::string_view path) { return std::ranges::find(listed, path) != listed.end(); };
+			if (rows.size() != 40 + 3 || !sorted || !has("a/shadowed.txt") || !has("f/readded.txt") ||
+			    has("c/deleted.txt") || has("d/bottom_whiteout.txt") || has("e/over_nothing.txt"))
+			{
+				fail(std::format("list: {} rows, sorted {}", rows.size(), sorted));
+			}
+
+			// Removal keeps the order; an inserted layer goes where it is put.
+			if (!stack.remove(patch_id) || stack.remove(patch_id) || stack.size() != 2 ||
+			    !served_by("a/shadowed.txt", base_id) || !served_by("c/deleted.txt", base_id) ||
+			    stack.layers()[0]->id != base_id || stack.layers()[1]->id != mod_id)
+			{
+				fail("removing a layer did not keep the others in order");
+			}
+			const auto again = stack.insert(0, patch); // now below the base: the base shadows it
+			if (stack.layers()[0]->id != again || !served_by("a/shadowed.txt", base_id) ||
+			    !served_by("c/deleted.txt", base_id) || !hidden_by("e/over_nothing.txt", again))
+			{
+				fail("an inserted layer does not take its index");
+			}
+			if (!refused_with([&] { (void)stack.insert(9, patch); }, "past its"))
+			{
+				fail("an insert past the top was not refused");
+			}
+		}
+		catch (const std::exception& error)
+		{
+			fail(std::format("threw: {}", error.what()));
+		}
+
+		// Record validation at open (spec sect. 10): type 5, and a whiteout with any content field set
+		// or on a version_minor 0 header. The trailer is resealed, so only the check under test refuses.
+		{
+			const std::vector<std::uint8_t> good = read_file(patch);
+			const auto record_of = [&](const std::vector<std::uint8_t>& bytes, std::string_view path)
+			{
+				const std::size_t paths_at = static_cast<std::size_t>(get_le(bytes, 80, 8));
+				const std::size_t count = static_cast<std::size_t>(get_le(bytes, 120, 4));
+				for (std::size_t i = 0; i < count; ++i)
+				{
+					const std::size_t record = record_at(bytes, i);
+					const std::size_t at = paths_at + static_cast<std::size_t>(get_le(bytes, record + 48, 4));
+					if (std::string_view(reinterpret_cast<const char*>(bytes.data()) + at,
+					                     static_cast<std::size_t>(get_le(bytes, record + 52, 2))) == path)
+					{
+						return record;
+					}
+				}
+				return std::size_t{0};
+			};
+			const fs::path damaged = scratch / "hba_selftest_stack_damaged.hba";
+			struct damage
+			{
+				const char* what;
+				std::size_t field; // offset in the record; 0 with header_version
+				std::size_t width;
+				std::uint64_t value;
+				const char* expect;
+				bool header_version = false;
+			};
+			const std::array<damage, 8> cases{{
+				{"type 5", 54, 2, 5, "corrupt archive: unsupported entry type 5"},
+				{"data_offset", 24, 8, 128, "whiteout record data_offset is not 0"},
+				{"stored_size", 32, 8, 1, "whiteout record stored_size is not 0"},
+				{"raw_size", 40, 8, 1, "whiteout record raw_size is not 0"},
+				{"entry_flags", 56, 2, 1, "whiteout record entry_flags is not 0"},
+				{"nonce", 66, 1, 1, "whiteout record nonce is not all zero"},
+				{"content_hash", 0, 1, 0xAA, "whiteout record content_hash is not the hash of empty input"},
+				{"version_minor 0", 0, 0, 0, "whiteout record needs version_minor 1", true},
+			}};
+			for (const damage& d : cases)
+			{
+				std::vector<std::uint8_t> bytes = good;
+				if (d.header_version)
+				{
+					put_le(bytes, 4, 2, 0); // the header is not under the trailer hash
+				}
+				else
+				{
+					put_le(bytes, record_of(bytes, "c/deleted.txt") + d.field, d.width, d.value);
+					reseal_trailer(bytes);
+				}
+				overwrite_file(damaged, bytes);
+				if (!refused_with([&] { (void)archive::open(damaged, {}); }, d.expect) ||
+				    !refused_with([&] { (void)archive::mount(damaged, {}); }, d.expect))
+				{
+					fail(std::format("a damaged whiteout ({}) was not rejected with '{}'", d.what, d.expect));
+				}
+			}
+			fs::remove(damaged, ec);
+		}
+
+		// The CLI: whiteout, stack list (text and JSON) and stack find, output and exit codes.
+		{
+			const auto run_captured = [](const std::function<int()>& command, int& code)
+			{
+				std::ostringstream captured;
+				std::streambuf* const old = std::cout.rdbuf(captured.rdbuf());
+				try
+				{
+					code = command();
+				}
+				catch (...)
+				{
+					std::cout.rdbuf(old);
+					throw;
+				}
+				std::cout.rdbuf(old);
+				return captured.str();
+			};
+			const std::string base_arg = path_text(base);
+			const std::string patch_arg = path_text(patch);
+			const std::string mod_arg = path_text(mod);
+			int code = -1;
+			const fs::path cli_copy = scratch / "hba_selftest_stack_cli.hba";
+			save_copy(mod_set, cli_copy, {});
+			std::string out = run_captured([&] { return cmd_whiteout(cli_copy, "g/new.txt", {}, {}); }, code);
+			if (code != 0 || out != "added whiteout g/new.txt\n" ||
+			    archive::open(cli_copy, {}).find("g/new.txt")->type() != entry_type::whiteout || version_of(cli_copy) != 1)
+			{
+				fail(std::format("whiteout command printed '{}' (exit {})", out, code));
+			}
+			fs::remove(cli_copy, ec);
+
+			const std::vector<std::string_view> find_args{"stack", "find", "a/shadowed.txt", base_arg, patch_arg, mod_arg};
+			out = run_captured([&] { return cmd_stack_find(find_args, {}); }, code);
+			if (code != 0 || out != std::format("served by {}\n", patch_arg))
+			{
+				fail(std::format("stack find (served) printed '{}' (exit {})", out, code));
+			}
+			const std::vector<std::string_view> hidden_args{"stack", "find", "c/deleted.txt", base_arg, patch_arg, mod_arg};
+			out = run_captured([&] { return cmd_stack_find(hidden_args, {}); }, code);
+			if (code != 1 || out != std::format("hidden by whiteout in {}\n", patch_arg))
+			{
+				fail(std::format("stack find (hidden) printed '{}' (exit {})", out, code));
+			}
+			const std::vector<std::string_view> missing_args{"stack", "find", "nope.txt", base_arg, patch_arg};
+			out = run_captured([&] { return cmd_stack_find(missing_args, {}); }, code);
+			if (code != 1 || out != "not found\n")
+			{
+				fail(std::format("stack find (missing) printed '{}' (exit {})", out, code));
+			}
+
+			const std::vector<std::string_view> list_args{"stack", "list", patch_arg, mod_arg};
+			out = run_captured([&] { return cmd_stack_list(list_args, false, {}); }, code);
+			const std::string expected_list =
+				std::format("a/shadowed.txt\t{}\nf/readded.txt\t{}\n", patch_arg, mod_arg);
+			if (code != 0 || out != expected_list)
+			{
+				fail(std::format("stack list printed '{}' (exit {})", out, code));
+			}
+			out = run_captured([&] { return cmd_stack_list(list_args, true, {}); }, code);
+			const nlohmann::ordered_json expected_json = {
+				{"paths", {{{"path", "a/shadowed.txt"}, {"layer", patch_arg}}, {{"path", "f/readded.txt"}, {"layer", mod_arg}}}}};
+			if (code != 0 || out != expected_json.dump(2) + "\n" || out.find("\"paths\": [") == std::string::npos)
+			{
+				fail(std::format("stack list --json printed '{}' (exit {})", out, code));
+			}
+
+			// extract-all skips whiteouts and counts the files it wrote; verify accepts them.
+			const fs::path out_dir = scratch / "stack_out";
+			out = run_captured([&] { return cmd_extract_all(patch, out_dir, {}); }, code);
+			if (code != 0 || out.find("extracted 1 entries") == std::string::npos ||
+			    !fs::exists(out_dir / "a" / "shadowed.txt", ec) || fs::exists(out_dir / "c", ec))
+			{
+				fail(std::format("extract-all of whiteouts printed '{}' (exit {})", out, code));
+			}
+			fs::remove(out_dir / "a" / "shadowed.txt", ec);
+			fs::remove(out_dir / "a", ec);
+			fs::remove(out_dir, ec);
+			out = run_captured([&] { return cmd_verify(patch, patch_arg, false, {}); }, code);
+			if (code != 0 || !out.starts_with("OK"))
+			{
+				fail(std::format("verify of whiteouts printed '{}' (exit {})", out, code));
+			}
+		}
+
+		// finish_save over sets holding a whiteout (review of HBA-0072): a current set with a whiteout
+		// verifies, so its stale .tmp candidates are refused (current-set-verifies) and nothing
+		// changes; an interrupted save of a whiteout set (new primary over old sidecars, the new
+		// sidecars waiting in .tmp files) is finished and verifies, whiteout included.
+		{
+			const fs::path set = scratch / "hba_selftest_stack_finish.hba";
+			const fs::path ref = scratch / "hba_selftest_stack_finish_ref.hba";
+			const auto part = [](const fs::path& primary, std::size_t k)
+			{
+				return k == 0 ? primary : fs::path(primary) += std::format("p{}", k);
+			};
+			archive old_set;
+			archive new_set;
+			for (int i = 0; i < 30; ++i)
+			{
+				old_set.add(split_blob(i));
+				entry changed = split_blob(i);
+				changed.raw.front() ^= 0xFF;
+				new_set.add(std::move(changed));
+			}
+			old_set.add_whiteout("gone/old.txt");
+			new_set.add_whiteout("gone/new.txt");
+			const std::uint64_t cap = 400000;
+			const std::size_t old_count = save_split_copy(old_set, set, cap, {}).size();
+			const std::size_t new_count = save_split_copy(new_set, ref, cap, {}).size();
+			if (old_count < 2 || old_count != new_count)
+			{
+				fail(std::format("finish_save setup: {} and {} files", old_count, new_count));
+			}
+			// Stale candidates beside a current set that verifies.
+			std::vector<std::vector<std::uint8_t>> before;
+			for (std::size_t k = 0; k < old_count; ++k)
+			{
+				before.push_back(read_file(part(set, k)));
+				overwrite_file(hb::hba::detail::temp_path_for(part(set, k)), read_file(part(ref, k)));
+			}
+			const hb::hba::finish_save_result stale = hb::hba::finish_save(set);
+			bool unchanged = stale.refusal == hb::hba::finish_save_refusal::current_set_verifies;
+			for (std::size_t k = 0; k < old_count; ++k)
+			{
+				unchanged = unchanged && read_file(part(set, k)) == before[k];
+			}
+			if (!unchanged)
+			{
+				fail(std::format("finish_save over a verifying whiteout set: refusal '{}', files changed",
+				                 hb::hba::refusal_code(stale.refusal)));
+			}
+			// The interrupted save: the new primary is in place, its sidecars wait in .tmp files.
+			fs::remove(hb::hba::detail::temp_path_for(set), ec);
+			overwrite_file(set, read_file(ref));
+			try
+			{
+				const hb::hba::finish_save_result done = hb::hba::finish_save(set);
+				const archive finished = archive::open(set, {});
+				bool same_set = done.finished && finished.size() == new_set.size() &&
+				                finished.find("gone/new.txt") != nullptr &&
+				                finished.find("gone/new.txt")->type() == entry_type::whiteout;
+				for (std::size_t k = 0; k < new_count; ++k)
+				{
+					same_set = same_set && read_file(part(set, k)) == read_file(part(ref, k)) &&
+					           !fs::exists(hb::hba::detail::temp_path_for(part(set, k)), ec);
+				}
+				if (!same_set)
+				{
+					fail(std::format("finish_save of an interrupted whiteout set: finished {}, refusal '{}', {}",
+					                 done.finished, hb::hba::refusal_code(done.refusal), done.detail));
+				}
+			}
+			catch (const std::exception& error)
+			{
+				fail(std::format("finish_save of an interrupted whiteout set threw: {}", error.what()));
+			}
+			for (std::size_t k = 0; k < 16; ++k)
+			{
+				fs::remove(part(set, k), ec);
+				fs::remove(part(ref, k), ec);
+				fs::remove(hb::hba::detail::temp_path_for(part(set, k)), ec);
+			}
+		}
+
+		for (int v = 0; v < 16; ++v)
+		{
+			fs::remove(v == 0 ? base : fs::path(base) += std::format("p{}", v), ec);
+		}
+		fs::remove(patch, ec);
+		fs::remove(mod, ec);
+		ok = ok && stack_ok;
+		std::cout << std::format("  whiteouts and the mount stack (shadowing, removal, spanned layer, validation, CLI): {}\n",
+		                         stack_ok ? "ok" : "FAIL");
+	}
+
 	std::error_code ec;
 	fs::remove(temp, ec);
 	std::cout << (ok ? "selftest PASS\n" : "selftest FAIL\n");
@@ -4147,14 +4852,23 @@ void print_profile(std::chrono::steady_clock::duration wall)
 
 // The wide entry point: Windows hands the arguments over as UTF-16, so an archive path outside the
 // console code page arrives intact. Each argument is kept as UTF-8; utf8_path turns one back into a
-// path. Output is unchanged (bytes to the console as before).
+// path. Output is unchanged (bytes to the console as before). POSIX hands over bytes, UTF-8 by
+// convention, which are kept as they are.
+#ifdef _WIN32
 int wmain(int argc, wchar_t* argv[])
+#else
+int main(int argc, char* argv[])
+#endif
 {
 	std::vector<std::string> storage;
 	storage.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
 	for (int i = 1; i < argc; ++i)
 	{
+#ifdef _WIN32
 		storage.push_back(path_text(fs::path(argv[i])));
+#else
+		storage.emplace_back(argv[i]);
+#endif
 	}
 	const std::vector<std::string_view> args(storage.begin(), storage.end());
 	if (args.empty())
@@ -4219,6 +4933,18 @@ int run(std::span<const std::string_view> args)
 				type = parse_type(*value);
 			}
 			return cmd_add(utf8_path(args[1]), std::string(args[2]), utf8_path(args[3]), type, parse_save_options(args), key);
+		}
+		if (command == "whiteout" && args.size() >= 3)
+		{
+			return cmd_whiteout(utf8_path(args[1]), args[2], parse_save_options(args), key);
+		}
+		if (command == "stack" && args.size() >= 2 && args[1] == "list")
+		{
+			return cmd_stack_list(args, json, key);
+		}
+		if (command == "stack" && args.size() >= 4 && args[1] == "find")
+		{
+			return cmd_stack_find(args, key);
 		}
 		if (command == "list" && args.size() >= 2)
 		{
@@ -4323,8 +5049,8 @@ int run(std::span<const std::string_view> args)
 		std::cerr << std::format("error: {}\n", error.what());
 		// A command that failed on a set with '.tmp' files next to it points at finish-save (spec
 		// sect. 8). Not for commands that create a file or are finish-save itself, and not twice.
-		static constexpr std::array<std::string_view, 5> no_hint{"genkey", "create", "finish-save", "splitwrite",
-		                                                          "selftest"};
+		static constexpr std::array<std::string_view, 6> no_hint{"genkey", "create", "finish-save", "splitwrite",
+		                                                          "selftest", "stack"};
 		const std::string_view text = error.what();
 		if (args.size() >= 2 && std::ranges::find(no_hint, command) == no_hint.end() &&
 		    text.find(pending_save_hint_marker) == std::string_view::npos &&

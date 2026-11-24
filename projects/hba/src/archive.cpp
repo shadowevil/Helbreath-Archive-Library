@@ -180,7 +180,8 @@ void serialize_meta(byte_writer& writer, const entry& item)
 	switch (item.type())
 	{
 	case entry_type::data:
-		break;
+	case entry_type::whiteout:
+		break; // no meta record (spec sect. 5)
 	case entry_type::image:
 	{
 		const auto& meta = std::get<image_meta>(item.meta);
@@ -229,6 +230,8 @@ void serialize_meta(byte_writer& writer, const entry& item)
 	{
 	case entry_type::data:
 		return std::monostate{};
+	case entry_type::whiteout:
+		return whiteout_meta{};
 	case entry_type::image:
 	{
 		image_meta meta;
@@ -402,6 +405,12 @@ void seal_blob(prepared_entry& p, std::vector<std::uint8_t> stage, std::string_v
 	                   detail::path_text(path));
 }
 
+// Reading a whiteout's content (spec sect. 5, HBA-0072): the one wording both toolkits use.
+[[noreturn]] void throw_whiteout_read(std::string_view path)
+{
+	throw std::runtime_error(std::format("'{}' is a whiteout", path));
+}
+
 // A mount()ed archive is read-only by contract: the game client reads through it and nothing may
 // change it or save it. edit() is the same lazy view made writable.
 void throw_if_mounted(bool mounted, std::string_view operation)
@@ -416,6 +425,7 @@ void throw_if_mounted(bool mounted, std::string_view operation)
 // The 128-byte header as read from disk (spec sect. 2).
 struct header_fields
 {
+	std::uint16_t version_minor = 0;
 	std::uint16_t header_flags = 0;
 	std::array<std::uint8_t, 16> uuid{};
 	encryption_algo encryption = encryption_algo::none;
@@ -454,12 +464,13 @@ struct footer_fields
 		}
 	}
 	const std::uint16_t version = reader.get_u16();
-	if (version > format_version_minor)
+	if (version > format_version_minor_max)
 	{
 		throw std::runtime_error(std::format("hba: archive minor version {} is newer than supported {}",
-		                                     version, format_version_minor));
+		                                     version, format_version_minor_max));
 	}
 	header_fields h;
+	h.version_minor = version;
 	h.header_flags = reader.get_u16();
 	for (std::uint8_t& byte : h.uuid)
 	{
@@ -716,6 +727,54 @@ void validate_records(const header_fields& h, std::span<const raw_record> record
 			throw std::runtime_error(std::format(
 				"corrupt archive: record {} meta slice [{}, {} + {}) lies outside the meta region ({} bytes)", i,
 				r.meta_offset, r.meta_offset, r.meta_size, h.meta_size));
+		}
+		// Types 0-4 (HBA-0072). A whiteout has no content: every content field is zero, its hash is
+		// that of empty input (spec sect. 5), and it needs a version_minor 1 header.
+		if (r.type > static_cast<std::uint16_t>(entry_type::whiteout))
+		{
+			throw std::runtime_error(std::format("corrupt archive: unsupported entry type {}", r.type));
+		}
+		if (r.type == static_cast<std::uint16_t>(entry_type::whiteout))
+		{
+			// The wording and the order of the checks are the ones Hba.Core uses.
+			static const content_digest empty_hash = hash_content({});
+			const char* bad = nullptr;
+			if (h.version_minor < format_version_minor_whiteout)
+			{
+				bad = "needs version_minor 1 or higher";
+			}
+			else if (r.data_offset != 0)
+			{
+				bad = "data_offset is not 0";
+			}
+			else if (r.stored_size != 0)
+			{
+				bad = "stored_size is not 0";
+			}
+			else if (r.raw_size != 0)
+			{
+				bad = "raw_size is not 0";
+			}
+			else if (r.entry_flags != 0)
+			{
+				bad = "entry_flags is not 0";
+			}
+			else if (r.meta_offset != 0 || r.meta_size != 0)
+			{
+				bad = "meta_offset and meta_size are not 0";
+			}
+			else if (std::ranges::any_of(r.nonce, [](std::uint8_t byte) { return byte != 0; }))
+			{
+				bad = "nonce is not all zero";
+			}
+			else if (r.content_hash != empty_hash)
+			{
+				bad = "content_hash is not the hash of empty input";
+			}
+			if (bad != nullptr)
+			{
+				throw std::runtime_error(std::format("corrupt archive: entry {}: whiteout record {}", i, bad));
+			}
 		}
 		if ((r.entry_flags & ~defined_entry_flags) != 0 || r.reserved != 0)
 		{
@@ -1063,6 +1122,10 @@ void archive::add(entry item)
 {
 	throw_if_mounted(m_mounted, "add");
 	require_valid_path(item.path); // spec sect. 6 (HBA-0065)
+	if (item.type() == entry_type::whiteout)
+	{
+		throw std::invalid_argument("hba: a whiteout has no content; use add_whiteout");
+	}
 	if (contains(item.path))
 	{
 		throw std::runtime_error(std::format("hba: entry already exists: {}", item.path));
@@ -1078,6 +1141,10 @@ void archive::put(entry item)
 {
 	throw_if_mounted(m_mounted, "put");
 	require_valid_path(item.path); // spec sect. 6 (HBA-0065)
+	if (item.type() == entry_type::whiteout)
+	{
+		throw std::invalid_argument("hba: a whiteout has no content; use add_whiteout");
+	}
 	item.content_hash = hash_content(item.raw);
 	item.raw_size = item.raw.size();
 	const auto it = m_index.find(item.path);
@@ -1091,6 +1158,30 @@ void archive::put(entry item)
 	m_index[item.path] = m_entries.size();
 	m_entries.push_back(std::move(item));
 	m_records.push_back(in_memory_record());
+}
+
+void archive::add_whiteout(std::string_view path)
+{
+	throw_if_mounted(m_mounted, "add_whiteout");
+	entry marker;
+	marker.path = std::string(path);
+	require_valid_path(marker.path); // spec sect. 6 (HBA-0065)
+	marker.meta = whiteout_meta{};
+	marker.compress = false;
+	marker.content_hash = hash_content({}); // spec sect. 5: the hash of empty input
+	lazy_record record = in_memory_record();
+	record.content_hash = marker.content_hash;
+	record.stored_compress = false;
+	const auto it = m_index.find(marker.path);
+	if (it != m_index.end())
+	{
+		m_entries[it->second] = std::move(marker); // one path, one entry: the whiteout replaces it
+		m_records[it->second] = record;
+		return;
+	}
+	m_index[marker.path] = m_entries.size();
+	m_entries.push_back(std::move(marker));
+	m_records.push_back(record);
 }
 
 bool archive::set_compress(std::string_view path, bool compress)
@@ -1204,7 +1295,7 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 	// encoded, over every file this save may write or remove: the primary and every sidecar of the
 	// name. The directory is scanned for "<name>p<digits>.tmp", so a ".tmp" past a gap in the
 	// sidecar numbers is found too, whatever the new set's sidecar count turns out to be.
-	check_standing_temps(path, standing_temp_targets(path));
+	const std::vector<std::filesystem::path> stale_temps = check_standing_temps(path, standing_temp_targets(path));
 
 	// Trailer sections (their sizes do not depend on where data physically lands).
 	const std::vector<std::uint8_t> dict_section = build_dict_section(m_dictionary, encrypting, key);
@@ -1216,9 +1307,9 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 	std::vector<std::uint32_t> meta_sizes(count, 0);
 	for (std::size_t i = 0; i < count; ++i)
 	{
-		if (m_entries[i].type() == entry_type::data)
+		if (m_entries[i].type() == entry_type::data || m_entries[i].type() == entry_type::whiteout)
 		{
-			continue;
+			continue; // no meta record: meta_offset stays 0
 		}
 		meta_offsets[i] = static_cast<std::uint32_t>(meta_writer.size());
 		serialize_meta(meta_writer, m_entries[i]);
@@ -1283,6 +1374,13 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 		const entry& item = m_entries[i];
 		const lazy_record& record = m_records[i];
 		prepared_entry& p = prep[i];
+		if (item.type() == entry_type::whiteout)
+		{
+			// Spec sect. 5: no blob; every content field zero, the hash that of empty input. Placed
+			// nowhere (data_offset 0, pass 1), never compressed, encrypted or shared.
+			p.hash = hash_content({});
+			continue;
+		}
 		if (!record.on_disk)
 		{
 			content_digest hash{};
@@ -1432,6 +1530,12 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 		for (std::size_t i = 0; i < count; ++i)
 		{
 			const prepared_entry& p = prep[i];
+			if (m_entries[i].type() == entry_type::whiteout)
+			{
+				twin[i] = true; // no bytes of its own, and placed nowhere: data_offset 0 (spec sect. 5)
+				data_offsets[i] = 0;
+				continue;
+			}
 			if (p.source != nullptr && (p.flags & entry_flag_encrypted) == 0 && p.stored_size != 0)
 			{
 				const auto [it, inserted] = first_copy.try_emplace(p.source_logical, i);
@@ -1558,7 +1662,11 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 	// everything after the data are built in memory; the data in between is written blob by blob.
 	byte_writer head;
 	head.put_bytes(magic);
-	head.put_u16(format_version_minor);
+	// Spec sect. 5: 1 when the archive holds a whiteout, else 0, so an archive without one stays
+	// readable by version 0 readers.
+	const bool any_whiteout =
+		std::ranges::any_of(m_entries, [](const entry& item) { return item.type() == entry_type::whiteout; });
+	head.put_u16(any_whiteout ? format_version_minor_whiteout : format_version_minor);
 	std::uint16_t header_flags = 0;
 	if (dict_stored != 0)
 	{
@@ -1679,9 +1787,22 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 	std::vector<std::filesystem::path> written{path};
 	std::vector<std::filesystem::path> temps{detail::temp_path_for(path)}; // parallel to written
 	std::size_t swapped = 0; // files already swapped into place
-	const auto discard_temps = [&temps]
+	// Only the temps this save created (spec sect. 8): write_durable deletes its own file when it
+	// fails after creating it, and a create that fails (the name is taken, by a concurrent writer's
+	// temp for one) made nothing, so its name is never removed here.
+	std::size_t created = 0;
+	const auto discard_temps = [&temps, &created]
 	{
-		for (const std::filesystem::path& temp : temps)
+		for (std::size_t i = 0; i < created; ++i)
+		{
+			detail::remove_file_quietly(temps[i]);
+		}
+	};
+	// A standing temp the check above proved stale is removed just before this save creates its
+	// own at that name; any other name that is taken fails the create.
+	const auto clear_stale = [&stale_temps](const std::filesystem::path& temp)
+	{
+		if (std::ranges::find(stale_temps, temp) != stale_temps.end())
 		{
 			detail::remove_file_quietly(temp);
 		}
@@ -1693,7 +1814,9 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 			segments.push_back({0, head.size(), head.data()});
 			add_blob_segments(segments, first_data_offset, primary_data_end, 0);
 			segments.push_back({trailer_offset, tail.size(), tail.data()});
+			clear_stale(temps.back());
 			detail::write_durable(temps.back(), segments, trailer_offset + tail.size());
+			++created;
 		}
 
 		// Sidecar data files: <path>p1, <path>p2, ...
@@ -1705,7 +1828,9 @@ std::vector<std::filesystem::path> archive::save_set(const std::filesystem::path
 			const std::filesystem::path sidecar_file = sidecar_path(path, static_cast<int>(v));
 			written.push_back(sidecar_file);
 			temps.push_back(detail::temp_path_for(sidecar_file));
+			clear_stale(temps.back());
 			detail::write_durable(temps.back(), segments, ends[v] - sidecar_start);
+			++created;
 			sidecar_start = ends[v];
 		}
 
@@ -1772,16 +1897,20 @@ std::vector<std::filesystem::path> archive::standing_temp_targets(const std::fil
 	std::vector<std::filesystem::path> sidecars = detail::sidecars_with_temps(path); // throws if unlistable
 	// By sidecar number (p2 before p10; leading zeros tie on text), the order the message lists them in.
 	const std::size_t digits_at = path.filename().native().size() + 1; // past "<name>p"
+	// Native names (wide on Windows, bytes on POSIX). The digits are read out of the full path, which
+	// outlives the views: filename() would be a temporary.
+	using native_view = std::basic_string_view<std::filesystem::path::value_type>;
 	const auto digits_of = [&](const std::filesystem::path& sidecar)
 	{
-		std::wstring_view digits = std::wstring_view(sidecar.filename().native()).substr(digits_at);
-		const std::size_t nonzero = digits.find_first_not_of(L'0');
-		return nonzero == std::wstring_view::npos ? std::wstring_view() : digits.substr(nonzero);
+		const native_view full = sidecar.native();
+		const native_view digits = full.substr(full.size() - (sidecar.filename().native().size() - digits_at));
+		const std::size_t nonzero = digits.find_first_not_of(std::filesystem::path::value_type('0'));
+		return nonzero == native_view::npos ? native_view() : digits.substr(nonzero);
 	};
 	std::ranges::sort(sidecars, [&](const std::filesystem::path& a, const std::filesystem::path& b)
 	{
-		const std::wstring_view da = digits_of(a);
-		const std::wstring_view db = digits_of(b);
+		const native_view da = digits_of(a);
+		const native_view db = digits_of(b);
 		if (da.size() != db.size())
 		{
 			return da.size() < db.size();
@@ -1792,8 +1921,8 @@ std::vector<std::filesystem::path> archive::standing_temp_targets(const std::fil
 	return targets;
 }
 
-void archive::check_standing_temps(const std::filesystem::path& path,
-                                   std::span<const std::filesystem::path> targets) const
+std::vector<std::filesystem::path> archive::check_standing_temps(const std::filesystem::path& path,
+                                                                std::span<const std::filesystem::path> targets) const
 {
 	std::vector<std::filesystem::path> standing;
 	for (const std::filesystem::path& target : targets)
@@ -1807,7 +1936,7 @@ void archive::check_standing_temps(const std::filesystem::path& path,
 	}
 	if (standing.empty())
 	{
-		return;
+		return standing;
 	}
 	std::string listed;
 	for (const std::filesystem::path& temp : standing)
@@ -1848,6 +1977,9 @@ void archive::check_standing_temps(const std::filesystem::path& path,
 		throw std::runtime_error(std::format("hba: the save is refused: the current set does not verify:{}\n{}",
 		                                     failures, refusal));
 	}
+	// Provably stale. The save removes each just before it creates that temp anew (write_durable
+	// never writes into a file that already stands at a temp name); the rest go in the sweep.
+	return standing;
 }
 
 void archive::adopt_written(const std::filesystem::path& path, std::span<const std::uint8_t> key)
@@ -1931,6 +2063,10 @@ archive archive::open(const std::filesystem::path& path, std::span<const std::ui
 	result.m_mounted = false;
 	for (std::size_t i = 0; i < result.m_entries.size(); ++i)
 	{
+		if (result.m_entries[i].type() == entry_type::whiteout)
+		{
+			continue; // no blob (HBA-0072)
+		}
 		result.m_entries[i].raw = result.decode_stored(i);
 		result.m_records[i].has_raw = true;
 	}
@@ -2160,10 +2296,22 @@ archive archive::mount_once(const std::filesystem::path& path,
 			case entry_type::image: item.meta = image_meta{}; break;
 			case entry_type::spritesheet: item.meta = spritesheet_meta{}; break;
 			case entry_type::audio: item.meta = audio_meta{}; break;
+			case entry_type::whiteout: item.meta = whiteout_meta{}; break;
 			default: throw std::runtime_error("hba: unknown entry type on disk");
 			}
 		}
 		item.content_hash = record.content_hash;
+		if (type == entry_type::whiteout)
+		{
+			// No blob (validated above): nothing on disk to read, copy or verify, and nothing to decode.
+			item.compress = false;
+			lazy_record marker = in_memory_record();
+			marker.content_hash = record.content_hash;
+			marker.stored_compress = false;
+			result.m_records.push_back(marker);
+			result.m_entries.push_back(std::move(item));
+			continue;
+		}
 		item.compress = (type != entry_type::audio);
 		item.stored_size = record.stored_size;
 		item.on_disk_flags = record.entry_flags;
@@ -2196,6 +2344,10 @@ std::vector<std::uint8_t> archive::materialize(std::string_view path) const
 	if (it == m_index.end())
 	{
 		return {};
+	}
+	if (m_entries[it->second].type() == entry_type::whiteout)
+	{
+		throw_whiteout_read(m_entries[it->second].path);
 	}
 	const lazy_record& record = m_records[it->second];
 	if (record.has_raw || !record.on_disk)
@@ -2243,6 +2395,10 @@ std::vector<std::uint8_t> archive::read_stored(std::size_t index) const
 
 std::vector<std::uint8_t> archive::decode_stored(std::size_t index, bool name_as_stored) const
 {
+	if (m_entries[index].type() == entry_type::whiteout)
+	{
+		throw_whiteout_read(m_entries[index].path); // no blob; callers skip whiteouts, this is the guard
+	}
 	const lazy_record& record = m_records[index];
 	const std::string& stored_path = path_on_disk(index);
 	return decode_entry(read_stored(index), name_as_stored ? stored_path : m_entries[index].path, stored_path,
@@ -2342,6 +2498,10 @@ std::vector<std::pair<std::size_t, std::string>> archive::failing_blobs(std::spa
 	std::uint64_t raw_bytes = 0;
 	for (const std::size_t index : indices)
 	{
+		if (m_entries[index].type() == entry_type::whiteout)
+		{
+			continue; // no blob to check (spec sect. 5)
+		}
 		const lazy_record& record = m_records[index];
 		if ((record.flags & entry_flag_encrypted) == 0 && record.stored_size != 0)
 		{
@@ -2525,6 +2685,10 @@ struct set_shape
 {
 	for (const entry* item : mounted.entries())
 	{
+		if (item->type() == entry_type::whiteout)
+		{
+			continue; // verifies by its record alone (spec sect. 5; checked at mount): no blob to read
+		}
 		try
 		{
 			(void)mounted.materialize(item->path);

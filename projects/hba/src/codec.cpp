@@ -10,20 +10,32 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <climits>
 #include <format>
 #include <stdexcept>
 
-// Windows CNG (BCrypt) provides AES-256-GCM without a third-party crypto dependency. This,
-// durable_file.cpp (the atomic save's file IO) and mounted_file.cpp (a mount's held volumes) are
-// the library's only Windows-only translation units; everything else is portable.
+// AES-256-GCM and random bytes, one backend per platform in this file. Windows: CNG (BCrypt), no
+// third-party crypto dependency. Elsewhere: OpenSSL libcrypto (EVP) and getrandom(2). Both give the
+// same bytes for the same key, nonce, plaintext and AAD (standard AES-256-GCM, 16-byte tag), and
+// both check the tag of an empty plaintext. durable_file.cpp (the atomic save's file IO) and
+// mounted_file.cpp (a mount's held volumes) are split by platform the same way.
+#ifdef _WIN32
 #include <windows.h>
 
 #include <bcrypt.h>
 
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <sys/random.h>
+#endif
 
 namespace hb::hba
 {
+
+#ifdef _WIN32
 
 namespace
 {
@@ -101,6 +113,99 @@ void fill_auth_info(BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO& info, std::span<const
 }
 
 } // namespace
+
+#else // OpenSSL
+
+namespace
+{
+
+// Throws the error for a failed libcrypto call, with its queued reason, and empties the queue so
+// a later call does not report this failure as its own.
+[[noreturn]] void throw_openssl(const char* what)
+{
+	const unsigned long code = ERR_get_error();
+	ERR_clear_error();
+	throw std::runtime_error(std::format("hba crypto: {} failed (OpenSSL 0x{:08X})", what, code));
+}
+
+void check_ossl(int result, const char* what)
+{
+	if (result != 1)
+	{
+		throw_openssl(what);
+	}
+}
+
+// EVP_*Update takes an int length: anything larger goes through in pieces of this size.
+constexpr std::size_t evp_chunk = 1u << 30;
+static_assert(evp_chunk <= static_cast<std::size_t>(INT_MAX));
+
+// RAII for an EVP cipher context set up for AES-256-GCM with a 32-byte key and a 12-byte nonce.
+class gcm_context
+{
+public:
+	gcm_context(bool encrypt, std::span<const std::uint8_t> key, std::span<const std::uint8_t> nonce)
+		: m_encrypt(encrypt)
+	{
+		if (key.size() != aead_key_size)
+		{
+			throw std::runtime_error("hba crypto: key must be 32 bytes");
+		}
+		m_ctx = EVP_CIPHER_CTX_new();
+		if (m_ctx == nullptr)
+		{
+			throw_openssl("create cipher context");
+		}
+		try // the destructor does not run for a constructor that throws
+		{
+			const auto init = encrypt ? EVP_EncryptInit_ex : EVP_DecryptInit_ex;
+			check_ossl(init(m_ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr), "set GCM mode");
+			check_ossl(EVP_CIPHER_CTX_ctrl(m_ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(nonce.size()), nullptr),
+			           "set nonce length");
+			check_ossl(init(m_ctx, nullptr, nullptr, key.data(), nonce.data()), "import key");
+		}
+		catch (...)
+		{
+			EVP_CIPHER_CTX_free(m_ctx);
+			throw;
+		}
+	}
+
+	~gcm_context() { EVP_CIPHER_CTX_free(m_ctx); }
+
+	gcm_context(const gcm_context&) = delete;
+	gcm_context& operator=(const gcm_context&) = delete;
+
+	[[nodiscard]] EVP_CIPHER_CTX* get() const { return m_ctx; }
+
+	// Feeds the AAD (out null) or the text (out the same length as in) through the cipher.
+	void update(std::span<const std::uint8_t> in, std::uint8_t* out, const char* what) const
+	{
+		std::size_t done = 0;
+		while (done < in.size())
+		{
+			const int want = static_cast<int>(std::min(in.size() - done, evp_chunk));
+			int produced = 0;
+			const int result = m_encrypt
+				? EVP_EncryptUpdate(m_ctx, out == nullptr ? nullptr : out + done, &produced, in.data() + done, want)
+				: EVP_DecryptUpdate(m_ctx, out == nullptr ? nullptr : out + done, &produced, in.data() + done, want);
+			check_ossl(result, what);
+			if (out != nullptr && produced != want)
+			{
+				throw std::runtime_error(std::format("hba crypto: {} produced {} of {} bytes", what, produced, want));
+			}
+			done += static_cast<std::size_t>(want);
+		}
+	}
+
+private:
+	EVP_CIPHER_CTX* m_ctx = nullptr;
+	bool m_encrypt;
+};
+
+} // namespace
+
+#endif
 
 std::vector<std::uint8_t> zstd_compress(std::span<const std::uint8_t> raw, int level,
                                         std::span<const std::uint8_t> dictionary)
@@ -243,6 +348,8 @@ std::vector<std::uint8_t> zstd_train_dictionary(std::span<const std::uint8_t> co
 	return dictionary;
 }
 
+#ifdef _WIN32
+
 void random_bytes(std::span<std::uint8_t> out)
 {
 	check_nt(BCryptGenRandom(nullptr, out.data(), static_cast<ULONG>(out.size()),
@@ -301,7 +408,7 @@ std::vector<std::uint8_t> aead_decrypt(std::span<const std::uint8_t> key,
 
 	// An empty plaintext (a zero-length entry) still has a tag to check. Given null data pointers,
 	// BCryptDecrypt returns success without checking it, so any key "authenticated" an empty
-	// entry (HBA-0054); point both buffers at a dummy byte instead (lengths stay 0).
+	// entry (HBA-0060); point both buffers at a dummy byte instead (lengths stay 0).
 	std::vector<std::uint8_t> out(cipher_size);
 	std::uint8_t empty_dummy = 0;
 	PUCHAR input = const_cast<PUCHAR>(ciphertext_with_tag.data());
@@ -322,5 +429,95 @@ std::vector<std::uint8_t> aead_decrypt(std::span<const std::uint8_t> key,
 	check_nt(status, "decrypt");
 	return out;
 }
+
+#else // OpenSSL
+
+// getrandom(2): the kernel's CSPRNG, blocking only until it is seeded at boot. A large request can
+// return short or be interrupted; both are retried.
+void random_bytes(std::span<std::uint8_t> out)
+{
+	std::size_t done = 0;
+	while (done < out.size())
+	{
+		const ssize_t got = ::getrandom(out.data() + done, out.size() - done, 0);
+		if (got < 0)
+		{
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			throw std::runtime_error(std::format("hba crypto: random bytes failed (errno {})", errno));
+		}
+		done += static_cast<std::size_t>(got);
+	}
+}
+
+std::vector<std::uint8_t> aead_encrypt(std::span<const std::uint8_t> key,
+                                       std::span<const std::uint8_t> nonce,
+                                       std::span<const std::uint8_t> plaintext,
+                                       std::span<const std::uint8_t> aad)
+{
+	if (nonce.size() != aead_nonce_size)
+	{
+		throw std::runtime_error("hba crypto: nonce must be 12 bytes");
+	}
+	const gcm_context context(true, key, nonce);
+
+	std::vector<std::uint8_t> out(plaintext.size() + aead_tag_size);
+	context.update(aad, nullptr, "encrypt");
+	context.update(plaintext, out.data(), "encrypt");
+	int produced = 0;
+	check_ossl(EVP_EncryptFinal_ex(context.get(), out.data() + plaintext.size(), &produced), "encrypt");
+	if (produced != 0)
+	{
+		throw std::runtime_error("hba crypto: encrypt produced trailing bytes");
+	}
+	check_ossl(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(aead_tag_size),
+	                               out.data() + plaintext.size()),
+	           "encrypt");
+	return out;
+}
+
+std::vector<std::uint8_t> aead_decrypt(std::span<const std::uint8_t> key,
+                                       std::span<const std::uint8_t> nonce,
+                                       std::span<const std::uint8_t> ciphertext_with_tag,
+                                       std::span<const std::uint8_t> aad)
+{
+	if (nonce.size() != aead_nonce_size)
+	{
+		throw std::runtime_error("hba crypto: nonce must be 12 bytes");
+	}
+	if (ciphertext_with_tag.size() < aead_tag_size)
+	{
+		throw std::runtime_error("hba crypto: ciphertext too short for a tag");
+	}
+	const std::size_t cipher_size = ciphertext_with_tag.size() - aead_tag_size;
+	const gcm_context context(false, key, nonce);
+
+	std::array<std::uint8_t, aead_tag_size> tag{};
+	std::copy(ciphertext_with_tag.begin() + static_cast<std::ptrdiff_t>(cipher_size),
+	          ciphertext_with_tag.end(), tag.begin());
+
+	std::vector<std::uint8_t> out(cipher_size);
+	context.update(aad, nullptr, "decrypt");
+	context.update(ciphertext_with_tag.first(cipher_size), out.data(), "decrypt");
+	check_ossl(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(tag.size()), tag.data()),
+	           "decrypt");
+	// The tag is checked here, by Final, and only here: it runs for an empty plaintext (a zero-length
+	// entry) as for any other, so a wrong key never "authenticates" an empty entry (HBA-0060). Final
+	// failing is the one result that means "does not authenticate"; every other failure above stays
+	// a plain runtime_error. A dummy byte stands in for the output pointer: GCM writes nothing there.
+	std::uint8_t final_dummy = 0;
+	int produced = 0;
+	if (EVP_DecryptFinal_ex(context.get(), &final_dummy, &produced) != 1)
+	{
+		ERR_clear_error();
+		std::fill(out.begin(), out.end(), std::uint8_t{0}); // never hand back unauthenticated plaintext
+		throw detail::aead_authentication_failed("hba crypto: decrypt/authentication failed (wrong key or tampered)");
+	}
+	return out;
+}
+
+#endif
 
 } // namespace hb::hba

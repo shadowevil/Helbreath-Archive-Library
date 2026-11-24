@@ -49,6 +49,8 @@ void write_durable(const std::filesystem::path& path, std::span<const file_segme
 // about a second before failing. Where the file system has no rename that replaces an open file,
 // before_fallback (when given) runs before the plain replacing rename is tried: the caller's
 // chance to close its own handles on final_path, which would otherwise block that rename.
+// On POSIX the swap is rename(2), which replaces an open file too, followed by a best-effort
+// fsync of the folder (after the rename, so its failure is not a failed swap).
 void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
                   const std::function<void()>& before_fallback = {});
 
@@ -56,7 +58,9 @@ void swap_durable(const std::filesystem::path& tmp, const std::filesystem::path&
 // environment variable HBA_TEST_SWAP_PAUSE_MS holds a positive number, it sleeps that long, so a
 // kill test can stop the process at a known point between swaps. Release builds do nothing.
 // A second Debug-only hook lives in swap_durable: HBA_TEST_NO_POSIX_RENAME=1 makes it skip the
-// rename that replaces open files, as a file system without one would.
+// rename that replaces open files, as a file system without one would. A third, POSIX only:
+// HBA_TEST_REFUSE_SWAP=<absolute final path> fails the swap onto that path, standing in for the
+// Windows selftest's reader that holds a file without FILE_SHARE_DELETE.
 void test_pause_between_swaps();
 
 // Deletes path if it is a file (never a directory), ignoring errors: temp files and stale

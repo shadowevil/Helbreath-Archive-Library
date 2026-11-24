@@ -111,7 +111,8 @@ entry and is reclaimed by compact (section 8).
     40   8     raw_size        u64      uncompressed, pre-encryption size
     48   4     path_offset     u32      byte offset into the path blob
     52   2     path_length     u16      path length in bytes (UTF-8, not terminated)
-    54   2     type            u16      0 data, 1 image, 2 spritesheet, 3 audio
+    54   2     type            u16      0 data, 1 image, 2 spritesheet, 3 audio,
+                                        4 whiteout (version_minor 1; section 5)
     56   2     entry_flags     u16      bit0 zstd, bit1 encrypted, bit2 dict,
                                         bit3 dead (skipped by readers; used mid-compact)
     58   4     meta_offset     u32      byte offset into the meta region (0 if type=data)
@@ -181,6 +182,18 @@ it per entry). Meta records format for quick inspection without decoding:
     6    2     codec       u16   0 wav/pcm, 1 ogg-vorbis
     8    4     frame_count u32   sample frames (0 if unknown without decode)
 
+type = 4 (whiteout; HBA-0072): a deletion marker with no content, used by a mount stack
+  (section 13) to hide the same path in lower layers. A whiteout record MUST have
+  data_offset 0, stored_size 0, raw_size 0, entry_flags 0, an all-zero nonce, meta_offset 0
+  and meta_size 0, and content_hash = xxhash3-128 of zero bytes. Its path is a valid path
+  (section 6) and it takes a hash-table slot like any entry; one path still has one entry,
+  so adding a whiteout for a path replaces that path's entry in the same archive.
+  Reading a single archive: a whiteout is listed (with its type), but reading its content
+  fails with "'<path>' is a whiteout"; verify accepts it (there is no blob to check);
+  extract and extract-all skip it. It is never encrypted, compressed or shared.
+  A writer records version_minor = 1 when the archive holds at least one whiteout, and 0
+  otherwise, so archives without whiteouts stay readable by version_minor 0 readers.
+
 
 ## 6. Path blob
 
@@ -231,7 +244,10 @@ Concurrency: a writer never writes an existing file in place; it swaps a complet
 file over the name (Saving, below). So a reader that holds its files open with delete
 sharing (and without write sharing) keeps reading the snapshot it opened while the set is
 re-saved; the toolkit's mount holds every volume of the set this way, so an in-place
-write over a mounted file fails with a sharing violation. Hba.Core holds its files shared
+write over a mounted file fails with a sharing violation on Windows. POSIX has no such
+sharing mode, so on Linux the native mount cannot refuse an in-place write; as with
+Hba.Core below, its later reads of changed entries fail the size or content-hash check
+(HBA-0071). Hba.Core holds its files shared
 for read, write and delete; an in-place write by another program then succeeds, and the
 holder's later reads of changed entries fail the size or content-hash check rather than
 returning wrong bytes. Writing an archive in place is outside this format's writer
@@ -240,6 +256,14 @@ reopens files by name must first re-read the directory. Because a spanned save s
 volumes one at a time, a reader opening a spanned set checks, once all volumes are open,
 that each name still holds the file it opened, and retries if not. Many readers may hold
 a set at once.
+
+One writer at a time (HBA-0071): the format defines no lock between writers, so two saves
+of the same set at the same time (two processes, or two archive objects in one process)
+are not supported. Their outcome is undefined - the set may be left missing, mixed or
+holding either save - except that no reader ever returns wrong bytes (the trailer and
+content hashes still decide). A tool that may race another writer serialises its saves
+itself. A writer creates each ".tmp" exclusively (failing, not truncating, when the name
+already exists at that moment) and on failure removes only the ".tmp" files it created.
 
 Saving (writer practice, not part of the bytes; both toolkit writers do this): a save never
 writes into an existing archive file in place. Each output file (the primary, and each
@@ -364,7 +388,8 @@ in the error and point at `finish-save`.
 - The meta region and path blob are NOT encrypted (they are geometry/paths, not asset
   payload) - deliberate, so a tool browses structure without the key. Hiding names too would
   be a future whole-trailer mode, not v0.
-- Implementation note: on Windows the C++ library uses CNG (BCrypt) for AES-256-GCM; the C#
+- Implementation note: on Windows the C++ library uses CNG (BCrypt) for AES-256-GCM, and on
+  Linux/POSIX OpenSSL libcrypto (EVP, 3.0 or later; HBA-0071); the C#
   library uses System.Security.Cryptography.AesGcm. Both are standard AES-256-GCM and
   interoperate on the same bytes.
 
@@ -417,6 +442,9 @@ rejects the archive as corrupt if any record fails one of these:
   (pathblob_size), and its meta slice [meta_offset, meta_offset + meta_size) lies inside the
   meta region (meta_size) when meta_size > 0; meta_offset is 0 when meta_size is 0;
 - entry_flags bits 4-15 and the reserved field are 0;
+- type is 0-4; a type-4 (whiteout) record has exactly the field values section 5 gives, and
+  the header's version_minor is at least 1 (HBA-0072). A reader rejects any other type as
+  unsupported (`corrupt archive: unsupported entry type <n>`);
 - its path is a valid path (section 6);
 - a blob without entry_flags bit0 (zstd) has stored_size = raw_size, plus 16 when it is
   encrypted (the tag);
@@ -485,3 +513,30 @@ wrong bytes.
   paths already are the names.)
 - Argon2id parameters (memory/iterations) if passphrase KDF is used.
 - Whether dedup (shared blobs) is on by default or opt-in per add.
+
+
+## 13. Mount stack (layered archives; HBA-0072)
+
+A mount stack is a runtime view over several opened archives, not an on-disk structure.
+Both libraries implement it with these semantics, so a game, a packer and the Workbench
+resolve the same paths the same way (MPQ-style patching: a base set, then patches, then a
+mod).
+
+- A stack holds an ordered list of layers. Each layer is one archive as opened normally (a
+  spanned set is one layer; each layer has its own key). The top layer has the highest
+  priority. A layer can be pushed on top, inserted at a given position, or removed by its
+  handle; removing one keeps the others in their order.
+- Lookup of a path walks the layers from top to bottom and stops at the first layer that
+  has an entry for that exact path:
+  - an ordinary entry: that layer serves the path;
+  - a whiteout: the path is not found in the stack (lower layers are hidden);
+  - no layer has the path: not found.
+  Paths compare as exact bytes (section 6 already fixes their form). A whiteout hides
+  only its exact path, never a folder prefix.
+- The stack reports which layer served a path (or which whiteout hid it), for debugging.
+- Listing the stack yields each path once: the entry from the layer that serves it, with
+  whiteouts applied. A whiteout that hides nothing below it is not listed as a path.
+- Reads through the stack are reads of the serving layer's entry, with every check of
+  sections 4 and 10 unchanged.
+- The stack never writes. A patch archive that removes a base path holds a whiteout for it;
+  a patch that changes a path holds the new entry.
